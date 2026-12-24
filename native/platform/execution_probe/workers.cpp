@@ -6,6 +6,7 @@
 #endif
 #endif
 #include "workers.h"
+#include "../vthread_pool.h"
 #include "process_profile.h"
 #if defined(__linux__) || defined(__OHOS__)
 #include <dlfcn.h>
@@ -843,14 +844,15 @@ bool GuestWorkers::Start() {
         hm_process_set_wait_hooks(process, DarwinWaitLeave, DarwinWaitEnter);
         const uint32_t requestedWorkers = session
             ? session->workqueueWorkerCount.load(std::memory_order_acquire) : 0;
+        const bool vthreadPoolEnabled = hm::HmVThreadPool::IsEnabled();
         if (requestedWorkers > 0) {
             activeWorkerCount = std::min<size_t>(requestedWorkers, std::size(workers));
         } else if (NeedsDeepWorkerPool(session)) {
-            activeWorkerCount = 16;
+            activeWorkerCount = vthreadPoolEnabled ? 8 : 16;
         } else if (session && session->headless.load(std::memory_order_acquire)) {
-            activeWorkerCount = IsInteractivePrioritySession(session) ? 8 : 6;
+            activeWorkerCount = IsInteractivePrioritySession(session) ? 8 : (vthreadPoolEnabled ? 4 : 6);
         } else {
-            activeWorkerCount = IsInteractivePrioritySession(session) ? 24 : 8;
+            activeWorkerCount = IsInteractivePrioritySession(session) ? 24 : (vthreadPoolEnabled ? 4 : 8);
         }
         // All mappings are registered before concurrent host threads exist.
         for (size_t i = 0; i < activeWorkerCount; ++i) {
@@ -875,15 +877,25 @@ bool GuestWorkers::Start() {
             dynamicHosts[0] = std::thread([this] { RunDynamic(); });
         }
         if (session && session->diagnosticTimeoutSeconds > 0) {
-            timer = std::thread([this] {
-                GuestSessionScope sessionScope(*session);
-                std::unique_lock<std::mutex> lock(timerMutex);
-                const auto limit = session->diagnosticTimeoutSeconds;
-                if (!timerCondition.wait_for(lock, std::chrono::seconds(limit), [this] { return timerDone; })) {
-                    timedOut.store(true, std::memory_order_release);
-                    Stop();
-                }
-            });
+            if (hm::HmVThreadPool::IsEnabled()) {
+                const auto delay = std::chrono::seconds(session->diagnosticTimeoutSeconds);
+                sharedTimerId = hm::HmVThreadPool::Global().ScheduleTimer(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(delay),
+                    [this]() {
+                        timedOut.store(true, std::memory_order_release);
+                        Stop();
+                    });
+            } else {
+                timer = std::thread([this] {
+                    GuestSessionScope sessionScope(*session);
+                    std::unique_lock<std::mutex> lock(timerMutex);
+                    const auto limit = session->diagnosticTimeoutSeconds;
+                    if (!timerCondition.wait_for(lock, std::chrono::seconds(limit), [this] { return timerDone; })) {
+                        timedOut.store(true, std::memory_order_release);
+                        Stop();
+                    }
+                });
+            }
         }
         return true;
     }
@@ -905,6 +917,10 @@ std::string GuestWorkers::Finish() {
             if (toJoin.joinable()) toJoin.join();
         }
         hm_process_set_dynamic_thread_validator(process, nullptr);
+        if (sharedTimerId != 0) {
+            hm::HmVThreadPool::Global().CancelTimer(sharedTimerId);
+            sharedTimerId = 0;
+        }
         if (timer.joinable()) timer.join();
         guestStopping = nullptr;
         std::ostringstream out;

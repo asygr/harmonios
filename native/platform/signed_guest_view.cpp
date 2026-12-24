@@ -1,7 +1,12 @@
 #include <dlfcn.h>
+#if !defined(__APPLE__)
 #include <elf.h>
+#endif
 #include <fcntl.h>
 #include <sys/mman.h>
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -331,6 +336,10 @@ bool HmSignedGuestView::Contains(uint64_t address, size_t count, uint32_t flags)
     return false;
 }
 std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias,uint64_t anchorAddend,HmSignedGuestLimits limits) {
+#if defined(__APPLE__)
+    (void)anchor; (void)alias; (void)anchorAddend; (void)limits;
+    return "elf-signed-guest-view-unsupported-on-macos";
+#else
     const auto error=[](const char *stage){return std::string(stage);};
     if(!limits.maxSpan || limits.maxSpan>(1ULL<<36))return error("mapping-span-limit");
     if(!anchor || anchorAddend>UINTPTR_MAX-reinterpret_cast<uintptr_t>(anchor))return error("anchor-addend");
@@ -451,6 +460,7 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
     alias.entry=static_cast<char *>(alias.base)+offset;
     alias.originalEntry=original;alias.originalBase=info.dli_fbase;
     complete=true;return {};
+#endif
 }
 
 HmSignedGuestView::HmSignedGuestView(HmSignedGuestView &&other) noexcept
@@ -496,6 +506,10 @@ HmSignedGuestView &HmSignedGuestView::operator=(HmSignedGuestView &&other) noexc
 
 std::string hm_reset_signed_guest_view_writable_segments(const void *anchor,
     HmSignedGuestView &alias, uint64_t anchorAddend) {
+#if defined(__APPLE__)
+    (void)anchor; (void)alias; (void)anchorAddend;
+    return "elf-signed-guest-view-unsupported-on-macos";
+#else
     if (!anchor || alias.base == MAP_FAILED || !alias.entry || !alias.size) {
         return "reuse-invalid-view";
     }
@@ -547,4 +561,223 @@ std::string hm_reset_signed_guest_view_writable_segments(const void *anchor,
         }
     }
     return {};
+#endif
+}
+
+namespace {
+struct SharedTextPrivateDataArena {
+    struct Chunk {
+        void *base = nullptr;
+        size_t bytes = 0;
+        size_t stride = 0;
+    };
+    struct SlotMeta {
+        void *addr = nullptr;
+        size_t stride = 0;
+        bool inUse = false;
+    };
+
+    std::mutex mutex;
+    std::vector<Chunk> chunks;
+    std::vector<SlotMeta> slots;
+    // O(1) per-stride free lists (eliminates O(N^2) linear scan at 10k-20k procs).
+    std::unordered_map<size_t, std::vector<int32_t>> freeByStride;
+    size_t inUseCount = 0;
+    bool everUsed = false;
+};
+
+SharedTextPrivateDataArena &SharedDataArena() {
+    static SharedTextPrivateDataArena arena;
+    return arena;
+}
+} // namespace
+
+bool hm_acquire_shared_text_data_slot(size_t dataBytes, uint64_t nominalDataBase,
+                                      HmSharedTextDataSlot &out) noexcept {
+    out = {};
+    if (dataBytes == 0) return false;
+    // Align to 16 KiB (ARM64 Apple page / ADRP 4 KiB page super-alignment).
+    constexpr size_t kAlign = 0x4000;
+    const size_t need = (dataBytes + kAlign - 1) & ~(kAlign - 1);
+
+    auto &a = SharedDataArena();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    a.everUsed = true;
+
+    int32_t slotIdx = -1;
+    // 1. O(1) exact-stride free list pop.
+    auto fit = a.freeByStride.find(need);
+    if (fit != a.freeByStride.end() && !fit->second.empty()) {
+        slotIdx = fit->second.back();
+        fit->second.pop_back();
+    }
+
+    if (slotIdx < 0) {
+        // Pack multiple private __DATA slots into a single mmap chunk so VMA
+        // count scales O(N / slotsPerChunk) instead of O(N).
+        const size_t slotsPerChunk = (need <= (64ULL << 10)) ? 256 :
+                                     (need <= (1ULL << 20)) ? 64 :
+                                     (need <= (8ULL << 20)) ? 16 : 4;
+        const size_t chunkBytes = need * slotsPerChunk;
+        void *mem = ReserveAbovePageZero(chunkBytes);
+        if (mem == MAP_FAILED) return false;
+        if (mprotect(mem, chunkBytes, PROT_READ | PROT_WRITE) != 0) {
+            munmap(mem, chunkBytes);
+            return false;
+        }
+        a.chunks.push_back({mem, chunkBytes, need});
+        const int32_t firstIdx = static_cast<int32_t>(a.slots.size());
+        auto *base = static_cast<uint8_t *>(mem);
+        auto &fl = a.freeByStride[need];
+        fl.reserve(fl.size() + slotsPerChunk);
+        for (size_t k = 0; k < slotsPerChunk; ++k) {
+            a.slots.push_back({base + k * need, need, false});
+        }
+        slotIdx = firstIdx;
+        for (size_t k = slotsPerChunk - 1; k >= 1; --k) {
+            fl.push_back(firstIdx + static_cast<int32_t>(k));
+        }
+    }
+
+    auto &meta = a.slots[static_cast<size_t>(slotIdx)];
+    meta.inUse = true;
+    ++a.inUseCount;
+    out.base = meta.addr;
+    out.size = meta.stride;
+    out.slotId = slotIdx;
+    out.dataDelta = static_cast<int64_t>(reinterpret_cast<uintptr_t>(out.base)) -
+                    static_cast<int64_t>(nominalDataBase);
+    return true;
+}
+
+bool hm_acquire_shared_text_data_slots_batch(size_t count, size_t dataBytes,
+                                             uint64_t nominalDataBase,
+                                             HmSharedTextDataSlot *outSlots) noexcept {
+    if (count == 0) return true;
+    if (!outSlots || dataBytes == 0) return false;
+    constexpr size_t kAlign = 0x4000;
+    const size_t need = (dataBytes + kAlign - 1) & ~(kAlign - 1);
+
+    auto &a = SharedDataArena();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    a.everUsed = true;
+
+    auto &fl = a.freeByStride[need];
+    size_t allocated = 0;
+    while (allocated < count) {
+        if (fl.empty()) {
+            const size_t minChunkSlots = (need <= (64ULL << 10)) ? 256 :
+                                         (need <= (1ULL << 20)) ? 64 :
+                                         (need <= (8ULL << 20)) ? 16 : 4;
+            const size_t remaining = count - allocated;
+            // Coalesce batch allocation into as few mmap chunks as possible (capped at 64 MiB/chunk).
+            const size_t maxByBytes = std::max<size_t>(1, (64ULL << 20) / need);
+            const size_t slotsPerChunk = std::min(maxByBytes, std::max(minChunkSlots, remaining));
+            const size_t chunkBytes = need * slotsPerChunk;
+            void *mem = ReserveAbovePageZero(chunkBytes);
+            if (mem == MAP_FAILED) {
+                for (size_t j = 0; j < allocated; ++j) {
+                    const auto idx = static_cast<size_t>(outSlots[j].slotId);
+                    a.slots[idx].inUse = false;
+                    fl.push_back(outSlots[j].slotId);
+                    outSlots[j] = {};
+                }
+                a.inUseCount -= allocated;
+                return false;
+            }
+            if (mprotect(mem, chunkBytes, PROT_READ | PROT_WRITE) != 0) {
+                munmap(mem, chunkBytes);
+                for (size_t j = 0; j < allocated; ++j) {
+                    const auto idx = static_cast<size_t>(outSlots[j].slotId);
+                    a.slots[idx].inUse = false;
+                    fl.push_back(outSlots[j].slotId);
+                    outSlots[j] = {};
+                }
+                a.inUseCount -= allocated;
+                return false;
+            }
+            a.chunks.push_back({mem, chunkBytes, need});
+            const int32_t firstIdx = static_cast<int32_t>(a.slots.size());
+            auto *base = static_cast<uint8_t *>(mem);
+            a.slots.reserve(a.slots.size() + slotsPerChunk);
+            fl.reserve(fl.size() + slotsPerChunk);
+            for (size_t k = 0; k < slotsPerChunk; ++k) {
+                a.slots.push_back({base + k * need, need, false});
+            }
+            for (size_t k = slotsPerChunk; k > 0; --k) {
+                fl.push_back(firstIdx + static_cast<int32_t>(k - 1));
+            }
+        }
+        const int32_t slotIdx = fl.back();
+        fl.pop_back();
+        auto &meta = a.slots[static_cast<size_t>(slotIdx)];
+        meta.inUse = true;
+        ++a.inUseCount;
+        outSlots[allocated].base = meta.addr;
+        outSlots[allocated].size = meta.stride;
+        outSlots[allocated].slotId = slotIdx;
+        outSlots[allocated].dataDelta =
+            static_cast<int64_t>(reinterpret_cast<uintptr_t>(meta.addr)) -
+            static_cast<int64_t>(nominalDataBase);
+        ++allocated;
+    }
+    return true;
+}
+
+void hm_release_shared_text_data_slot(HmSharedTextDataSlot &slot) noexcept {
+    if (slot.slotId < 0) {
+        slot = {};
+        return;
+    }
+    auto &a = SharedDataArena();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    const auto idx = static_cast<size_t>(slot.slotId);
+    if (idx < a.slots.size() && a.slots[idx].inUse) {
+        // Reclaim physical pages while keeping the VA reservation intact (0 VMA churn).
+        (void)madvise(a.slots[idx].addr, a.slots[idx].stride, MADV_DONTNEED);
+        a.slots[idx].inUse = false;
+        a.freeByStride[a.slots[idx].stride].push_back(slot.slotId);
+        if (a.inUseCount > 0) --a.inUseCount;
+    }
+    slot = {};
+}
+
+void hm_release_shared_text_data_slots_batch(size_t count, HmSharedTextDataSlot *slots) noexcept {
+    if (!slots || count == 0) return;
+    auto &a = SharedDataArena();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    for (size_t i = 0; i < count; ++i) {
+        if (slots[i].slotId < 0) {
+            slots[i] = {};
+            continue;
+        }
+        const auto idx = static_cast<size_t>(slots[i].slotId);
+        if (idx < a.slots.size() && a.slots[idx].inUse) {
+            (void)madvise(a.slots[idx].addr, a.slots[idx].stride, MADV_DONTNEED);
+            a.slots[idx].inUse = false;
+            a.freeByStride[a.slots[idx].stride].push_back(slots[i].slotId);
+            if (a.inUseCount > 0) --a.inUseCount;
+        }
+        slots[i] = {};
+    }
+}
+
+HmVaSlotCapacity hm_query_va_slot_capacity() noexcept {
+    HmVaSlotCapacity cap {};
+    {
+        auto &a = Arena();
+        std::lock_guard<std::mutex> lock(a.mutex);
+        cap.legacyArenaSlots = a.slotBases.size();
+        for (bool u : a.used) {
+            if (u) ++cap.legacyArenaUsed;
+        }
+    }
+    {
+        auto &s = SharedDataArena();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        cap.sharedTextDataSlotsAllocated = s.inUseCount;
+        cap.sharedTextDataChunks = s.chunks.size();
+        cap.sharedTextActive = s.everUsed;
+    }
+    return cap;
 }

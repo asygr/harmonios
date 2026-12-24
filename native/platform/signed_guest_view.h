@@ -47,3 +47,30 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &,
 // any writable PT_LOAD segments back to clean file-backed MAP_PRIVATE pages.
 std::string hm_reset_signed_guest_view_writable_segments(const void *anchor,
     HmSignedGuestView &alias, uint64_t anchorAddend = 0);
+
+// Coalesced per-process private __DATA slot for Shared-TEXT AOT images.
+// Multiple virtual processes share ONE immutable __TEXT mapping and each
+// receives a compact 16 KiB-aligned private __DATA slice from a pooled arena,
+// keeping VMA count O(1) and lifting the 60-process 39-bit VA ceiling to 500+.
+struct HmSharedTextDataSlot {
+    void *base = nullptr;
+    size_t size = 0;
+    int32_t slotId = -1;
+    int64_t dataDelta = 0;
+};
+
+struct HmVaSlotCapacity {
+    size_t legacyArenaSlots = 0;
+    size_t legacyArenaUsed = 0;
+    size_t sharedTextDataSlotsAllocated = 0;
+    size_t sharedTextDataChunks = 0;
+    bool sharedTextActive = false;
+};
+
+bool hm_acquire_shared_text_data_slot(size_t dataBytes, uint64_t nominalDataBase,
+    HmSharedTextDataSlot &out) noexcept;
+bool hm_acquire_shared_text_data_slots_batch(size_t count, size_t dataBytes,
+    uint64_t nominalDataBase, HmSharedTextDataSlot *outSlots) noexcept;
+void hm_release_shared_text_data_slot(HmSharedTextDataSlot &slot) noexcept;
+void hm_release_shared_text_data_slots_batch(size_t count, HmSharedTextDataSlot *slots) noexcept;
+HmVaSlotCapacity hm_query_va_slot_capacity() noexcept;
