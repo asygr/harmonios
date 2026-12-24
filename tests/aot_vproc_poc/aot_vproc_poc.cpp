@@ -385,12 +385,28 @@ static uint64_t SysGetPid(void) {
     return hm::HmVThreadPool::CurrentOwnerPid();
 }
 
+static void VProcMainThunk(void *arg) {
+    auto *p = static_cast<VProc *>(arg);
+    p->image->Entry()(&g_ctx->sys_table, p->pid, p->peer_pid, p->rounds);
+}
+
+struct HelperArg {
+    void (*fn)(uint64_t);
+    uint64_t arg;
+};
+static void VProcHelperThunk(void *raw) {
+    auto *ha = static_cast<HelperArg *>(raw);
+    void (*fn)(uint64_t) = ha->fn;
+    uint64_t arg = ha->arg;
+    delete ha;
+    fn(arg);
+}
+
 static int SysSpawnVthread(void (*fn)(uint64_t), uint64_t arg) {
     uint64_t pid = hm::HmVThreadPool::CurrentOwnerPid();
     int64_t delta = hm::HmVThreadPool::CurrentDataDelta();
-    bool ok = g_ctx->pool->SpawnFiber(hm::VThreadPriority::Background, delta, pid, [fn, arg]() {
-        fn(arg);
-    });
+    bool ok = g_ctx->pool->SpawnFiberRaw(
+        hm::VThreadPriority::Background, delta, pid, VProcHelperThunk, new HelperArg{fn, arg});
     return ok ? 0 : -1;
 }
 
@@ -484,16 +500,14 @@ static bool RunScaleTest(hm::HmVThreadPool &pool,
         ctx.procs.push_back(std::move(pb));
     }
 
-    // Spawn all virtual threads only after ctx.procs is fully populated (immutable during run).
+    // Spawn all virtual threads with zero-alloc SpawnFiberRaw
     for (size_t i = 0; i < num_pairs; ++i) {
         VProc *pa_raw = ctx.procs[i * 2].get();
         VProc *pb_raw = ctx.procs[i * 2 + 1].get();
-        pool.SpawnFiber(hm::VThreadPriority::Background, pa_raw->data_slot.dataDelta, pa_raw->pid, [pa_raw]() {
-            pa_raw->image->Entry()(&g_ctx->sys_table, pa_raw->pid, pa_raw->peer_pid, pa_raw->rounds);
-        });
-        pool.SpawnFiber(hm::VThreadPriority::Interactive, pb_raw->data_slot.dataDelta, pb_raw->pid, [pb_raw]() {
-            pb_raw->image->Entry()(&g_ctx->sys_table, pb_raw->pid, pb_raw->peer_pid, pb_raw->rounds);
-        });
+        pool.SpawnFiberRaw(hm::VThreadPriority::Background, pa_raw->data_slot.dataDelta, pa_raw->pid,
+                           VProcMainThunk, pa_raw);
+        pool.SpawnFiberRaw(hm::VThreadPriority::Interactive, pb_raw->data_slot.dataDelta, pb_raw->pid,
+                           VProcMainThunk, pb_raw);
     }
 
     auto t_spawned = std::chrono::steady_clock::now();
@@ -518,6 +532,7 @@ static bool RunScaleTest(hm::HmVThreadPool &pool,
     }
 
     const uint64_t switches = statsAfter.totalSwitches - statsBefore.totalSwitches;
+    const uint64_t directSw = statsAfter.directFiberSwitches - statsBefore.directFiberSwitches;
     const uint64_t handoffs = statsAfter.directHandoffs - statsBefore.directHandoffs;
     const uint64_t steals = statsAfter.steals - statsBefore.steals;
     const uint64_t ipcs = ctx.total_ipc_msgs.load();
@@ -525,18 +540,18 @@ static bool RunScaleTest(hm::HmVThreadPool &pool,
     const double total_ms = std::chrono::duration<double, std::milli>(t_done - t0).count();
     const double sw_per_sec = (total_ms > 0.0) ? (switches / (total_ms / 1000.0)) : 0.0;
     const double ns_per_sw = (switches > 0) ? ((total_ms * 1e6 * static_cast<double>(statsAfter.osWorkerCount)) / switches) : 0.0;
+    const double direct_pct = (switches > 0) ? (100.0 * static_cast<double>(directSw) / static_cast<double>(switches)) : 0.0;
 
     std::printf(
         "[procs=%5zu | vthreads=%5zu | os_thr=%2zu | rounds=%2llu] "
-        "ok=%zu/%zu | total=%6.1fms (spawn=%4.1fms) | sw=%7llu (%.2fM/s, ~%.0fns/sw) | "
-        "handoffs=%6llu steals=%5llu | ipc=%6llu | RSS=%6.1fMB | VMAs=%4zu\n",
+        "ok=%zu/%zu | total=%6.1fms (spawn=%4.1fms) | sw=%7llu (%.2fM/s, ~%.0fns/sw, direct=%.0f%%) | "
+        "handoffs=%6llu steals=%5llu | RSS=%6.1fMB | VMAs=%4zu\n",
         total_procs, num_pairs * 3, statsAfter.osWorkerCount,
         static_cast<unsigned long long>(rounds),
         ok_count, total_procs, total_ms, spawn_ms,
-        static_cast<unsigned long long>(switches), sw_per_sec / 1e6, ns_per_sw,
+        static_cast<unsigned long long>(switches), sw_per_sec / 1e6, ns_per_sw, direct_pct,
         static_cast<unsigned long long>(handoffs),
         static_cast<unsigned long long>(steals),
-        static_cast<unsigned long long>(ipcs),
         mem.rss_mb, mem.vm_regions);
 
     g_ctx = nullptr;

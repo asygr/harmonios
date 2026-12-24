@@ -580,6 +580,8 @@ struct SharedTextPrivateDataArena {
     std::mutex mutex;
     std::vector<Chunk> chunks;
     std::vector<SlotMeta> slots;
+    // O(1) per-stride free lists (eliminates O(N^2) linear scan at 10k-20k procs).
+    std::unordered_map<size_t, std::vector<int32_t>> freeByStride;
     size_t inUseCount = 0;
     bool everUsed = false;
 };
@@ -602,24 +604,19 @@ bool hm_acquire_shared_text_data_slot(size_t dataBytes, uint64_t nominalDataBase
     std::lock_guard<std::mutex> lock(a.mutex);
     a.everUsed = true;
 
-    // Best-fit reuse of a previously released slot to avoid VMA growth.
-    size_t bestIdx = SIZE_MAX;
-    size_t bestSlack = SIZE_MAX;
-    for (size_t i = 0; i < a.slots.size(); ++i) {
-        if (!a.slots[i].inUse && a.slots[i].stride >= need) {
-            const size_t slack = a.slots[i].stride - need;
-            if (slack < bestSlack) {
-                bestSlack = slack;
-                bestIdx = i;
-                if (slack == 0) break;
-            }
-        }
+    int32_t slotIdx = -1;
+    // 1. O(1) exact-stride free list pop.
+    auto fit = a.freeByStride.find(need);
+    if (fit != a.freeByStride.end() && !fit->second.empty()) {
+        slotIdx = fit->second.back();
+        fit->second.pop_back();
     }
 
-    if (bestIdx == SIZE_MAX) {
+    if (slotIdx < 0) {
         // Pack multiple private __DATA slots into a single mmap chunk so VMA
         // count scales O(N / slotsPerChunk) instead of O(N).
-        const size_t slotsPerChunk = (need <= (1ULL << 20)) ? 64 :
+        const size_t slotsPerChunk = (need <= (64ULL << 10)) ? 256 :
+                                     (need <= (1ULL << 20)) ? 64 :
                                      (need <= (8ULL << 20)) ? 16 : 4;
         const size_t chunkBytes = need * slotsPerChunk;
         void *mem = ReserveAbovePageZero(chunkBytes);
@@ -629,18 +626,25 @@ bool hm_acquire_shared_text_data_slot(size_t dataBytes, uint64_t nominalDataBase
             return false;
         }
         a.chunks.push_back({mem, chunkBytes, need});
-        bestIdx = a.slots.size();
+        const int32_t firstIdx = static_cast<int32_t>(a.slots.size());
         auto *base = static_cast<uint8_t *>(mem);
+        auto &fl = a.freeByStride[need];
+        fl.reserve(fl.size() + slotsPerChunk);
         for (size_t k = 0; k < slotsPerChunk; ++k) {
             a.slots.push_back({base + k * need, need, false});
         }
+        slotIdx = firstIdx;
+        for (size_t k = slotsPerChunk - 1; k >= 1; --k) {
+            fl.push_back(firstIdx + static_cast<int32_t>(k));
+        }
     }
 
-    a.slots[bestIdx].inUse = true;
+    auto &meta = a.slots[static_cast<size_t>(slotIdx)];
+    meta.inUse = true;
     ++a.inUseCount;
-    out.base = a.slots[bestIdx].addr;
-    out.size = a.slots[bestIdx].stride;
-    out.slotId = static_cast<int32_t>(bestIdx);
+    out.base = meta.addr;
+    out.size = meta.stride;
+    out.slotId = slotIdx;
     out.dataDelta = static_cast<int64_t>(reinterpret_cast<uintptr_t>(out.base)) -
                     static_cast<int64_t>(nominalDataBase);
     return true;
@@ -658,6 +662,7 @@ void hm_release_shared_text_data_slot(HmSharedTextDataSlot &slot) noexcept {
         // Reclaim physical pages while keeping the VA reservation intact (0 VMA churn).
         (void)madvise(a.slots[idx].addr, a.slots[idx].stride, MADV_DONTNEED);
         a.slots[idx].inUse = false;
+        a.freeByStride[a.slots[idx].stride].push_back(slot.slotId);
         if (a.inUseCount > 0) --a.inUseCount;
     }
     slot = {};

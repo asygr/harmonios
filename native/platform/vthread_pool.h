@@ -45,11 +45,70 @@ struct HmVThreadWaiter {
     std::atomic<uintptr_t> state {kEmpty};
 };
 
+// Fixed-capacity lock-free Chase-Lev work-stealing deque for fibers.
+// Owner thread pushes/pops from bottom with zero mutex; thieves steal from top via CAS.
+class LockFreeFiberDeque {
+public:
+    static constexpr size_t kCapacity = 4096;
+    static constexpr size_t kMask = kCapacity - 1;
+
+    bool PushBottom(HmVThreadFiber *f) noexcept {
+        int64_t b = bottom_.load(std::memory_order_relaxed);
+        int64_t t = top_.load(std::memory_order_acquire);
+        if (b - t >= static_cast<int64_t>(kCapacity - 1)) {
+            return false;
+        }
+        ring_[static_cast<size_t>(b) & kMask].store(f, std::memory_order_relaxed);
+        bottom_.store(b + 1, std::memory_order_release);
+        return true;
+    }
+
+    HmVThreadFiber *PopBottom() noexcept {
+        int64_t b = bottom_.load(std::memory_order_relaxed) - 1;
+        bottom_.store(b, std::memory_order_seq_cst);
+        int64_t t = top_.load(std::memory_order_seq_cst);
+        if (t <= b) {
+            HmVThreadFiber *f = ring_[static_cast<size_t>(b) & kMask].load(std::memory_order_relaxed);
+            if (t == b) {
+                if (!top_.compare_exchange_strong(t, t + 1, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+                    f = nullptr;
+                }
+                bottom_.store(b + 1, std::memory_order_relaxed);
+            }
+            return f;
+        }
+        bottom_.store(b + 1, std::memory_order_relaxed);
+        return nullptr;
+    }
+
+    HmVThreadFiber *StealTop() noexcept {
+        int64_t t = top_.load(std::memory_order_acquire);
+        int64_t b = bottom_.load(std::memory_order_acquire);
+        if (t < b) {
+            HmVThreadFiber *f = ring_[static_cast<size_t>(t) & kMask].load(std::memory_order_relaxed);
+            if (top_.compare_exchange_strong(t, t + 1, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+                return f;
+            }
+        }
+        return nullptr;
+    }
+
+    size_t ApproxSize() const noexcept {
+        int64_t diff = bottom_.load(std::memory_order_relaxed) - top_.load(std::memory_order_relaxed);
+        return diff > 0 ? static_cast<size_t>(diff) : 0;
+    }
+
+private:
+    alignas(64) std::atomic<int64_t> top_ {0};
+    alignas(64) std::atomic<int64_t> bottom_ {0};
+    std::atomic<HmVThreadFiber *> ring_[kCapacity] {};
+};
+
 // Coalesced stack arena: packs many virtual thread stacks into large mmap
 // chunks so VMA count remains O(1) even with thousands of concurrent vthreads.
 class HmVThreadStackArena {
 public:
-    explicit HmVThreadStackArena(size_t stackBytes = 64 * 1024, size_t chunkSlots = 128);
+    explicit HmVThreadStackArena(size_t stackBytes = 64 * 1024, size_t chunkSlots = 256);
     ~HmVThreadStackArena();
 
     HmVThreadStackArena(const HmVThreadStackArena &) = delete;
@@ -83,15 +142,17 @@ struct HmVThreadPoolStats {
     size_t pendingBackground = 0;
     size_t stackArenaChunks = 0;
     uint64_t totalSwitches = 0;
+    uint64_t directFiberSwitches = 0;
     uint64_t directHandoffs = 0;
     uint64_t steals = 0;
     uint64_t totalTasksCompleted = 0;
 };
 
-// Global M:N virtual thread scheduler & work-stealing OS worker pool.
-// Features per-worker local run queues, lock-free direct IPC handoff
-// (`runNext`), work stealing, 8-byte lock-free waiters, fiber object pooling,
-// coalesced stack arena, and a single shared timer wheel thread.
+// Global M:N virtual thread scheduler & lock-free work-stealing OS worker pool.
+// Features Chase-Lev lock-free per-worker deques, Fiber-to-Fiber direct context
+// switching (bypassing WorkerLoop), lock-free direct IPC handoff (`runNext`),
+// 8-byte lock-free waiters, zero-allocation SpawnFiberRaw, coalesced stack
+// arena, and a single shared timer wheel thread.
 class HmVThreadPool {
 public:
     explicit HmVThreadPool(size_t osWorkers = 0, size_t stackBytes = 64 * 1024);
@@ -109,6 +170,13 @@ public:
                     int64_t dataDelta,
                     uint64_t ownerPid,
                     std::function<void()> fn);
+
+    // Zero-allocation fast fiber spawn (avoids std::function heap overhead).
+    bool SpawnFiberRaw(VThreadPriority priority,
+                       int64_t dataDelta,
+                       uint64_t ownerPid,
+                       void (*rawFn)(void *),
+                       void *rawArg);
 
     void SubmitTask(VThreadPriority priority, std::function<void()> fn);
 
@@ -135,11 +203,18 @@ private:
         std::function<void()> task;
     };
     struct alignas(64) WorkerLane {
+        // Lock-free hot paths:
+        std::atomic<HmVThreadFiber *> runNext {nullptr};
+        LockFreeFiberDeque fastFibers;
+
+        // Per-worker lock-free local caches (owner-only access):
+        std::vector<HmVThreadFiber *> localFreeFibers;
+        std::vector<uint8_t *> localFreeStacks;
+
+        // Fallback mutex queue for non-fiber tasks & overflow:
         std::mutex mu;
         std::deque<WorkItem> interactiveQ;
         std::deque<WorkItem> backgroundQ;
-        // Single-slot lock-free fast path for direct IPC handoff on the same core.
-        std::atomic<HmVThreadFiber *> runNext {nullptr};
     };
     struct TimerEntry {
         uint64_t id = 0;
@@ -151,9 +226,13 @@ private:
     void WorkerLoop(size_t workerIdx);
     void TimerLoop();
     void EnqueueFiber(HmVThreadFiber *fiber, bool preferDirectHandoff);
+    HmVThreadFiber *PopFastLocalFiber(size_t workerIdx);
     bool PopWork(size_t workerIdx, WorkItem &out);
     void NotifyOneIfSleeping();
+    void CommitPendingTransfer();
+    void SwitchFromCurrentFiber(uint8_t postAction, HmVThreadWaiter *waiter);
     HmVThreadFiber *AllocFiberObj();
+    uint8_t *AllocStack();
     void ReleaseFiber(HmVThreadFiber *fiber);
 
     size_t osWorkerCount_ = 0;
@@ -161,14 +240,12 @@ private:
 
     std::vector<std::unique_ptr<WorkerLane>> lanes_;
 
-    // Global overflow / external submission queues.
     mutable std::mutex globalMu_;
     std::condition_variable globalCv_;
     std::deque<WorkItem> globalInteractiveQ_;
     std::deque<WorkItem> globalBackgroundQ_;
     std::atomic<uint32_t> sleepingWorkers_ {0};
 
-    // Pooled fiber descriptors to avoid heap allocator lock contention.
     std::mutex fiberPoolMu_;
     std::vector<HmVThreadFiber *> freeFibers_;
 
@@ -176,6 +253,7 @@ private:
     std::atomic<size_t> activeItems_ {0};
     std::atomic<size_t> activeFibers_ {0};
     std::atomic<uint64_t> totalSwitches_ {0};
+    std::atomic<uint64_t> directFiberSwitches_ {0};
     std::atomic<uint64_t> directHandoffs_ {0};
     std::atomic<uint64_t> steals_ {0};
     std::atomic<uint64_t> totalTasksCompleted_ {0};

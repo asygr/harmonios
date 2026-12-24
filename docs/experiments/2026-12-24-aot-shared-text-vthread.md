@@ -52,19 +52,25 @@ Added a second optimization pass directly in production `HmVThreadPool` and `sha
 - **Inline `tpidrro_el0` TLS `data_delta` write + same-process skip** and **pooled `HmVThreadFiber` descriptors**.
 - **FastScratch AOT stubs** (`SharedTextStubMode::FastScratch`): eliminates stack spill traffic (16 B / 4 insns on OHOS, 24 B / 6 insns on macOS).
 
-| Scale (Procs / VThreads) | V1 Total | **V2 Total** | Speedup | V1 Throughput | **V2 Throughput** | V1 RSS | **V2 RSS** |
+| Scale (Procs / VThreads) | V1 Total | V2 Total | **V3 Total** | V1->V3 Speedup | V3 Direct Switch % | V1 RSS -> **V3 RSS** | V2 VMAs -> **V3 VMAs** |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 100 / 150 | 1.8 ms | **1.2 ms** | 1.5x | 2.25 M/s | **6.66 M/s (3.0x)** | 7.2 MB | **6.8 MB** |
-| 500 / 750 | 9.6 ms | **6.4 ms** | 1.5x | 2.04 M/s | **6.61 M/s (3.2x)** | 27.8 MB | **22.6 MB** |
-| 1,000 / 1,500 | 27.5 ms | **13.6 ms** | 2.0x | 1.37 M/s | **5.72 M/s (4.2x)** | 53.5 MB | **37.4 MB** |
-| 5,000 / 7,500 | 114.0 ms | **52.1 ms** | 2.2x | 0.88 M/s | **2.47 M/s (2.8x)** | 259.2 MB | **147.3 MB (-43%)** |
-| 10,000 / 15,000 | 275.6 ms | **101.9 ms** | 2.7x | 0.71 M/s | **2.74 M/s (3.9x)** | 515.5 MB | **263.9 MB (-49%)** |
-| 20,000 / 30,000 | 1,205.5 ms | **260.2 ms** | **4.6x** | 0.18 M/s | **1.07 M/s (5.9x)** | 862.3 MB | **602.4 MB (-30%)** |
+| 100 / 150 | 1.8 ms | 1.2 ms | **1.2 ms** | 1.5x | 69% | 7.2 MB -> **6.7 MB** | 85 -> **83** |
+| 500 / 750 | 9.6 ms | 6.4 ms | **5.7 ms** | 1.7x | **96%** | 27.8 MB -> **24.2 MB** | 97 -> **87** |
+| 1,000 / 1,500 | 27.5 ms | 13.6 ms | **10.4 ms** | **2.6x** | 78% | 53.5 MB -> **50.4 MB** | 106 -> **92** |
+| 2,000 / 3,000 | 47.4 ms | 52.3 ms | **27.2 ms** | 1.7x | **96%** | 105.0 MB -> **101.4 MB** | 131 -> **103** |
+| 5,000 / 7,500 | 114.0 ms | 52.1 ms | **37.4 ms** | **3.0x** | 84% | 259.2 MB -> **172.5 MB** | 179 -> **115** |
+| 10,000 / 15,000 | 275.6 ms | 101.9 ms | **85.5 ms** | **3.2x** | 76% | 515.5 MB -> **289.2 MB** | 257 -> **142** |
+| **20,000 / 30,000** | 1,205.5 ms | 260.2 ms | **162.2 ms** | **7.4x** | 71% | 862.3 MB -> **518.5 MB (-40%)** | 462 -> **182 (-61%)** |
+
+V3 key changes:
+- **O(1) per-stride free lists** in `SharedTextPrivateDataArena` (`native/platform/signed_guest_view.cpp`, eliminating O(N^2) linear scans at 20k procs) and 256 slots/chunk packing (313 chunks -> **80 chunks**).
+- **Lock-free Chase-Lev work-stealing deque (`LockFreeFiberDeque`)** + **1x Fiber-to-Fiber direct context switch** (bypasses `WorkerLoop` on up to **96%** of switches) + **zero-alloc `SpawnFiberRaw`** + **per-worker local fiber/stack caches**.
+- **`__attribute__((noinline))` TLS accessors** to prevent Clang `-O2` from caching a `thread_local` address in callee-saved registers across cross-core fiber migrations.
 
 ### 3.3 Production Component Tests
 - `tests/native_vthread_pool.cpp`:
   - `SharedTextPrivateDataArena`: 512 concurrent 256 KiB slots allocated in 8 chunks, zero cross-slot corruption, 100% reuse on release/re-acquire with 0 new chunks.
-  - `HmVThreadPool`: 2,000 cooperative fibers on 8 OS workers dropped from 37.0 ms (16 stackChunks) to **8.8 ms (4 stackChunks, 4.2x faster, -75% stack arena memory)**.
+  - `HmVThreadPool`: 2,000 cooperative fibers on 8 OS workers dropped from 37.0 ms (V1) -> 8.8 ms (V2) -> **5.5 ms (V3, 6.7x faster)**.
   - `SharedTimerWheel`: 1 fired, 1 canceled.
 - `cargo test --manifest-path tools/converter/Cargo.toml --lib shared_text_aot`: **2 passed; 0 failed**.
 - `cargo test --manifest-path tools/converter/Cargo.toml --lib cache_pack`: **8 passed; 0 failed** (1 ignored).

@@ -26,6 +26,7 @@ enum class FiberPostAction : uint8_t {
     None = 0,
     Requeue = 1,
     ParkOnWaiter = 2,
+    Finish = 3,
 };
 
 struct HmVThreadFiber {
@@ -36,8 +37,9 @@ struct HmVThreadFiber {
     uint64_t ownerPid = 0;
     uint8_t *stackBase = nullptr;
     size_t stackSize = 0;
+    void (*rawFn)(void *) = nullptr;
+    void *rawArg = nullptr;
     std::function<void()> fn;
-    std::atomic<bool> finished {false};
 };
 
 namespace {
@@ -58,13 +60,37 @@ thread_local HmVThreadFiber *tCurrentFiber = nullptr;
 thread_local HmVThreadPool *tWorkerPool = nullptr;
 thread_local size_t tWorkerIdx = SIZE_MAX;
 thread_local int64_t tBoundDelta = INT64_MIN;
+
+// Deferred post-switch state committed immediately on the destination stack
+// (enabling 1x Fiber-to-Fiber direct switches bypassing WorkerLoop!).
+thread_local HmVThreadFiber *tPrevFiber = nullptr;
 thread_local FiberPostAction tPostAction = FiberPostAction::None;
 thread_local HmVThreadWaiter *tParkWaiter = nullptr;
 
-// Fast inline TLS data_delta binding: skips writes when switching between
-// threads of the same virtual process and avoids pthread_setspecific() overhead
-// on macOS ARM64 by writing directly into the verified tpidrro_el0 TSD slot.
-inline void BindHostThreadDataDelta(int64_t delta) {
+// Noinline TLS accessors: prevents Clang -O2 from caching a thread_local
+// address in a callee-saved register across hm_vthread_switch() when a fiber
+// migrates from one OS worker thread to another via work stealing!
+__attribute__((noinline)) static HmVThreadFiber *TlsGetCurrentFiber() { return tCurrentFiber; }
+__attribute__((noinline)) static void TlsSetCurrentFiber(HmVThreadFiber *f) { tCurrentFiber = f; }
+__attribute__((noinline)) static HmVThreadPool *TlsGetWorkerPool() { return tWorkerPool; }
+__attribute__((noinline)) static size_t TlsGetWorkerIdx() { return tWorkerIdx; }
+__attribute__((noinline)) static HmVThreadContext *TlsGetWorkerCtx() { return &tWorkerCtx; }
+__attribute__((noinline)) static void TlsSetTransfer(HmVThreadFiber *prev, FiberPostAction act, HmVThreadWaiter *w) {
+    tPrevFiber = prev;
+    tPostAction = act;
+    tParkWaiter = w;
+}
+__attribute__((noinline)) static HmVThreadFiber *TlsTakeTransfer(FiberPostAction &act, HmVThreadWaiter *&w) {
+    HmVThreadFiber *prev = tPrevFiber;
+    act = tPostAction;
+    w = tParkWaiter;
+    tPrevFiber = nullptr;
+    tPostAction = FiberPostAction::None;
+    tParkWaiter = nullptr;
+    return prev;
+}
+
+__attribute__((noinline)) static void BindHostThreadDataDelta(int64_t delta) {
     if (tBoundDelta == delta) return;
     tBoundDelta = delta;
     const pthread_key_t key = EnsureDataDeltaKey();
@@ -75,19 +101,6 @@ inline void BindHostThreadDataDelta(int64_t delta) {
     slots[key] = delta;
 #else
     pthread_setspecific(key, reinterpret_cast<void *>(static_cast<intptr_t>(delta)));
-#endif
-}
-
-void YieldFiberToWorker(FiberPostAction action, HmVThreadWaiter *waiter = nullptr) {
-#if defined(__aarch64__)
-    HmVThreadFiber *fiber = tCurrentFiber;
-    if (!fiber) return;
-    tPostAction = action;
-    tParkWaiter = waiter;
-    hm_vthread_switch(&fiber->ctx, &tWorkerCtx);
-#else
-    (void)action;
-    (void)waiter;
 #endif
 }
 
@@ -154,7 +167,7 @@ size_t HmVThreadStackArena::ActiveStacks() const {
 // HmVThreadPool
 // ============================================================================
 HmVThreadPool::HmVThreadPool(size_t osWorkers, size_t stackBytes)
-    : stackArena_(stackBytes, 128) {
+    : stackArena_(stackBytes, 256) {
     (void)EnsureDataDeltaKey();
     if (osWorkers == 0) {
         if (const char *env = std::getenv("HM_VTHREAD_POOL_WORKERS")) {
@@ -182,6 +195,12 @@ HmVThreadPool::HmVThreadPool(size_t osWorkers, size_t stackBytes)
 
 HmVThreadPool::~HmVThreadPool() {
     Shutdown();
+    for (auto &lane : lanes_) {
+        for (auto *f : lane->localFreeFibers) delete f;
+        lane->localFreeFibers.clear();
+        for (auto *s : lane->localFreeStacks) stackArena_.Release(s);
+        lane->localFreeStacks.clear();
+    }
     std::lock_guard<std::mutex> lk(fiberPoolMu_);
     for (auto *f : freeFibers_) {
         delete f;
@@ -212,6 +231,17 @@ uint32_t HmVThreadPool::DataDeltaTlsKey() {
 }
 
 HmVThreadFiber *HmVThreadPool::AllocFiberObj() {
+    if (TlsGetWorkerPool() == this) {
+        const size_t widx = TlsGetWorkerIdx();
+        if (widx < lanes_.size()) {
+            auto &local = lanes_[widx]->localFreeFibers;
+            if (!local.empty()) {
+                HmVThreadFiber *f = local.back();
+                local.pop_back();
+                return f;
+            }
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(fiberPoolMu_);
         if (!freeFibers_.empty()) {
@@ -221,6 +251,21 @@ HmVThreadFiber *HmVThreadPool::AllocFiberObj() {
         }
     }
     return new HmVThreadFiber();
+}
+
+uint8_t *HmVThreadPool::AllocStack() {
+    if (TlsGetWorkerPool() == this) {
+        const size_t widx = TlsGetWorkerIdx();
+        if (widx < lanes_.size()) {
+            auto &local = lanes_[widx]->localFreeStacks;
+            if (!local.empty()) {
+                uint8_t *s = local.back();
+                local.pop_back();
+                return s;
+            }
+        }
+    }
+    return stackArena_.Acquire();
 }
 
 bool HmVThreadPool::SpawnFiber(VThreadPriority priority,
@@ -234,7 +279,7 @@ bool HmVThreadPool::SpawnFiber(VThreadPriority priority,
     return true;
 #else
     if (stopping_.load(std::memory_order_acquire) || !fn) return false;
-    uint8_t *stack = stackArena_.Acquire();
+    uint8_t *stack = AllocStack();
     if (!stack) return false;
 
     HmVThreadFiber *fiber = AllocFiberObj();
@@ -245,8 +290,45 @@ bool HmVThreadPool::SpawnFiber(VThreadPriority priority,
     fiber->ownerPid = ownerPid;
     fiber->stackBase = stack;
     fiber->stackSize = stackArena_.StackBytes();
+    fiber->rawFn = nullptr;
+    fiber->rawArg = nullptr;
     fiber->fn = std::move(fn);
-    fiber->finished.store(false, std::memory_order_relaxed);
+
+    const uintptr_t top = (reinterpret_cast<uintptr_t>(stack + fiber->stackSize) - 16) & ~0xFULL;
+    fiber->ctx.sp = top;
+    fiber->ctx.x19 = reinterpret_cast<uint64_t>(fiber);
+    fiber->ctx.x30 = reinterpret_cast<uint64_t>(&hm_vthread_trampoline);
+
+    activeItems_.fetch_add(1, std::memory_order_acq_rel);
+    activeFibers_.fetch_add(1, std::memory_order_acq_rel);
+    EnqueueFiber(fiber, false);
+    return true;
+#endif
+}
+
+bool HmVThreadPool::SpawnFiberRaw(VThreadPriority priority,
+                                  int64_t dataDelta,
+                                  uint64_t ownerPid,
+                                  void (*rawFn)(void *),
+                                  void *rawArg) {
+#if !defined(__aarch64__)
+    return SpawnFiber(priority, dataDelta, ownerPid, [rawFn, rawArg]() { rawFn(rawArg); });
+#else
+    if (stopping_.load(std::memory_order_acquire) || !rawFn) return false;
+    uint8_t *stack = AllocStack();
+    if (!stack) return false;
+
+    HmVThreadFiber *fiber = AllocFiberObj();
+    fiber->ctx = {};
+    fiber->pool = this;
+    fiber->priority = priority;
+    fiber->dataDelta = dataDelta;
+    fiber->ownerPid = ownerPid;
+    fiber->stackBase = stack;
+    fiber->stackSize = stackArena_.StackBytes();
+    fiber->rawFn = rawFn;
+    fiber->rawArg = rawArg;
+    fiber->fn = nullptr;
 
     const uintptr_t top = (reinterpret_cast<uintptr_t>(stack + fiber->stackSize) - 16) & ~0xFULL;
     fiber->ctx.sp = top;
@@ -308,30 +390,93 @@ void HmVThreadPool::CancelTimer(uint64_t timerId) {
     }
 }
 
+__attribute__((noinline)) void HmVThreadPool::CommitPendingTransfer() {
+    FiberPostAction action = FiberPostAction::None;
+    HmVThreadWaiter *w = nullptr;
+    HmVThreadFiber *prev = TlsTakeTransfer(action, w);
+    if (!prev) return;
+
+    if (action == FiberPostAction::Finish) {
+        ReleaseFiber(prev);
+    } else if (action == FiberPostAction::Requeue) {
+        EnqueueFiber(prev, false);
+    } else if (action == FiberPostAction::ParkOnWaiter && w) {
+        uintptr_t expected = HmVThreadWaiter::kEmpty;
+        if (!w->state.compare_exchange_strong(
+                expected, reinterpret_cast<uintptr_t>(prev),
+                std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+            if (expected == HmVThreadWaiter::kSignaled) {
+                w->state.compare_exchange_strong(
+                    expected, HmVThreadWaiter::kEmpty,
+                    std::memory_order_seq_cst, std::memory_order_relaxed);
+            }
+            EnqueueFiber(prev, true);
+        }
+    }
+}
+
+HmVThreadFiber *HmVThreadPool::PopFastLocalFiber(size_t workerIdx) {
+    auto &lane = *lanes_[workerIdx];
+    if (HmVThreadFiber *fast = lane.runNext.exchange(nullptr, std::memory_order_acq_rel)) {
+        return fast;
+    }
+    return lane.fastFibers.PopBottom();
+}
+
+__attribute__((noinline)) void HmVThreadPool::SwitchFromCurrentFiber(uint8_t postActionRaw, HmVThreadWaiter *waiter) {
+#if defined(__aarch64__)
+    HmVThreadFiber *cur = TlsGetCurrentFiber();
+    if (!cur) return;
+    totalSwitches_.fetch_add(1, std::memory_order_relaxed);
+
+    TlsSetTransfer(cur, static_cast<FiberPostAction>(postActionRaw), waiter);
+
+    // Fiber-to-Fiber Direct Switch fast path: bypass WorkerLoop entirely!
+    if (TlsGetWorkerPool() == this) {
+        const size_t widx = TlsGetWorkerIdx();
+        if (widx < lanes_.size()) {
+            if (HmVThreadFiber *next = PopFastLocalFiber(widx)) {
+                directFiberSwitches_.fetch_add(1, std::memory_order_relaxed);
+                TlsSetCurrentFiber(next);
+                BindHostThreadDataDelta(next->dataDelta);
+                hm_vthread_switch(&cur->ctx, &next->ctx);
+                CommitPendingTransfer();
+                return;
+            }
+        }
+    }
+
+    // No fast local fiber available -> return to WorkerLoop for global pull / steal.
+    hm_vthread_switch(&cur->ctx, TlsGetWorkerCtx());
+    CommitPendingTransfer();
+#else
+    (void)postActionRaw;
+    (void)waiter;
+#endif
+}
+
 void HmVThreadPool::YieldCurrent() {
-    if (!tCurrentFiber) {
+    HmVThreadFiber *cur = TlsGetCurrentFiber();
+    if (!cur) {
         std::this_thread::yield();
         return;
     }
-    tCurrentFiber->pool->totalSwitches_.fetch_add(1, std::memory_order_relaxed);
-    YieldFiberToWorker(FiberPostAction::Requeue);
+    cur->pool->SwitchFromCurrentFiber(static_cast<uint8_t>(FiberPostAction::Requeue), nullptr);
 }
 
 void HmVThreadPool::ParkCurrent(HmVThreadWaiter &waiter) {
-    if (!tCurrentFiber) return;
-    // Fast lock-free check: if already signaled before park, consume and return immediately!
+    HmVThreadFiber *cur = TlsGetCurrentFiber();
+    if (!cur) return;
     uintptr_t expected = HmVThreadWaiter::kSignaled;
     if (waiter.state.compare_exchange_strong(
             expected, HmVThreadWaiter::kEmpty,
             std::memory_order_seq_cst, std::memory_order_relaxed)) {
         return;
     }
-    tCurrentFiber->pool->totalSwitches_.fetch_add(1, std::memory_order_relaxed);
-    YieldFiberToWorker(FiberPostAction::ParkOnWaiter, &waiter);
+    cur->pool->SwitchFromCurrentFiber(static_cast<uint8_t>(FiberPostAction::ParkOnWaiter), &waiter);
 }
 
 void HmVThreadPool::Wake(HmVThreadWaiter &waiter) {
-    // seq_cst prevents ARM64 Store-Load reordering with the caller's condition store.
     uintptr_t cur = waiter.state.load(std::memory_order_seq_cst);
     for (;;) {
         if (cur == HmVThreadWaiter::kSignaled) {
@@ -344,7 +489,6 @@ void HmVThreadPool::Wake(HmVThreadWaiter &waiter) {
                 return;
             }
         } else {
-            // A parked HmVThreadFiber* is waiting: claim it and wake with direct handoff!
             if (waiter.state.compare_exchange_weak(
                     cur, HmVThreadWaiter::kEmpty,
                     std::memory_order_seq_cst, std::memory_order_seq_cst)) {
@@ -359,26 +503,33 @@ void HmVThreadPool::Wake(HmVThreadWaiter &waiter) {
 }
 
 uint64_t HmVThreadPool::CurrentOwnerPid() {
-    return tCurrentFiber ? tCurrentFiber->ownerPid : 0;
+    HmVThreadFiber *f = TlsGetCurrentFiber();
+    return f ? f->ownerPid : 0;
 }
 
 int64_t HmVThreadPool::CurrentDataDelta() {
-    return tCurrentFiber ? tCurrentFiber->dataDelta : 0;
+    HmVThreadFiber *f = TlsGetCurrentFiber();
+    return f ? f->dataDelta : 0;
 }
 
 bool HmVThreadPool::InFiber() {
-    return tCurrentFiber != nullptr;
+    return TlsGetCurrentFiber() != nullptr;
 }
 
 void HmVThreadPool::RunFiberEntry(HmVThreadFiber *fiber) {
-    if (fiber && fiber->fn) {
-        fiber->fn();
+    // First thing on a brand-new fiber stack: commit the previous fiber if we
+    // arrived via a Fiber-to-Fiber direct switch!
+    if (fiber && fiber->pool) {
+        fiber->pool->CommitPendingTransfer();
     }
     if (fiber) {
-        fiber->finished.store(true, std::memory_order_release);
-        fiber->pool->totalSwitches_.fetch_add(1, std::memory_order_relaxed);
+        if (fiber->rawFn) {
+            fiber->rawFn(fiber->rawArg);
+        } else if (fiber->fn) {
+            fiber->fn();
+        }
+        fiber->pool->SwitchFromCurrentFiber(static_cast<uint8_t>(FiberPostAction::Finish), nullptr);
     }
-    YieldFiberToWorker(FiberPostAction::None);
 }
 
 inline void HmVThreadPool::NotifyOneIfSleeping() {
@@ -390,19 +541,24 @@ inline void HmVThreadPool::NotifyOneIfSleeping() {
 
 void HmVThreadPool::EnqueueFiber(HmVThreadFiber *fiber, bool preferDirectHandoff) {
     if (!fiber) return;
-    if (tWorkerPool == this && tWorkerIdx < lanes_.size()) {
-        auto &lane = *lanes_[tWorkerIdx];
+    if (TlsGetWorkerPool() == this) {
+        const size_t widx = TlsGetWorkerIdx();
+        if (widx < lanes_.size()) {
+            auto &lane = *lanes_[widx];
         if (preferDirectHandoff) {
-            // Lock-free direct IPC handoff: place woken fiber into this core's
-            // `runNext` slot for immediate cache-hot execution.
             HmVThreadFiber *prev = lane.runNext.exchange(fiber, std::memory_order_acq_rel);
             directHandoffs_.fetch_add(1, std::memory_order_relaxed);
             if (!prev) {
                 return;
             }
-            // Demote previous runNext into our local queue.
             fiber = prev;
         }
+        // Lock-free Chase-Lev push!
+        if (lane.fastFibers.PushBottom(fiber)) {
+            NotifyOneIfSleeping();
+            return;
+        }
+        // Overflow fallback to mutex queue
         {
             std::lock_guard<std::mutex> lk(lane.mu);
             WorkItem item;
@@ -415,6 +571,7 @@ void HmVThreadPool::EnqueueFiber(HmVThreadFiber *fiber, bool preferDirectHandoff
         }
         NotifyOneIfSleeping();
         return;
+        }
     }
 
     {
@@ -433,13 +590,13 @@ void HmVThreadPool::EnqueueFiber(HmVThreadFiber *fiber, bool preferDirectHandoff
 bool HmVThreadPool::PopWork(size_t workerIdx, WorkItem &out) {
     auto &lane = *lanes_[workerIdx];
 
-    // 1. Zero-lock fast path: direct handoff slot on this core.
-    if (HmVThreadFiber *fast = lane.runNext.exchange(nullptr, std::memory_order_acq_rel)) {
+    // 1. Zero-lock fast path: direct handoff slot + Chase-Lev local deque.
+    if (HmVThreadFiber *fast = PopFastLocalFiber(workerIdx)) {
         out.fiber = fast;
         return true;
     }
 
-    // 2. Local run queue (Interactive before Background).
+    // 2. Local fallback mutex queue (tasks / overflow).
     {
         std::lock_guard<std::mutex> lk(lane.mu);
         if (!lane.interactiveQ.empty()) {
@@ -454,9 +611,9 @@ bool HmVThreadPool::PopWork(size_t workerIdx, WorkItem &out) {
         }
     }
 
-    // 3. Batch-pull up to 16 items from the global queue (never nest locks!).
+    // 3. Batch-pull up to 32 items from global queue into our lock-free deque.
     {
-        WorkItem batchBuf[15];
+        WorkItem batchBuf[31];
         size_t batchCount = 0;
         bool isInteractive = false;
         bool got = false;
@@ -467,7 +624,7 @@ bool HmVThreadPool::PopWork(size_t workerIdx, WorkItem &out) {
                 out = std::move(src.front());
                 src.pop_front();
                 isInteractive = interactive;
-                batchCount = std::min<size_t>(src.size(), 15);
+                batchCount = std::min<size_t>(src.size(), 31);
                 for (size_t i = 0; i < batchCount; ++i) {
                     batchBuf[i] = std::move(src.front());
                     src.pop_front();
@@ -477,21 +634,27 @@ bool HmVThreadPool::PopWork(size_t workerIdx, WorkItem &out) {
             got = pullBatch(globalInteractiveQ_, true) || pullBatch(globalBackgroundQ_, false);
         }
         if (got) {
-            if (batchCount > 0) {
+            for (size_t i = 0; i < batchCount; ++i) {
+                if (batchBuf[i].fiber && lane.fastFibers.PushBottom(batchBuf[i].fiber)) {
+                    continue;
+                }
                 std::lock_guard<std::mutex> llk(lane.mu);
                 auto &dst = isInteractive ? lane.interactiveQ : lane.backgroundQ;
-                for (size_t i = 0; i < batchCount; ++i) {
-                    dst.push_back(std::move(batchBuf[i]));
-                }
+                dst.push_back(std::move(batchBuf[i]));
             }
             return true;
         }
     }
 
-    // 4. Work stealing from sibling lanes (never nest locks -> zero AB-BA deadlock).
+    // 4. Lock-free work stealing from sibling lanes!
     const size_t n = lanes_.size();
     for (size_t offset = 1; offset < n; ++offset) {
         auto &victim = *lanes_[(workerIdx + offset) % n];
+        if (HmVThreadFiber *vf = victim.fastFibers.StealTop()) {
+            out.fiber = vf;
+            steals_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
         if (HmVThreadFiber *vf = victim.runNext.exchange(nullptr, std::memory_order_acq_rel)) {
             out.fiber = vf;
             steals_.fetch_add(1, std::memory_order_relaxed);
@@ -519,12 +682,13 @@ bool HmVThreadPool::PopWork(size_t workerIdx, WorkItem &out) {
             got = stealHalf(victim.interactiveQ, true) || stealHalf(victim.backgroundQ, false);
         }
         if (got) {
-            if (stolenCount > 0) {
+            for (size_t i = 0; i < stolenCount; ++i) {
+                if (stolenBuf[i].fiber && lane.fastFibers.PushBottom(stolenBuf[i].fiber)) {
+                    continue;
+                }
                 std::lock_guard<std::mutex> llk(lane.mu);
                 auto &dst = isInteractive ? lane.interactiveQ : lane.backgroundQ;
-                for (size_t i = 0; i < stolenCount; ++i) {
-                    dst.push_back(std::move(stolenBuf[i]));
-                }
+                dst.push_back(std::move(stolenBuf[i]));
             }
             steals_.fetch_add(1, std::memory_order_relaxed);
             return true;
@@ -538,8 +702,25 @@ void HmVThreadPool::ReleaseFiber(HmVThreadFiber *fiber) {
     if (!fiber) return;
     uint8_t *stack = fiber->stackBase;
     fiber->fn = nullptr;
+    fiber->rawFn = nullptr;
+    fiber->rawArg = nullptr;
     fiber->stackBase = nullptr;
-    {
+
+    if (TlsGetWorkerPool() == this) {
+        const size_t widx = TlsGetWorkerIdx();
+        if (widx < lanes_.size()) {
+            auto &lane = *lanes_[widx];
+            if (lane.localFreeFibers.size() < 256) {
+                lane.localFreeFibers.push_back(fiber);
+                fiber = nullptr;
+            }
+            if (stack && lane.localFreeStacks.size() < 256) {
+                lane.localFreeStacks.push_back(stack);
+                stack = nullptr;
+            }
+        }
+    }
+    if (fiber) {
         std::lock_guard<std::mutex> lk(fiberPoolMu_);
         if (freeFibers_.size() < 4096) {
             freeFibers_.push_back(fiber);
@@ -547,7 +728,10 @@ void HmVThreadPool::ReleaseFiber(HmVThreadFiber *fiber) {
             delete fiber;
         }
     }
-    stackArena_.Release(stack);
+    if (stack) {
+        stackArena_.Release(stack);
+    }
+
     activeFibers_.fetch_sub(1, std::memory_order_acq_rel);
     totalTasksCompleted_.fetch_add(1, std::memory_order_relaxed);
     if (activeItems_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -560,8 +744,6 @@ void HmVThreadPool::WorkerLoop(size_t workerIdx) {
 #if defined(__linux__) || defined(__OHOS__)
     prctl(PR_SET_NAME, "hm:vthread", 0, 0, 0);
 #endif
-    // Ensure this OS worker thread's TSD slot is initialized once before
-    // fast-path direct writes in BindHostThreadDataDelta().
     pthread_setspecific(EnsureDataDeltaKey(), nullptr);
     tWorkerPool = this;
     tWorkerIdx = workerIdx;
@@ -575,7 +757,6 @@ void HmVThreadPool::WorkerLoop(size_t workerIdx) {
                 break;
             }
             sleepingWorkers_.fetch_add(1, std::memory_order_acq_rel);
-            // Re-check once after publishing sleeping state to avoid missed wakeups.
             if (!PopWork(workerIdx, item)) {
                 std::unique_lock<std::mutex> lk(globalMu_);
                 if (globalInteractiveQ_.empty() && globalBackgroundQ_.empty() &&
@@ -594,35 +775,9 @@ void HmVThreadPool::WorkerLoop(size_t workerIdx) {
             HmVThreadFiber *fiber = item.fiber;
             BindHostThreadDataDelta(fiber->dataDelta);
             tCurrentFiber = fiber;
-            tPostAction = FiberPostAction::None;
-            tParkWaiter = nullptr;
-
             hm_vthread_switch(&tWorkerCtx, &fiber->ctx);
-
             tCurrentFiber = nullptr;
-
-            if (fiber->finished.load(std::memory_order_acquire)) {
-                ReleaseFiber(fiber);
-            } else if (tPostAction == FiberPostAction::Requeue) {
-                EnqueueFiber(fiber, false);
-            } else if (tPostAction == FiberPostAction::ParkOnWaiter && tParkWaiter) {
-                HmVThreadWaiter *w = tParkWaiter;
-                tParkWaiter = nullptr;
-                // Lock-free post-switch park commit:
-                // Try Empty -> fiber*. If a wake already raced in (Signaled),
-                // consume Signaled -> Empty and immediately re-enqueue.
-                uintptr_t expected = HmVThreadWaiter::kEmpty;
-                if (!w->state.compare_exchange_strong(
-                        expected, reinterpret_cast<uintptr_t>(fiber),
-                        std::memory_order_seq_cst, std::memory_order_seq_cst)) {
-                    if (expected == HmVThreadWaiter::kSignaled) {
-                        w->state.compare_exchange_strong(
-                            expected, HmVThreadWaiter::kEmpty,
-                            std::memory_order_seq_cst, std::memory_order_relaxed);
-                    }
-                    EnqueueFiber(fiber, true);
-                }
-            }
+            CommitPendingTransfer();
 #endif
         } else if (item.task) {
             item.task();
@@ -709,6 +864,7 @@ HmVThreadPoolStats HmVThreadPool::Stats() const {
     s.activeFibers = activeFibers_.load(std::memory_order_acquire);
     s.stackArenaChunks = stackArena_.ChunkCount();
     s.totalSwitches = totalSwitches_.load(std::memory_order_acquire);
+    s.directFiberSwitches = directFiberSwitches_.load(std::memory_order_acquire);
     s.directHandoffs = directHandoffs_.load(std::memory_order_acquire);
     s.steals = steals_.load(std::memory_order_acquire);
     s.totalTasksCompleted = totalTasksCompleted_.load(std::memory_order_acquire);
@@ -718,6 +874,7 @@ HmVThreadPoolStats HmVThreadPool::Stats() const {
         s.pendingBackground += globalBackgroundQ_.size();
     }
     for (const auto &lane : lanes_) {
+        s.pendingBackground += lane->fastFibers.ApproxSize();
         std::lock_guard<std::mutex> lk(lane->mu);
         s.pendingInteractive += lane->interactiveQ.size();
         s.pendingBackground += lane->backgroundQ.size();
