@@ -1129,12 +1129,32 @@ void InstallAuxiliaryContentWindowTouchGuard(GuestSceneCalls &calls)
     if (!cls) return;
     static uint64_t sLastAuxWindowPid = 0;
     const uint64_t pid = CurrentSession().logicalPid;
-    if (pid == sLastAuxWindowPid && gOrigAuxWindowPointInside) return;
-    void *orig = hm::probe::kits::SwizzleInstanceMethod(
-        calls, cls, "pointInside:withEvent:",
-        reinterpret_cast<void *>(&HookAuxWindowPointInside));
-    if (orig) {
-        gOrigAuxWindowPointInside = reinterpret_cast<PointInsideImp>(orig);
+    if (pid == sLastAuxWindowPid) return;
+    void *sel = calls.selector("pointInside:withEvent:");
+    if (!sel) return;
+    using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+    const auto addMethod = reinterpret_cast<AddMethodFn>(
+        GuestObjcRuntimeSymbol("_class_addMethod"));
+    bool installed = false;
+    if (addMethod) {
+        SyncCurrentGuestX18();
+        // Add override directly on SBWindowSceneAuxiliaryContentWindow so we
+        // never clobber UIView's inherited -pointInside:withEvent: method!
+        installed = addMethod(
+            cls, sel, reinterpret_cast<void *>(&HookAuxWindowPointInside),
+            "B40@0:8{CGPoint=dd}16@32");
+    }
+    if (!installed) {
+        // Class already defines its own -pointInside:withEvent:; safe to swizzle.
+        void *orig = hm::probe::kits::SwizzleInstanceMethod(
+            calls, cls, "pointInside:withEvent:",
+            reinterpret_cast<void *>(&HookAuxWindowPointInside));
+        if (orig) {
+            gOrigAuxWindowPointInside = reinterpret_cast<PointInsideImp>(orig);
+            installed = true;
+        }
+    }
+    if (installed) {
         sLastAuxWindowPid = pid;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
             "Installed SBWindowSceneAuxiliaryContentWindow touch guard on pid=%{public}llu",

@@ -4264,28 +4264,6 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
         let byte_len = count * std::mem::size_of::<HidDigitizerElement>();
         let raw_bytes =
             unsafe { std::slice::from_raw_parts(elements.as_ptr().cast::<u8>(), byte_len) };
-        static HID_TOUCH_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
-        if HID_TOUCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 8 {
-            let line = format!(
-                "SimHidTouchDeliver: owner_pid={} notify_port=0x{:x} node_id=0x{:x} queue_ready={} phase={} x={:.3} y={:.3} mask=0x{:x}",
-                hid.services[svc_idx].owner_pid,
-                hid.services[svc_idx].notify_port,
-                node_id,
-                !hid.services[svc_idx].host_queue.is_null(),
-                phase,
-                cx,
-                cy,
-                change
-            );
-            eprintln!("{line}");
-            #[cfg(target_os = "linux")]
-            if let Ok(cs) = std::ffi::CString::new(line) {
-                extern "C" {
-                    fn hm_hw_log_str(msg: *const std::ffi::c_char);
-                }
-                unsafe { hm_hw_log_str(cs.as_ptr()); }
-            }
-        }
         (
             hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes, true),
             orient_notify,
