@@ -1,3 +1,28 @@
+### 2026-12-25 主模拟器（iOS 27.3 `24C69` / `v1001415`）性能优化实测（线程 `-29.1%`、匿名内存 `-26.5%`、热启 `-11.8%`）与 iPhone Duo `2853×2007 @3x` 真展开验证
+
+- **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`），完整运行环境重建后部署 `v1001415`（`hmruntime payloadSha256=2dff648a3d29749d`、`harmonios payloadSha256=f32255c49169f288`）。
+- **1. 主模拟器运行时优化与真机对比（标准 `ioscache`）**：
+  - **改动**：
+    - [workers.h](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.h) + [workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp)：将 `GuestWorkers` 工作队列线程池改为**按需懒加载**（初始仅启动 `2` 个后台 / `4` 个交互 OS 线程，仅在 `workersBusy >= workersLaunched` 时动态扩容至 `activeWorkerCount`）。
+    - [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)：对 `<= 512 KiB`（`totalPages <= 32`）的小型数据映射整段一次缺页合并，减少 VMA 碎片与缺页陷入次数。
+    - [signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp)：调整 `kArenaForegroundReserve`（`6 → 4`）与 `keepHeadroom`（`>60 ? 2 : (>56 ? 1 : 0)`），释放更多后台并发槽位。
+  - **真机实测对比（`iPhone 17 Pro Max` 机型 / iOS 27.3 `24C69`）**：
+    - **热启 `BOOT_READY`**：`35.27s` → **`31.11s`**（`-4.16s / -11.8%`，`backboardd` 首帧 **`15.4s`**）
+    - **宿主 OS 线程数 (`Threads`)**：`724` → **`513–526`**（**`-211` 线程 / `-29.1%`**）
+    - **匿名内存 (`RssAnon`)**：`837 MB` → **`615–643 MB`**（**`-222 MB / -26.5%`**）
+    - **总 `PSS`**：`2.30 GB` → **`2.06 GB`**（**`-237 MB / -10.3%`**）
+    - **总 `VMA` 数**：`39,776` → **`38,259`**（`-1,517` VMAs）
+    - **`CacheVaArena` 并发槽位**：`55`（`49 bg + 6 fg`）→ **`56`**（`52 bg + 4 fg`，`+3` 后台槽位；Duo `6415 MB` 缓存下达 **`58`** 槽位）
+    - **设置与 Wi-Fi 实测**：`open com.apple.Preferences` 正常启动；设置 → Wi-Fi 显示已连接 `✓ Cinnamoroll_5G`（满 3 格信号），点 `(i)` 显示真实 IPv4（`10.0.0.140` / `255.255.255.0` / `10.0.0.1`），[main_wifi_page.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/main_wifi_page.jpeg)、[main_wifi_info.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/main_wifi_info.jpeg)。
+  - **并发进程突破 100+ 的架构边界说明**：
+    - 39-bit ARM64 用户态虚拟地址空间（`512 GB`）在标准全量映射模式下（每进程 `6.626 GB`）物理上限约为 `56–60` 槽位且 VMA 已达 `38k/65.5k`。要实现 `100+` 并发进程，必须完成 **Shared-`__TEXT` + Private-`__DATA`** 中 `libswiftCore` 32-bit `RelativeDirectPointer` 指针同一性分裂问题（`0x61...` vs `0x62...`）。
+- **2. iPhone Duo（`iPhone19,4` / `hmc_9096`）与 Wi-Fi 底层修复**：
+  - [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：新增 `duoCommittedPosture`，修复 `animateDuoHingeTo` 中间帧提前改写 `duoPosture` 导致动画结束时 `displayChanged == false`、从未调用 `setIosSimulatorDisplayGeometry` 的 bug。
+  - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)：展开态 `2853×2007` 切为原生 `1.0` 缩放（`2853×2007 @3x` / `951×669 pt @3x`）；为 `IO80211Controller` / `IO80211Interface` 补齐 `WiFiHardwareHealthy = true`（实测 `wifid` `IOServiceMatched found=2`）。
+  - [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)：每次启动同步宿主实时 `IPv4`/`DNS` 至 `SystemConfiguration/preferences.plist`。
+  - **真机实测**：点击「展开」成功触发 `backboardd` + `SpringBoard` 热重启并切至原生 **`2853×2007 @3x`**（`stride=11520`，[duo_v1415_unfolded.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/duo_v1415_unfolded.jpeg)）。
+  - **待续项**：① Shared-`__TEXT` `libswiftCore` 指针同一性攻关以真正解锁 `100+` 并发进程；② 原生状态栏 Wi-Fi 图标（`SBWiFiManager` → `systemstatusd`）；③ Duo 热重启 `backboardd` 后 HID 队列重绑与 AssistiveTouch 菜单响应。
+
 ### 2026-12-25 PR #21 Shared-`__TEXT` 真机实测（`MRT-AL10` / iPhone Duo iOS 27.3 `24C69` / `v1001431`）：`launchd` 完整启动并拉起子进程（`VmSize 431GB → 67GB`、`PSS 58MB`），定位 `libobjc` / `libswiftCore` 指针同一性边界
 
 - **已完成并真机验证（`10.0.0.140:37269` `MRT-AL10`，`vCode 1001431`，Shared-`__TEXT` `hmc_9096.hsp`）**：

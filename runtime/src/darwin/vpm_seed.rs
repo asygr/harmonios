@@ -1165,19 +1165,58 @@ pub fn seed_simulator_boot_preferences(ios_root: &Path) {
     let _ = std::fs::create_dir_all(&managed);
     let _ = std::fs::create_dir_all(&mobile_prefs);
     let _ = std::fs::create_dir_all(&keybags);
-    // Register en0 as an AirPort/Wi-Fi service in SystemConfiguration preferences.plist
+    // Register en0 as an AirPort/Wi-Fi service with live host IPv4/DNS in
+    // SystemConfiguration preferences.plist so configd's IPConfiguration.bundle
+    // + IPMonitor.bundle publish State:/Network/Service/fun.oboard.harmonios.en0/IPv4
+    // and promote en0 to State:/Network/Global/IPv4 (PrimaryInterface = en0).
     let sc_dir = var_dir.join("preferences/SystemConfiguration");
     let _ = std::fs::create_dir_all(&sc_dir);
     let sc_prefs = sc_dir.join("preferences.plist");
-    if !sc_prefs.exists() {
+    {
         const WIFI_SVC_ID: &str = "fun.oboard.harmonios.en0";
+        let wifi_info = crate::darwin::wifi::current_info();
+        let (addr, mask, gw) = if wifi_info.online {
+            (wifi_info.ipv4_addr, wifi_info.ipv4_mask, wifi_info.ipv4_gateway)
+        } else {
+            ([10, 0, 2, 15], [255, 255, 255, 0], [10, 0, 2, 2])
+        };
+        let fmt_ip = |ip: [u8; 4]| format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
         let mut iface = plist::Dictionary::new();
         iface.insert("DeviceName".into(), plist::Value::String("en0".into()));
         iface.insert("Hardware".into(), plist::Value::String("AirPort".into()));
         iface.insert("Type".into(), plist::Value::String("Ethernet".into()));
         iface.insert("UserDefinedName".into(), plist::Value::String("Wi-Fi".into()));
+        let mut svc_ipv4 = plist::Dictionary::new();
+        svc_ipv4.insert("ConfigMethod".into(), plist::Value::String("Manual".into()));
+        svc_ipv4.insert(
+            "Addresses".into(),
+            plist::Value::Array(vec![plist::Value::String(fmt_ip(addr))]),
+        );
+        svc_ipv4.insert(
+            "SubnetMasks".into(),
+            plist::Value::Array(vec![plist::Value::String(fmt_ip(mask))]),
+        );
+        if gw != [0, 0, 0, 0] {
+            svc_ipv4.insert("Router".into(), plist::Value::String(fmt_ip(gw)));
+        }
+        let mut svc_dns = plist::Dictionary::new();
+        let dns_vals: Vec<plist::Value> = if !wifi_info.dns_servers.is_empty() {
+            wifi_info
+                .dns_servers
+                .iter()
+                .map(|ip| plist::Value::String(fmt_ip(*ip)))
+                .collect()
+        } else if gw != [0, 0, 0, 0] {
+            vec![plist::Value::String(fmt_ip(gw))]
+        } else {
+            vec![plist::Value::String("8.8.8.8".into())]
+        };
+        svc_dns.insert("ServerAddresses".into(), plist::Value::Array(dns_vals));
+
         let mut svc = plist::Dictionary::new();
         svc.insert("Interface".into(), plist::Value::Dictionary(iface));
+        svc.insert("IPv4".into(), plist::Value::Dictionary(svc_ipv4));
+        svc.insert("DNS".into(), plist::Value::Dictionary(svc_dns));
         svc.insert("UserDefinedName".into(), plist::Value::String("Wi-Fi".into()));
         let mut services = plist::Dictionary::new();
         services.insert(WIFI_SVC_ID.into(), plist::Value::Dictionary(svc));

@@ -603,14 +603,11 @@ pub fn display_render_scale() -> f32 {
     if bits != 0 {
         f32::from_bits(bits).clamp(0.40, 1.0)
     } else if crate::darwin::sysctl::is_iphone_duo() {
-        // Outer cover display (1398×2034): native @3x -> exact 466×678 pt.
-        // Inner unfolded display (2853×2007): 2/3 scale -> 1902×1338 @2x ->
-        // exact 951×669 pt logical size at 44% of the pixel cost.
-        if PANEL_WIDTH.load(Ordering::Acquire) <= PANEL_HEIGHT.load(Ordering::Acquire) {
-            1.0
-        } else {
-            2.0 / 3.0
-        }
+        // Both outer cover display (1398×2034 @3x -> 466×678 pt) and inner
+        // unfolded display (2853×2007 @3x -> 951×669 pt) use native @3x so
+        // MobileGestalt / SpringBoardHome match (artwork-device-subtype=2853,
+        // artwork-scale-factor=3) and select the proper Duo inner layout.
+        1.0
     } else {
         default_render_scale_for_panel(
             PANEL_WIDTH.load(Ordering::Acquire),
@@ -2839,6 +2836,7 @@ fn add_network_stack(reg: &mut SimRegistry) {
                         ("IOProviderClass", OsValue::str("AppleARMIODevice")),
                         ("IOMACAddress", OsValue::data(EN0_MAC.to_vec())),
                         ("IOBuiltin", OsValue::Bool(true)),
+                        ("WiFiHardwareHealthy", OsValue::Bool(true)),
                     ]),
                     parent: Some(bus_idx),
                     children: Vec::new(),
@@ -2872,6 +2870,7 @@ fn add_network_stack(reg: &mut SimRegistry) {
                         ("IOPrimaryInterface", OsValue::Bool(true)),
                         ("IO80211InterfaceRole", OsValue::str("Infrastructure")),
                         ("IOMACAddress", OsValue::data(EN0_MAC.to_vec())),
+                        ("WiFiHardwareHealthy", OsValue::Bool(true)),
                     ]),
                     parent: Some(ctl_idx),
                     children: Vec::new(),
