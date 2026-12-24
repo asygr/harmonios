@@ -650,6 +650,80 @@ bool hm_acquire_shared_text_data_slot(size_t dataBytes, uint64_t nominalDataBase
     return true;
 }
 
+bool hm_acquire_shared_text_data_slots_batch(size_t count, size_t dataBytes,
+                                             uint64_t nominalDataBase,
+                                             HmSharedTextDataSlot *outSlots) noexcept {
+    if (count == 0) return true;
+    if (!outSlots || dataBytes == 0) return false;
+    constexpr size_t kAlign = 0x4000;
+    const size_t need = (dataBytes + kAlign - 1) & ~(kAlign - 1);
+
+    auto &a = SharedDataArena();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    a.everUsed = true;
+
+    auto &fl = a.freeByStride[need];
+    size_t allocated = 0;
+    while (allocated < count) {
+        if (fl.empty()) {
+            const size_t minChunkSlots = (need <= (64ULL << 10)) ? 256 :
+                                         (need <= (1ULL << 20)) ? 64 :
+                                         (need <= (8ULL << 20)) ? 16 : 4;
+            const size_t remaining = count - allocated;
+            // Coalesce batch allocation into as few mmap chunks as possible (capped at 64 MiB/chunk).
+            const size_t maxByBytes = std::max<size_t>(1, (64ULL << 20) / need);
+            const size_t slotsPerChunk = std::min(maxByBytes, std::max(minChunkSlots, remaining));
+            const size_t chunkBytes = need * slotsPerChunk;
+            void *mem = ReserveAbovePageZero(chunkBytes);
+            if (mem == MAP_FAILED) {
+                for (size_t j = 0; j < allocated; ++j) {
+                    const auto idx = static_cast<size_t>(outSlots[j].slotId);
+                    a.slots[idx].inUse = false;
+                    fl.push_back(outSlots[j].slotId);
+                    outSlots[j] = {};
+                }
+                a.inUseCount -= allocated;
+                return false;
+            }
+            if (mprotect(mem, chunkBytes, PROT_READ | PROT_WRITE) != 0) {
+                munmap(mem, chunkBytes);
+                for (size_t j = 0; j < allocated; ++j) {
+                    const auto idx = static_cast<size_t>(outSlots[j].slotId);
+                    a.slots[idx].inUse = false;
+                    fl.push_back(outSlots[j].slotId);
+                    outSlots[j] = {};
+                }
+                a.inUseCount -= allocated;
+                return false;
+            }
+            a.chunks.push_back({mem, chunkBytes, need});
+            const int32_t firstIdx = static_cast<int32_t>(a.slots.size());
+            auto *base = static_cast<uint8_t *>(mem);
+            a.slots.reserve(a.slots.size() + slotsPerChunk);
+            fl.reserve(fl.size() + slotsPerChunk);
+            for (size_t k = 0; k < slotsPerChunk; ++k) {
+                a.slots.push_back({base + k * need, need, false});
+            }
+            for (size_t k = slotsPerChunk; k > 0; --k) {
+                fl.push_back(firstIdx + static_cast<int32_t>(k - 1));
+            }
+        }
+        const int32_t slotIdx = fl.back();
+        fl.pop_back();
+        auto &meta = a.slots[static_cast<size_t>(slotIdx)];
+        meta.inUse = true;
+        ++a.inUseCount;
+        outSlots[allocated].base = meta.addr;
+        outSlots[allocated].size = meta.stride;
+        outSlots[allocated].slotId = slotIdx;
+        outSlots[allocated].dataDelta =
+            static_cast<int64_t>(reinterpret_cast<uintptr_t>(meta.addr)) -
+            static_cast<int64_t>(nominalDataBase);
+        ++allocated;
+    }
+    return true;
+}
+
 void hm_release_shared_text_data_slot(HmSharedTextDataSlot &slot) noexcept {
     if (slot.slotId < 0) {
         slot = {};
@@ -666,6 +740,26 @@ void hm_release_shared_text_data_slot(HmSharedTextDataSlot &slot) noexcept {
         if (a.inUseCount > 0) --a.inUseCount;
     }
     slot = {};
+}
+
+void hm_release_shared_text_data_slots_batch(size_t count, HmSharedTextDataSlot *slots) noexcept {
+    if (!slots || count == 0) return;
+    auto &a = SharedDataArena();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    for (size_t i = 0; i < count; ++i) {
+        if (slots[i].slotId < 0) {
+            slots[i] = {};
+            continue;
+        }
+        const auto idx = static_cast<size_t>(slots[i].slotId);
+        if (idx < a.slots.size() && a.slots[idx].inUse) {
+            (void)madvise(a.slots[idx].addr, a.slots[idx].stride, MADV_DONTNEED);
+            a.slots[idx].inUse = false;
+            a.freeByStride[a.slots[idx].stride].push_back(slots[i].slotId);
+            if (a.inUseCount > 0) --a.inUseCount;
+        }
+        slots[i] = {};
+    }
 }
 
 HmVaSlotCapacity hm_query_va_slot_capacity() noexcept {

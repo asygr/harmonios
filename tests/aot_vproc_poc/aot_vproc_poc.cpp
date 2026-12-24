@@ -65,15 +65,19 @@ struct AotImage {
 
     uint64_t text_vm_start = 0;
     uint64_t text_vm_size = 0;
+    uint64_t data_const_vm_start = 0;
+    uint64_t data_const_vm_size = 0;
     uint64_t data_vm_start = 0;
     uint64_t data_vm_end = 0;
     uint64_t entry_offset = 0;
+    bool data_const_shared = false;
 
     std::vector<uint8_t> data_template;
     std::vector<RebaseSite> rebases;
 
     size_t total_insns = 0;
     size_t adrp_text_kept = 0;
+    size_t adrp_data_const_kept = 0;
     size_t adrp_data_rewritten = 0;
     size_t stub_bytes = 0;
 
@@ -132,7 +136,10 @@ struct AotImage {
                             text_sec_size = secs[s].size;
                         }
                     }
-                } else if (sname == "__DATA_CONST" || sname == "__DATA") {
+                } else if (sname == "__DATA_CONST") {
+                    data_const_vm_start = seg->vmaddr;
+                    data_const_vm_size = seg->vmsize;
+                } else if (sname == "__DATA") {
                     if (data_vm_start == 0 || seg->vmaddr < data_vm_start) {
                         data_vm_start = seg->vmaddr;
                     }
@@ -168,15 +175,19 @@ struct AotImage {
         }
         if (!found_entry) return false;
 
-        size_t data_span = static_cast<size_t>(data_vm_end - data_vm_start);
-        data_template.assign(data_span, 0);
-        for (const auto &seg : segs) {
-            if ((seg.segname == "__DATA_CONST" || seg.segname == "__DATA") && seg.filesize > 0) {
-                size_t dst_off = static_cast<size_t>(seg.vmaddr - data_vm_start);
-                std::memcpy(data_template.data() + dst_off, raw.data() + seg.fileoff, seg.filesize);
+        // Collect all rebase records first to decide whether __DATA_CONST can
+        // be kept zero-copy in the globally shared mapping!
+        std::vector<std::pair<uint64_t, uint64_t>> all_rebases; // (vm, raw_target)
+        auto read_raw_u64 = [&](uint64_t vm) -> uint64_t {
+            for (const auto &seg : segs) {
+                if (vm >= seg.vmaddr && vm + 8 <= seg.vmaddr + seg.filesize) {
+                    uint64_t v = 0;
+                    std::memcpy(&v, raw.data() + seg.fileoff + (vm - seg.vmaddr), 8);
+                    return v;
+                }
             }
-        }
-
+            return 0;
+        };
         if (rebase_size > 0) {
             const uint8_t *p = raw.data() + rebase_off;
             const uint8_t *end = p + rebase_size;
@@ -185,12 +196,7 @@ struct AotImage {
             auto record_rebase = [&]() {
                 if (seg_idx < 0 || static_cast<size_t>(seg_idx) >= segs.size()) return;
                 uint64_t vm = segs[seg_idx].vmaddr + seg_off;
-                if (vm >= data_vm_start && vm + 8 <= data_vm_end) {
-                    size_t off = static_cast<size_t>(vm - data_vm_start);
-                    uint64_t val = 0;
-                    std::memcpy(&val, data_template.data() + off, 8);
-                    rebases.push_back({off, val});
-                }
+                all_rebases.push_back({vm, read_raw_u64(vm)});
             };
             while (p < end) {
                 uint8_t byte = *p++;
@@ -224,8 +230,49 @@ struct AotImage {
             }
         }
 
+        // Check if __DATA_CONST only contains pointers into __TEXT (zero mutable pointers).
+        data_const_shared = (data_const_vm_size > 0);
+        if (data_const_shared) {
+            for (const auto &[vm, tgt] : all_rebases) {
+                if (vm >= data_const_vm_start && vm < data_const_vm_start + data_const_vm_size) {
+                    if (tgt < text_vm_start || tgt >= text_vm_start + text_vm_size) {
+                        data_const_shared = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!data_const_shared && data_const_vm_size > 0) {
+            if (data_vm_start == 0 || data_const_vm_start < data_vm_start) {
+                data_vm_start = data_const_vm_start;
+            }
+            if (data_const_vm_start + data_const_vm_size > data_vm_end) {
+                data_vm_end = data_const_vm_start + data_const_vm_size;
+            }
+        }
+
+        size_t data_span = static_cast<size_t>(data_vm_end - data_vm_start);
+        data_template.assign(data_span, 0);
+        for (const auto &seg : segs) {
+            bool is_priv = (seg.segname == "__DATA") ||
+                           (!data_const_shared && seg.segname == "__DATA_CONST");
+            if (is_priv && seg.filesize > 0) {
+                size_t dst_off = static_cast<size_t>(seg.vmaddr - data_vm_start);
+                std::memcpy(data_template.data() + dst_off, raw.data() + seg.fileoff, seg.filesize);
+            }
+        }
+        for (const auto &[vm, tgt] : all_rebases) {
+            if (vm >= data_vm_start && vm + 8 <= data_vm_end) {
+                rebases.push_back({vm - data_vm_start, tgt});
+            }
+        }
+
+        const size_t shared_span = data_const_shared
+            ? static_cast<size_t>(std::max(text_vm_size, (data_const_vm_start + data_const_vm_size) - text_vm_start))
+            : static_cast<size_t>(text_vm_size);
         const size_t stub_pool_reserve = 64 * 1024;
-        jit_size = static_cast<size_t>(text_vm_size) + stub_pool_reserve;
+        jit_size = shared_span + stub_pool_reserve;
         jit_region = mmap(nullptr, jit_size, PROT_READ | PROT_WRITE | PROT_EXEC,
                           MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
         if (jit_region == MAP_FAILED) return false;
@@ -235,12 +282,25 @@ struct AotImage {
         for (const auto &seg : segs) {
             if (seg.segname == "__TEXT" && seg.filesize > 0) {
                 std::memcpy(jit_region, raw.data() + seg.fileoff, seg.filesize);
+            } else if (data_const_shared && seg.segname == "__DATA_CONST" && seg.filesize > 0) {
+                size_t dst_off = static_cast<size_t>(seg.vmaddr - text_vm_start);
+                std::memcpy(static_cast<uint8_t *>(jit_region) + dst_off, raw.data() + seg.fileoff, seg.filesize);
+            }
+        }
+        // Apply one-time shared rebases inside zero-copy __DATA_CONST!
+        if (data_const_shared) {
+            uint64_t shared_text_base = reinterpret_cast<uint64_t>(jit_region);
+            for (const auto &[vm, tgt] : all_rebases) {
+                if (vm >= data_const_vm_start && vm + 8 <= data_const_vm_start + data_const_vm_size) {
+                    uint64_t resolved = shared_text_base + (tgt - text_vm_start);
+                    std::memcpy(static_cast<uint8_t *>(jit_region) + (vm - text_vm_start), &resolved, 8);
+                }
             }
         }
 
         uint8_t *base = static_cast<uint8_t *>(jit_region);
         uint64_t base_addr = reinterpret_cast<uint64_t>(base);
-        uint64_t stub_cursor = text_vm_size;
+        uint64_t stub_cursor = shared_span;
 
         uint64_t sec_off = text_sec_addr - text_vm_start;
         total_insns = static_cast<size_t>(text_sec_size / 4);
@@ -260,7 +320,12 @@ struct AotImage {
                 static_cast<int64_t>(orig_vm_pc & ~0xFFFULL) + (imm21 << 12));
 
             if (target_vm_page < data_vm_start || target_vm_page >= data_vm_end) {
-                adrp_text_kept++;
+                if (data_const_shared && target_vm_page >= data_const_vm_start &&
+                    target_vm_page < data_const_vm_start + data_const_vm_size) {
+                    adrp_data_const_kept++;
+                } else {
+                    adrp_text_kept++;
+                }
                 continue;
             }
 
@@ -291,7 +356,7 @@ struct AotImage {
             stub_cursor += n * 4;
             adrp_data_rewritten++;
         }
-        stub_bytes = static_cast<size_t>(stub_cursor - text_vm_size);
+        stub_bytes = static_cast<size_t>(stub_cursor - shared_span);
 
         pthread_jit_write_protect_np(1);
         sys_icache_invalidate(jit_region, jit_size);
@@ -343,7 +408,8 @@ struct VProc {
 
 struct RunContext {
     hm::HmVThreadPool *pool = nullptr;
-    std::vector<std::unique_ptr<VProc>> procs;
+    std::unique_ptr<VProc[]> procs;
+    size_t proc_count = 0;
     HostSyscallTable sys_table {};
     std::atomic<uint64_t> total_ipc_msgs {0};
 };
@@ -355,8 +421,8 @@ static void SysVthreadYield(void) {
 }
 
 static int SysIpcSend(uint64_t target_pid, const GuestIpcMsg *msg) {
-    if (!msg || target_pid >= g_ctx->procs.size()) return -1;
-    VProc *dst = g_ctx->procs[target_pid].get();
+    if (!msg || target_pid >= g_ctx->proc_count) return -1;
+    VProc *dst = &g_ctx->procs[target_pid];
     while (dst->has_msg.load(std::memory_order_acquire)) {
         hm::HmVThreadPool::YieldCurrent();
     }
@@ -370,7 +436,7 @@ static int SysIpcSend(uint64_t target_pid, const GuestIpcMsg *msg) {
 static int SysIpcRecv(GuestIpcMsg *out_msg) {
     if (!out_msg) return -1;
     uint64_t self_pid = hm::HmVThreadPool::CurrentOwnerPid();
-    VProc *self = g_ctx->procs[self_pid].get();
+    VProc *self = &g_ctx->procs[self_pid];
     for (;;) {
         if (self->has_msg.load(std::memory_order_seq_cst)) {
             *out_msg = self->slot_msg;
@@ -411,7 +477,7 @@ static int SysSpawnVthread(void (*fn)(uint64_t), uint64_t arg) {
 }
 
 static void SysReportDone(uint64_t proc_id, uint64_t checksum, uint64_t ok) {
-    VProc *p = g_ctx->procs[proc_id].get();
+    VProc *p = &g_ctx->procs[proc_id];
     p->checksum = checksum;
     p->ok = ok;
     p->done.store(true, std::memory_order_release);
@@ -456,6 +522,8 @@ static bool RunScaleTest(hm::HmVThreadPool &pool,
 
     RunContext ctx;
     ctx.pool = &pool;
+    ctx.proc_count = total_procs;
+    ctx.procs = std::make_unique<VProc[]>(total_procs);
     ctx.sys_table = {
         SysVthreadYield,
         SysIpcSend,
@@ -469,45 +537,49 @@ static bool RunScaleTest(hm::HmVThreadPool &pool,
     const auto statsBefore = pool.Stats();
     auto t0 = std::chrono::steady_clock::now();
 
-    ctx.procs.reserve(total_procs);
-    for (size_t i = 0; i < num_pairs; ++i) {
-        uint64_t pid_a = i * 2;
-        uint64_t pid_b = i * 2 + 1;
-
-        auto pa = std::make_unique<VProc>();
-        pa->pid = pid_a;
-        pa->peer_pid = pid_b;
-        pa->rounds = rounds;
-        pa->image = &img_a;
-        if (!hm_acquire_shared_text_data_slot(img_a.data_template.size(), img_a.NominalDataBase(), pa->data_slot)) {
-            std::fprintf(stderr, "Failed to acquire data slot for pid=%llu\n", (unsigned long long)pid_a);
-            return false;
-        }
-        img_a.InitPrivateData(static_cast<uint8_t *>(pa->data_slot.base));
-
-        auto pb = std::make_unique<VProc>();
-        pb->pid = pid_b;
-        pb->peer_pid = pid_a;
-        pb->rounds = rounds;
-        pb->image = &img_b;
-        if (!hm_acquire_shared_text_data_slot(img_b.data_template.size(), img_b.NominalDataBase(), pb->data_slot)) {
-            std::fprintf(stderr, "Failed to acquire data slot for pid=%llu\n", (unsigned long long)pid_b);
-            return false;
-        }
-        img_b.InitPrivateData(static_cast<uint8_t *>(pb->data_slot.base));
-
-        ctx.procs.push_back(std::move(pa));
-        ctx.procs.push_back(std::move(pb));
+    // 1. Single-lock batch acquisition of all 2*num_pairs private __DATA slots!
+    std::vector<HmSharedTextDataSlot> slots_a(num_pairs);
+    std::vector<HmSharedTextDataSlot> slots_b(num_pairs);
+    if (!hm_acquire_shared_text_data_slots_batch(num_pairs, img_a.data_template.size(), img_a.NominalDataBase(), slots_a.data()) ||
+        !hm_acquire_shared_text_data_slots_batch(num_pairs, img_b.data_template.size(), img_b.NominalDataBase(), slots_b.data())) {
+        std::fprintf(stderr, "Failed batch data slot acquisition!\n");
+        return false;
     }
 
-    // Spawn all virtual threads with zero-alloc SpawnFiberRaw
-    for (size_t i = 0; i < num_pairs; ++i) {
-        VProc *pa_raw = ctx.procs[i * 2].get();
-        VProc *pb_raw = ctx.procs[i * 2 + 1].get();
-        pool.SpawnFiberRaw(hm::VThreadPriority::Background, pa_raw->data_slot.dataDelta, pa_raw->pid,
-                           VProcMainThunk, pa_raw);
-        pool.SpawnFiberRaw(hm::VThreadPriority::Interactive, pb_raw->data_slot.dataDelta, pb_raw->pid,
-                           VProcMainThunk, pb_raw);
+    // 2. Parallel 8-core InitPrivateData + zero-alloc SpawnFiberRaw!
+    const size_t shards = std::min<size_t>(statsBefore.osWorkerCount, std::max<size_t>(1, num_pairs / 64));
+    const size_t per_shard = (num_pairs + shards - 1) / shards;
+    for (size_t s = 0; s < shards; ++s) {
+        const size_t begin = s * per_shard;
+        const size_t end = std::min(num_pairs, begin + per_shard);
+        if (begin >= end) break;
+        pool.SubmitTask(hm::VThreadPriority::Interactive, [&, begin, end]() {
+            for (size_t i = begin; i < end; ++i) {
+                uint64_t pid_a = i * 2;
+                uint64_t pid_b = i * 2 + 1;
+
+                VProc *pa = &ctx.procs[pid_a];
+                pa->pid = pid_a;
+                pa->peer_pid = pid_b;
+                pa->rounds = rounds;
+                pa->image = &img_a;
+                pa->data_slot = slots_a[i];
+                img_a.InitPrivateData(static_cast<uint8_t *>(pa->data_slot.base));
+
+                VProc *pb = &ctx.procs[pid_b];
+                pb->pid = pid_b;
+                pb->peer_pid = pid_a;
+                pb->rounds = rounds;
+                pb->image = &img_b;
+                pb->data_slot = slots_b[i];
+                img_b.InitPrivateData(static_cast<uint8_t *>(pb->data_slot.base));
+
+                pool.SpawnFiberRaw(hm::VThreadPriority::Background, pa->data_slot.dataDelta, pid_a,
+                                   VProcMainThunk, pa);
+                pool.SpawnFiberRaw(hm::VThreadPriority::Interactive, pb->data_slot.dataDelta, pid_b,
+                                   VProcMainThunk, pb);
+            }
+        });
     }
 
     auto t_spawned = std::chrono::steady_clock::now();
@@ -520,16 +592,14 @@ static bool RunScaleTest(hm::HmVThreadPool &pool,
     size_t ok_count = 0;
     std::unordered_set<uint64_t> checksums;
     checksums.reserve(total_procs);
-    uint64_t xor_all = 0;
-    for (const auto &p : ctx.procs) {
-        if (p->done.load() && p->ok == 1) ok_count++;
-        xor_all ^= p->checksum;
-        if (p->checksum != 0) checksums.insert(p->checksum);
+    for (size_t i = 0; i < total_procs; ++i) {
+        const auto &p = ctx.procs[i];
+        if (p.done.load() && p.ok == 1) ok_count++;
+        if (p.checksum != 0) checksums.insert(p.checksum);
     }
 
-    for (auto &p : ctx.procs) {
-        hm_release_shared_text_data_slot(p->data_slot);
-    }
+    hm_release_shared_text_data_slots_batch(num_pairs, slots_a.data());
+    hm_release_shared_text_data_slots_batch(num_pairs, slots_b.data());
 
     const uint64_t switches = statsAfter.totalSwitches - statsBefore.totalSwitches;
     const uint64_t directSw = statsAfter.directFiberSwitches - statsBefore.directFiberSwitches;
@@ -574,12 +644,14 @@ int main(int argc, char **argv) {
     if (!img_a.LoadAndRewrite(dir + "/guest_a.dylib", tls_key, fast_scratch)) return 1;
     if (!img_b.LoadAndRewrite(dir + "/guest_b.dylib", tls_key, fast_scratch)) return 1;
 
-    std::printf("AOT guest_a.dylib: insns=%zu, adrp_text_kept=%zu, adrp_data_rewritten=%zu, stubs=%zuB, rebases=%zu\n",
-                img_a.total_insns, img_a.adrp_text_kept, img_a.adrp_data_rewritten,
-                img_a.stub_bytes, img_a.rebases.size());
-    std::printf("AOT guest_b.dylib: insns=%zu, adrp_text_kept=%zu, adrp_data_rewritten=%zu, stubs=%zuB, rebases=%zu\n",
-                img_b.total_insns, img_b.adrp_text_kept, img_b.adrp_data_rewritten,
-                img_b.stub_bytes, img_b.rebases.size());
+    std::printf("AOT guest_a.dylib: insns=%zu, adrp_text_kept=%zu, adrp_data_const_kept=%zu (shared=%d), adrp_data_rewritten=%zu, stubs=%zuB, priv_data=%zuB, priv_rebases=%zu\n",
+                img_a.total_insns, img_a.adrp_text_kept, img_a.adrp_data_const_kept,
+                img_a.data_const_shared ? 1 : 0, img_a.adrp_data_rewritten,
+                img_a.stub_bytes, img_a.data_template.size(), img_a.rebases.size());
+    std::printf("AOT guest_b.dylib: insns=%zu, adrp_text_kept=%zu, adrp_data_const_kept=%zu (shared=%d), adrp_data_rewritten=%zu, stubs=%zuB, priv_data=%zuB, priv_rebases=%zu\n",
+                img_b.total_insns, img_b.adrp_text_kept, img_b.adrp_data_const_kept,
+                img_b.data_const_shared ? 1 : 0, img_b.adrp_data_rewritten,
+                img_b.stub_bytes, img_b.data_template.size(), img_b.rebases.size());
 
     MemSnapshot base_mem = MeasureProcessMemory();
     std::printf("Baseline: RSS=%.1fMB VMAs=%zu\n\n", base_mem.rss_mb, base_mem.vm_regions);

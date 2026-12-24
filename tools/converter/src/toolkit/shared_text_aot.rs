@@ -23,7 +23,7 @@ pub enum SharedTextTlsSource {
     AppleTpidrroSlot(u16),
 }
 
-/// Stub codegen mode controlling scratch register spill overhead.
+/// Stub codegen mode controlling scratch register spill and TLS lookup overhead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SharedTextStubMode {
     /// Spills and restores `x16`/`x17` on the stack (`str`/`ldr`). 100% ABI-safe
@@ -32,6 +32,9 @@ pub enum SharedTextStubMode {
     /// Uses AAPCS64 intra-procedure scratch (`x16`/`x17`) directly without stack
     /// memory traffic: 4 insns (16 B) on OHOS/Linux, 6 insns (24 B) on macOS.
     FastScratch,
+    /// Reads `data_delta` directly from a dedicated reserved register (e.g. x27)
+    /// with zero memory loads and zero scratch registers: 3 insns (12 B).
+    DedicatedReg(u8),
 }
 
 impl SharedTextTlsSource {
@@ -40,15 +43,35 @@ impl SharedTextTlsSource {
     }
 
     pub const fn stub_bytes_for_mode(self, mode: SharedTextStubMode) -> usize {
-        let base = match self {
-            Self::X18Offset(_) => 16,
-            Self::AppleTpidrroSlot(_) => 24,
-        };
         match mode {
-            SharedTextStubMode::FastScratch => base,
-            SharedTextStubMode::SafeSpill => base + 8,
+            SharedTextStubMode::DedicatedReg(_) => 12,
+            SharedTextStubMode::FastScratch => match self {
+                Self::X18Offset(_) => 16,
+                Self::AppleTpidrroSlot(_) => 24,
+            },
+            SharedTextStubMode::SafeSpill => match self {
+                Self::X18Offset(_) => 24,
+                Self::AppleTpidrroSlot(_) => 32,
+            },
         }
     }
+}
+
+/// Determine whether a read-only `__DATA_CONST` segment can stay in the
+/// globally shared mapping (zero per-process copy, zero ADRP rewrites).
+/// A `__DATA_CONST` segment is shareable when every rebase target inside it
+/// resolves to `SharedText` (never pointing into per-process mutable `__DATA`).
+pub fn is_data_const_shareable(
+    data_const_range: (u64, u64),
+    rebases_in_data_const: &[u64],
+    text_ranges: &[(u64, u64)],
+    mutable_data_ranges: &[(u64, u64)],
+) -> bool {
+    let _ = data_const_range;
+    rebases_in_data_const.iter().all(|&target| {
+        classify_relocation_target(target, text_ranges, mutable_data_ranges)
+            == RelocationDomain::SharedText
+    })
 }
 
 /// Static audit report for a `__TEXT` code section prior to Shared-TEXT AOT.
@@ -273,36 +296,47 @@ pub fn rewrite_text_for_shared_code_with_mode(
             let site_b = encode_b(pc, stub_pc).ok_or_else(|| {
                 format!("shared_text_aot: stub at {stub_pc:#x} out of +-128MiB range from {pc:#x}")
             })?;
-            let spill = stub_mode == SharedTextStubMode::SafeSpill;
-            let adrp_pc = if spill { stub_pc + 4 } else { stub_pc };
-            let stub_adrp = encode_adrp(rd, adrp_pc, target_page).ok_or_else(|| {
-                format!("shared_text_aot: target page {target_page:#x} out of +-4GiB range from stub {stub_pc:#x}")
-            })?;
-
-            // Emit LR- and flag-preserving stub (with optional stack spill of tmp):
-            let str_tmp = 0xf81f_0fe0 | tmp;
-            let add_xd_tmp = 0x8b00_0000 | (tmp << 16) | (rd32 << 5) | rd32;
-            let ldr_tmp = 0xf841_07e0 | tmp;
-
             let emit = |buf: &mut Vec<u8>, insn: u32| buf.extend_from_slice(&insn.to_le_bytes());
-            if spill {
-                emit(&mut out.stub_bytes, str_tmp);
-            }
-            emit(&mut out.stub_bytes, stub_adrp);
-            if is_macos {
-                // mrs tmp, tpidrro_el0
-                emit(&mut out.stub_bytes, 0xd53b_d060 | tmp);
-                // bic tmp, tmp, #7  (AND imm mask ~7)
-                emit(&mut out.stub_bytes, 0x927d_f000 | (tmp << 5) | tmp);
-                // ldr tmp, [tmp, #(slot * 8)]
-                emit(&mut out.stub_bytes, 0xf940_0000 | (tls_slot_imm << 10) | (tmp << 5) | tmp);
-            } else {
-                // ldr tmp, [x18, #offset]
-                emit(&mut out.stub_bytes, 0xf940_0000 | (tls_slot_imm << 10) | (18 << 5) | tmp);
-            }
-            emit(&mut out.stub_bytes, add_xd_tmp);
-            if spill {
-                emit(&mut out.stub_bytes, ldr_tmp);
+
+            match stub_mode {
+                SharedTextStubMode::DedicatedReg(delta_reg) => {
+                    if delta_reg >= 31 || delta_reg == rd {
+                        return Err(format!(
+                            "shared_text_aot: invalid DedicatedReg x{delta_reg} for ADRP x{rd}"
+                        ));
+                    }
+                    let stub_adrp = encode_adrp(rd, stub_pc, target_page).ok_or_else(|| {
+                        format!("shared_text_aot: target page {target_page:#x} out of +-4GiB range from stub {stub_pc:#x}")
+                    })?;
+                    let add_xd_delta = 0x8b00_0000 | ((delta_reg as u32) << 16) | (rd32 << 5) | rd32;
+                    emit(&mut out.stub_bytes, stub_adrp);
+                    emit(&mut out.stub_bytes, add_xd_delta);
+                }
+                SharedTextStubMode::SafeSpill | SharedTextStubMode::FastScratch => {
+                    let spill = stub_mode == SharedTextStubMode::SafeSpill;
+                    let adrp_pc = if spill { stub_pc + 4 } else { stub_pc };
+                    let stub_adrp = encode_adrp(rd, adrp_pc, target_page).ok_or_else(|| {
+                        format!("shared_text_aot: target page {target_page:#x} out of +-4GiB range from stub {stub_pc:#x}")
+                    })?;
+                    let str_tmp = 0xf81f_0fe0 | tmp;
+                    let add_xd_tmp = 0x8b00_0000 | (tmp << 16) | (rd32 << 5) | rd32;
+                    let ldr_tmp = 0xf841_07e0 | tmp;
+                    if spill {
+                        emit(&mut out.stub_bytes, str_tmp);
+                    }
+                    emit(&mut out.stub_bytes, stub_adrp);
+                    if is_macos {
+                        emit(&mut out.stub_bytes, 0xd53b_d060 | tmp);
+                        emit(&mut out.stub_bytes, 0x927d_f000 | (tmp << 5) | tmp);
+                        emit(&mut out.stub_bytes, 0xf940_0000 | (tls_slot_imm << 10) | (tmp << 5) | tmp);
+                    } else {
+                        emit(&mut out.stub_bytes, 0xf940_0000 | (tls_slot_imm << 10) | (18 << 5) | tmp);
+                    }
+                    emit(&mut out.stub_bytes, add_xd_tmp);
+                    if spill {
+                        emit(&mut out.stub_bytes, ldr_tmp);
+                    }
+                }
             }
             let ret_pc = stub_base_vmaddr + out.stub_bytes.len() as u64;
             let ret_b = encode_b(ret_pc, pc + 4).ok_or_else(|| {
@@ -427,6 +461,7 @@ mod tests {
         assert_eq!(out_macos.stub_bytes.len(), 64);
 
         // OHOS FastScratch mode (16 bytes/stub, zero stack traffic)
+        let mut code_ded = code_fast.clone();
         let out_fast = rewrite_text_for_shared_code_with_mode(
             &mut code_fast,
             text_vm,
@@ -440,6 +475,41 @@ mod tests {
         assert_eq!(out_fast.stub_bytes.len(), 32);
         let fast_stub1_adrp = u32::from_le_bytes(out_fast.stub_bytes[0..4].try_into().unwrap());
         assert_eq!(decode_adrp(stub_base, fast_stub1_adrp), Some((9, data_vm + 0x4000)));
+
+        // DedicatedReg(x27) mode (12 bytes / 3 insns per stub, zero memory loads)
+        let out_ded = rewrite_text_for_shared_code_with_mode(
+            &mut code_ded,
+            text_vm,
+            &data_ranges,
+            stub_base,
+            SharedTextTlsSource::X18Offset(0x120),
+            SharedTextStubMode::DedicatedReg(27),
+        )
+        .unwrap();
+        assert_eq!(out_ded.rewritten_adrp_count, 2);
+        assert_eq!(out_ded.stub_bytes.len(), 24);
+        assert_eq!(
+            u32::from_le_bytes(out_ded.stub_bytes[4..8].try_into().unwrap()),
+            0x8b00_0000 | (27 << 16) | (9 << 5) | 9
+        );
+    }
+
+    #[test]
+    fn data_const_shareability_detection() {
+        let text = [(0x18000_0000, 0x1a000_0000)];
+        let mut_data = [(0x1e000_0000, 0x1f000_0000)];
+        assert!(is_data_const_shareable(
+            (0x1c000_0000, 0x1c004_0000),
+            &[0x18000_0100, 0x18000_0200],
+            &text,
+            &mut_data
+        ));
+        assert!(!is_data_const_shareable(
+            (0x1c000_0000, 0x1c004_0000),
+            &[0x18000_0100, 0x1e000_0040],
+            &text,
+            &mut_data
+        ));
     }
 
     #[test]

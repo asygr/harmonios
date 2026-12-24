@@ -69,5 +69,8 @@ struct HmVaSlotCapacity {
 
 bool hm_acquire_shared_text_data_slot(size_t dataBytes, uint64_t nominalDataBase,
     HmSharedTextDataSlot &out) noexcept;
+bool hm_acquire_shared_text_data_slots_batch(size_t count, size_t dataBytes,
+    uint64_t nominalDataBase, HmSharedTextDataSlot *outSlots) noexcept;
 void hm_release_shared_text_data_slot(HmSharedTextDataSlot &slot) noexcept;
+void hm_release_shared_text_data_slots_batch(size_t count, HmSharedTextDataSlot *slots) noexcept;
 HmVaSlotCapacity hm_query_va_slot_capacity() noexcept;
