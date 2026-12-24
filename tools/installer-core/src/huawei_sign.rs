@@ -643,6 +643,127 @@ fn parse_multipart_into(body: &str, boundary: &str, out: &mut HashMap<String, St
     }
 }
 
+fn sanitize_malformed_json_escapes(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut in_string = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_string {
+            out.push(ch);
+            if ch == '"' {
+                in_string = true;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            out.push('"');
+            in_string = false;
+            i += 1;
+        } else if ch == '\\' {
+            if i + 1 < chars.len() {
+                let next = chars[i + 1];
+                if matches!(next, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') {
+                    out.push('\\');
+                    out.push(next);
+                    i += 2;
+                } else if next == 'u' {
+                    let valid_hex = i + 5 < chars.len()
+                        && chars[i + 2..i + 6].iter().all(|c| c.is_ascii_hexdigit());
+                    if valid_hex {
+                        let hex_str: String = chars[i + 2..i + 6].iter().collect();
+                        let code = u16::from_str_radix(&hex_str, 16).unwrap_or(0);
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            // High surrogate: only valid if immediately followed by `\uDC00..\uDFFF`
+                            let has_low = i + 11 < chars.len()
+                                && chars[i + 6] == '\\'
+                                && chars[i + 7] == 'u'
+                                && chars[i + 8..i + 12].iter().all(|c| c.is_ascii_hexdigit())
+                                && {
+                                    let low_str: String = chars[i + 8..i + 12].iter().collect();
+                                    let low = u16::from_str_radix(&low_str, 16).unwrap_or(0);
+                                    (0xDC00..=0xDFFF).contains(&low)
+                                };
+                            if has_low {
+                                for &c in &chars[i..i + 12] {
+                                    out.push(c);
+                                }
+                                i += 12;
+                            } else {
+                                out.push_str("\\ufffd");
+                                i += 6;
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            // Lone low surrogate
+                            out.push_str("\\ufffd");
+                            i += 6;
+                        } else {
+                            out.push('\\');
+                            out.push('u');
+                            for &h in &chars[i + 2..i + 6] {
+                                out.push(h);
+                            }
+                            i += 6;
+                        }
+                    } else {
+                        // Unescaped literal `\u` (e.g. in Huawei userName/nickName) triggers
+                        // serde_json `unexpected end of hex escape`; escape the backslash.
+                        out.push_str("\\\\");
+                        i += 1;
+                    }
+                } else {
+                    out.push_str("\\\\");
+                    i += 1;
+                }
+            } else {
+                out.push_str("\\\\");
+                i += 1;
+            }
+        } else if (ch as u32) < 0x20 {
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\u{:04x}", ch as u32);
+            i += 1;
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn redact_sensitive_json_preview(text: &str) -> String {
+    let mut preview: String = text.chars().take(200).collect();
+    for key in ["\"accessToken\"", "\"refreshToken\"", "\"jwtToken\""] {
+        if let Some(pos) = preview.find(key) {
+            if let Some(colon) = preview[pos + key.len()..].find(':') {
+                let after = pos + key.len() + colon + 1;
+                if let Some(q1) = preview[after..].find('"') {
+                    let start = after + q1 + 1;
+                    let end = preview[start..]
+                        .find('"')
+                        .map(|o| start + o)
+                        .unwrap_or(preview.len());
+                    preview.replace_range(start..end, "***");
+                }
+            }
+        }
+    }
+    preview
+}
+
+fn parse_huawei_json_lenient(text: &str) -> Result<Value, String> {
+    if let Ok(val) = serde_json::from_str::<Value>(text) {
+        return Ok(val);
+    }
+    let sanitized = sanitize_malformed_json_escapes(text);
+    serde_json::from_str::<Value>(&sanitized).map_err(|e| {
+        let preview = redact_sensitive_json_preview(text);
+        format!("{e} (preview: {preview})")
+    })
+}
+
 fn decode_jwt_user_info(jwt: &str) -> Result<(String, String), String> {
     let payload_b64 = jwt
         .split('.')
@@ -651,8 +772,9 @@ fn decode_jwt_user_info(jwt: &str) -> Result<(String, String), String> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload_b64.trim_end_matches('='))
         .map_err(|e| format!("JWT 载荷 Base64 解码失败: {e}"))?;
-    let val: Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("JWT 载荷 JSON 解析失败: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let val: Value = parse_huawei_json_lenient(&text)
+        .map_err(|e| format!("JWT 载荷 JSON 解析失败: {e}"))?;
     let user_id = val["userId"].as_str().unwrap_or("").to_string();
     let user_name = val["userName"].as_str().unwrap_or("").to_string();
     if user_id.is_empty() {
@@ -783,7 +905,7 @@ pub fn fetch_access_token(
     if status < 200 || status >= 300 {
         return Err(format!("获取华为 accessToken 返回 HTTP {status}: {text}"));
     }
-    let val: Value = serde_json::from_str(&text)
+    let val: Value = parse_huawei_json_lenient(&text)
         .map_err(|e| format!("解析 accessToken 响应 JSON 失败: {e}"))?;
     if !val["status"].as_bool().unwrap_or(false) {
         return Err(format!("华为账号令牌校验失败: {val}"));
@@ -2061,5 +2183,34 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lenient_json_parser_recovers_malformed_hex_escape_in_access_token_response() {
+        // Reproduces serde_json `unexpected end of hex escape` when Huawei's JSON string
+        // contains an unescaped `\u` (e.g. in userName/nickName or truncated escape).
+        let broken = r#"{"status":true,"userInfo":{"userName":"abc\user","accessToken":"tok_123","refreshToken":"ref_456","nationalCode":"CN","realName":true}}"#;
+        assert!(serde_json::from_str::<Value>(broken).is_err());
+        let parsed = parse_huawei_json_lenient(broken).expect("lenient parser must recover");
+        assert_eq!(parsed["status"].as_bool(), Some(true));
+        assert_eq!(parsed["userInfo"]["accessToken"].as_str(), Some("tok_123"));
+        assert_eq!(parsed["userInfo"]["userName"].as_str(), Some(r"abc\user"));
+
+        // Valid `\uXXXX` escapes (including full surrogate pairs like 𝓗𝓒𝓜) must remain intact
+        let valid_unicode = r#"{"status":true,"userInfo":{"userName":"\u534e\u4e3a","nickName":"\uD835\uDCD7\uD835\uDCD2\uD835\uDCDC","accessToken":"tok_ok"}}"#;
+        let parsed_ok = parse_huawei_json_lenient(valid_unicode).unwrap();
+        assert_eq!(parsed_ok["userInfo"]["userName"].as_str(), Some("华为"));
+        assert_eq!(parsed_ok["userInfo"]["nickName"].as_str(), Some("𝓗𝓒𝓜"));
+
+        // Truncated/masked UTF-16 surrogate pair from Huawei server (e.g. 𝓗𝓒𝓜 cut mid-surrogate)
+        let lone_surrogate = r#"{"status":true,"userInfo":{"name":"\uD835***\uDCDC","accessToken":"tok_hcm"}}"#;
+        assert!(serde_json::from_str::<Value>(lone_surrogate).is_err());
+        let parsed_hcm = parse_huawei_json_lenient(lone_surrogate).expect("lone surrogate must recover");
+        assert_eq!(parsed_hcm["userInfo"]["accessToken"].as_str(), Some("tok_hcm"));
+
+        // Redaction hides tokens in error previews
+        let redacted = redact_sensitive_json_preview(r#"{"accessToken":"secret_tok","bad":"#);
+        assert!(!redacted.contains("secret_tok"));
+        assert!(redacted.contains("***"));
     }
 }
