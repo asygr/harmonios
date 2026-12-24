@@ -898,10 +898,10 @@ impl DarwinFs {
 #[cfg(unix)]
 const SHELL_BUILTINS: &[&str] = &[
     "base64", "basename", "cat", "cd", "clear", "cp", "cut", "date", "df", "dirname", "echo", "env", "exit",
-    "export", "false", "file", "find", "free", "grep", "head", "help", "hexdump", "history",
+    "export", "false", "file", "find", "flight", "free", "grep", "head", "help", "hexdump", "history",
     "hostname", "id", "input", "kill", "killall", "launchctl", "log", "logout", "ls", "mkdir",
     "mv", "open", "pgrep", "pkill", "pmap", "printf", "probe", "ps", "pwd", "reset", "rm", "seq", "simctl",
-    "sleep", "sort", "stat", "stty", "sw_vers", "sysctl", "tail", "top", "touch", "tr", "true",
+    "sleep", "sort", "stat", "stty", "sw_vers", "sysctl", "tail", "top", "touch", "tr", "trace", "true",
     "uiopen", "uname", "uniq", "unset", "uptime", "vm_stat", "vmmap", "wc", "which", "whoami",
     "wm", "xcrun",
 ];
@@ -1782,6 +1782,8 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
         "free" => cmd_free(args),
         "vm_stat" => cmd_vm_stat(),
         "vmmap" | "pmap" => cmd_vmmap(cmd, st),
+        "flight" => cmd_flight(args, st),
+        "trace" => cmd_trace(args, st),
         "peek" => cmd_peek(args, st),
         "probe" => cmd_probe(args, st),
         "wm" => cmd_wm(args, st),
@@ -3758,9 +3760,9 @@ fn cmd_probe(args: &[String], st: &mut ShellState) -> (bool, String) {
         }
     };
 
-    // Expand `cache+0xoff` for sym/dump using the live shared cache base.
+    // Expand `cache+0xoff` for sym/dump/watch/unwatch using the live shared cache base.
     let mut forwarded: Vec<String> = args[1..].to_vec();
-    if (sub == "sym" || sub == "dump") && forwarded.len() >= 3 {
+    if matches!(sub, "sym" | "dump" | "watch" | "unwatch") && forwarded.len() >= 3 {
         if let Some(off_str) = forwarded[2].strip_prefix("cache+") {
             let base = crate::darwin::SHARED_CACHE_BASE.load(Ordering::Relaxed);
             if let Ok(off) = u64::from_str_radix(off_str.trim_start_matches("0x"), 16) {
@@ -3779,6 +3781,58 @@ fn cmd_probe(args: &[String], st: &mut ShellState) -> (bool, String) {
     let (rc, out) = probe_exec_native(pid, &cmdline);
     st.last_status = rc;
     (true, out)
+}
+
+#[cfg(unix)]
+fn cmd_flight(args: &[String], st: &mut ShellState) -> (bool, String) {
+    let mut pid: Option<u32> = None;
+    let mut max_entries: usize = 64;
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-n" {
+            i += 1;
+            let Some(val) = args.get(i).and_then(|s| s.parse::<usize>().ok()) else {
+                st.last_status = 1;
+                return (true, "usage: flight <pid> [-n 64]\n".to_string());
+            };
+            max_entries = val;
+        } else if let Some(rest) = a.strip_prefix("-n") {
+            let Ok(val) = rest.parse::<usize>() else {
+                st.last_status = 1;
+                return (true, "usage: flight <pid> [-n 64]\n".to_string());
+            };
+            max_entries = val;
+        } else if pid.is_none() {
+            match probe_resolve_target(a) {
+                Ok(p) => pid = Some(p),
+                Err(_) => match a.parse::<u32>() {
+                    Ok(p) => pid = Some(p),
+                    Err(_) => {
+                        st.last_status = 1;
+                        return (true, format!("flight: invalid pid '{a}'\n"));
+                    }
+                },
+            }
+        }
+        i += 1;
+    }
+    let Some(target_pid) = pid else {
+        st.last_status = 1;
+        return (true, "usage: flight <pid> [-n 64]\n".to_string());
+    };
+    (true, super::flight::format_pid(target_pid, max_entries))
+}
+
+#[cfg(unix)]
+fn cmd_trace(args: &[String], st: &mut ShellState) -> (bool, String) {
+    match super::trace_ctl::handle_command(&args[1..]) {
+        Ok(out) => (true, out),
+        Err(err) => {
+            st.last_status = 1;
+            (true, err)
+        }
+    }
 }
 
 fn cmd_vmmap(cmd: &str, st: &mut ShellState) -> (bool, String) {

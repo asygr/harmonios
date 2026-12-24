@@ -94,12 +94,16 @@ namespace hm::probe {
 
 struct TrapRecord {
     uint64_t sequence;
+    uint64_t tsUs;
     int64_t number;
     uintptr_t pc;
     uintptr_t caller;
     uint64_t arguments[8];
     uint64_t indirect;
     uint64_t result[2];
+    uint32_t remotePort;
+    uint32_t replyPort;
+    uint32_t msgId;
     bool dispatched;
 };
 
@@ -134,7 +138,7 @@ struct UiSnapshot {
     size_t faultFrameCount = 0;
     uint64_t traps = 0;
     int64_t lastSyscall = 0;
-    TrapRecord trace[32] {};
+    TrapRecord trace[64] {};
     size_t traceCount = 0, traceNext = 0;
     char console[2048] {};
     char abortReason[512] {};
@@ -302,6 +306,23 @@ bool DispatchDarwinTrap(int number, void *context);
 void ProbeSignal(int number, siginfo_t *info, void *context);
 bool DispatchGuestTlsBreakpoint(void *, uint32_t);
 bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexcept;
+// Software memory write watchpoints (up to 8 active slots).
+struct WatchpointInfo {
+    uint32_t slot;
+    uint32_t pid;
+    uintptr_t startAddr;
+    size_t size;
+    uintptr_t pageBase;
+    size_t pageLen;
+    uint32_t hitCount;
+    uint32_t maxHits;
+    bool active;
+};
+int WatchpointAdd(uint32_t pid, uintptr_t addr, size_t size, uint32_t maxHits, std::string &out);
+int WatchpointRemove(uint32_t pid, uintptr_t addr, bool removeAll, std::string &out);
+void WatchpointList(uint32_t filterPid, std::vector<WatchpointInfo> &out);
+void WatchpointCleanupPid(uint32_t pid);
+bool TryHandleWatchpointFault(const siginfo_t *info, void *context) noexcept;
 // Logging-only SIGUSR2 PC sampler for pure-compute spin loops (no traps).
 void InstallSampleSignalHandler();
 void InstallDisplayLinkGuard();

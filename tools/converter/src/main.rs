@@ -1,4 +1,6 @@
-use harmonios_converter::{analyzer, aot, device::DeviceManager, shell, toolkit, unpacker};
+use harmonios_converter::{
+    analyzer, aot, device::DeviceManager, probe_tools, shell, toolkit, unpacker,
+};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -233,17 +235,20 @@ fn cmd_probe_cli(raw_args: &[String]) -> Result<(), String> {
         }
     }
 
-    // Host-side dyld_shared_cache image/offset fallback for `probe sym`.
-    if rest.first().map(|s| s.as_str()) == Some("sym") {
-        let sym_spec = rest.get(2).or_else(|| rest.get(1));
-        if let Some(spec) = sym_spec {
-            if let Some(line) = resolve_host_dyld_sym(spec) {
-                println!("{line}");
-                if spec.starts_with("cache+") && rest.len() == 2 {
+    // Host-side `probe disas / sym / crash` subcommands.
+    match rest.first().map(|s| s.as_str()) {
+        Some("disas") => return probe_tools::cmd_probe_disas(device_opt.as_deref(), &rest[1..]),
+        Some("crash") => return probe_tools::cmd_probe_crash(device_opt.as_deref(), &rest[1..]),
+        Some("sym") => {
+            if rest.len() == 2 && rest[1].starts_with("cache+") {
+                if let Some(line) = resolve_host_dyld_sym(&rest[1]) {
+                    println!("{line}");
                     return Ok(());
                 }
             }
+            return probe_tools::cmd_probe_sym(device_opt.as_deref(), &rest[1..]);
         }
+        _ => {}
     }
 
     let mut shell_args: Vec<String> = Vec::new();

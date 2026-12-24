@@ -228,9 +228,70 @@ void RecordTrap(uintptr_t pc, uintptr_t caller, const HmDarwinTrap &frame, bool 
     auto &count = inspectingUiSnapshot ? uiSnapshot.traceCount : trapTraceCount;
     auto &next = inspectingUiSnapshot ? uiSnapshot.traceNext : trapTraceNext;
     const size_t slot = count < capacity ? count++ : next;
-    records[slot] = {static_cast<uint64_t>(trapCount + 1), frame.number, pc, caller, {},
-        indirect, {frame.result[0], frame.result[1]}, dispatched};
-    std::copy(std::begin(frame.arguments), std::end(frame.arguments), std::begin(records[slot].arguments));
+
+    uint64_t tsUs = 0;
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        tsUs = static_cast<uint64_t>(ts.tv_sec) * 1000000ULL +
+               static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
+    }
+
+    uint32_t remotePort = 0;
+    uint32_t replyPort = 0;
+    uint32_t msgId = 0;
+    if (frame.number == -47) {
+        // mach_msg2_trap(data, option64, msgh_bits_and_send_size,
+        //                msgh_remote_and_local_port, msgh_voucher_and_id,
+        //                desc_count_and_rcv_name, rcv_size_and_priority, timeout)
+        remotePort = static_cast<uint32_t>(frame.arguments[3]);
+        replyPort = static_cast<uint32_t>(frame.arguments[3] >> 32);
+        msgId = static_cast<uint32_t>(frame.arguments[4] >> 32);
+        const bool isRecv = (frame.arguments[1] & 2ULL) != 0;
+        const bool isVector = (frame.arguments[1] & (1ULL << 32)) != 0;
+        if (isRecv && !isVector && frame.result[0] == 0 && activeGuest &&
+                frame.arguments[0] && remotePort == 0 && msgId == 0) {
+            uint32_t hdr[6] {};
+            if (hm_guest_copy_in(activeGuest, frame.arguments[0],
+                    reinterpret_cast<uint8_t *>(hdr), sizeof(hdr)) == 0) {
+                remotePort = hdr[2];
+                replyPort = hdr[3];
+                msgId = hdr[5];
+            }
+        }
+        if (replyPort == 0 && isRecv) {
+            replyPort = static_cast<uint32_t>(frame.arguments[5] >> 32);
+        }
+    } else if (frame.number == -31) {
+        // mach_msg_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
+        if (activeGuest && frame.arguments[0]) {
+            uint32_t hdr[6] {};
+            if (hm_guest_copy_in(activeGuest, frame.arguments[0],
+                    reinterpret_cast<uint8_t *>(hdr), sizeof(hdr)) == 0) {
+                remotePort = hdr[2];
+                replyPort = hdr[3];
+                msgId = hdr[5];
+            }
+        }
+        if (replyPort == 0 && (frame.arguments[1] & 2ULL)) {
+            replyPort = static_cast<uint32_t>(frame.arguments[4]);
+        }
+    }
+
+    TrapRecord rec {};
+    rec.sequence = static_cast<uint64_t>(trapCount + 1);
+    rec.tsUs = tsUs;
+    rec.number = frame.number;
+    rec.pc = pc;
+    rec.caller = caller;
+    std::copy(std::begin(frame.arguments), std::end(frame.arguments), std::begin(rec.arguments));
+    rec.indirect = indirect;
+    rec.result[0] = frame.result[0];
+    rec.result[1] = frame.result[1];
+    rec.remotePort = remotePort;
+    rec.replyPort = replyPort;
+    rec.msgId = msgId;
+    rec.dispatched = dispatched;
+    records[slot] = rec;
     if (count == capacity) next = (slot + 1) % capacity;
 }
 

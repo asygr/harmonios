@@ -4,6 +4,7 @@ pub mod deb;
 pub mod device;
 pub mod ir;
 pub mod manifest;
+pub mod probe_tools;
 pub mod sha256;
 pub mod shell;
 pub mod splash;

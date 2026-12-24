@@ -9,6 +9,32 @@ use std::time::Duration;
 
 pub const REMOTE_IOS_TTY_PORT: u16 = 48492;
 
+/// Execute a single non-interactive command in the guest shell and return its stdout.
+pub fn exec_shell_capture(device_opt: Option<&str>, cmd: &str) -> Result<String, String> {
+    let device_mgr = DeviceManager::new()?;
+    let device = device_mgr.resolve_device(device_opt)?;
+    let local_port = pick_local_port(None)?;
+    let _fport_guard = setup_fport(&device_mgr.hdc_path, &device, local_port, REMOTE_IOS_TTY_PORT)?;
+    let mut stream = connect_with_retry(local_port)?;
+    let single_line = cmd.replace(['\r', '\n'], "; ");
+    stream
+        .write_all(format!("EXEC {single_line}\n").as_bytes())
+        .map_err(|e| format!("Failed to send command: {e}"))?;
+    let _ = stream.flush();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => break,
+            Err(e) => return Err(format!("Read from iOS shell failed: {e}")),
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 struct FportGuard {
     hdc: PathBuf,
     device: String,

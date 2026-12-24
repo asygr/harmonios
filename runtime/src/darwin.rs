@@ -26,6 +26,7 @@ mod csops;
 mod display;
 mod fcntl_ops;
 mod files;
+pub mod flight;
 pub mod devices;
 pub mod hid;
 mod iokit;
@@ -52,6 +53,7 @@ mod sim_socket;
 pub mod sysctl;
 pub(crate) mod threads;
 mod time;
+pub mod trace_ctl;
 pub use threads::{
     hm_process_attach_thread, hm_process_detach_thread, DynamicThreadStart, DynamicThreadState,
 };

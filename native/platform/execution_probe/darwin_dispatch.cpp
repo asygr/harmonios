@@ -1138,6 +1138,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         }
     }
     if (dispatched < 0) {
+        RecordTrap(pc, state.regs[30], frame, false, indirect);
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
             "Darwin dispatch rejected: number=%{public}lld result=%{public}d pc=0x%{public}llx",
             (long long)frame.number, dispatched, (unsigned long long)pc);
@@ -1266,13 +1267,20 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         sceneResumePc = resumePc;
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
     } else if (!guestWorker && !inspectingUiSnapshot &&
-            frame.number == -47 &&
-            (InAppCode(pc) || trapCount.load(std::memory_order_relaxed) >= 200) &&
+            (frame.number == -47 ||
+             (frame.number == 375 && !CurrentSession().customArgv.empty() &&
+              CurrentSession().customArgv[0].size() >= 4 &&
+              CurrentSession().customArgv[0].compare(
+                  CurrentSession().customArgv[0].size() - 4, 4, "/lsd") == 0)) &&
+            (InAppCode(pc) || trapCount.load(std::memory_order_relaxed) >= 100) &&
             !CurrentSession().exceptionObserverInstalled &&
             !CurrentSession().customArgv.empty() &&
             ((CurrentSession().customArgv[0].size() >= 5 &&
               CurrentSession().customArgv[0].compare(
                   CurrentSession().customArgv[0].size() - 5, 5, "/dasd") == 0) ||
+             (CurrentSession().customArgv[0].size() >= 4 &&
+              CurrentSession().customArgv[0].compare(
+                  CurrentSession().customArgv[0].size() - 4, 4, "/lsd") == 0) ||
              CurrentSession().customArgv[0].find("backboardd") != std::string::npos ||
              CurrentSession().customArgv[0].find("Carousel") != std::string::npos) &&
             !CurrentSession().simExceptionObserverAttempted.exchange(true, std::memory_order_acq_rel)) {

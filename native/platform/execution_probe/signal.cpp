@@ -388,6 +388,439 @@ bool DispatchSwiftValueWitnessAddress(int number, void *context)
 
 namespace {
 std::atomic<int> guestBreakpointScope {1};
+
+// ---------------------------------------------------------------------------
+// Module 4: Software Memory Write Watchpoints (up to 8 slots, async-signal-safe)
+// ---------------------------------------------------------------------------
+constexpr size_t kMaxWatchpoints = 8;
+
+struct WatchpointSlot {
+    bool active = false;
+    uint32_t pid = 0;
+    uintptr_t startAddr = 0;
+    size_t size = 0;
+    uintptr_t pageBase = 0;
+    size_t pageLen = 0;
+    uint32_t hitCount = 0;
+    uint32_t maxHits = 1;
+};
+
+std::atomic_flag gWatchLock = ATOMIC_FLAG_INIT;
+std::atomic<uint32_t> gWatchActiveCount {0};
+WatchpointSlot gWatchpoints[kMaxWatchpoints] {};
+
+struct WatchSpinGuard {
+    WatchSpinGuard() noexcept {
+        while (gWatchLock.test_and_set(std::memory_order_acquire)) {}
+    }
+    ~WatchSpinGuard() noexcept {
+        gWatchLock.clear(std::memory_order_release);
+    }
+};
+
+bool RangesOverlap(uintptr_t aBase, size_t aLen, uintptr_t bBase, size_t bLen) noexcept {
+    return aBase < bBase + bLen && bBase < aBase + aLen;
+}
+
+bool AnyOtherActiveOverlapsLocked(size_t skipIdx, uintptr_t base, size_t len) noexcept {
+    for (size_t i = 0; i < kMaxWatchpoints; ++i) {
+        if (i == skipIdx || !gWatchpoints[i].active) continue;
+        if (RangesOverlap(gWatchpoints[i].pageBase, gWatchpoints[i].pageLen, base, len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#if defined(__aarch64__)
+inline int64_t SignExtend(uint64_t val, unsigned bits) noexcept {
+    const uint64_t shift = 64U - bits;
+    return static_cast<int64_t>(val << shift) >> shift;
+}
+
+inline uint64_t ReadGpOrZr(const mcontext_t &st, uint32_t reg) noexcept {
+    return reg == 31U ? 0ULL : st.regs[reg];
+}
+
+inline uint64_t ReadGpOrSp(const mcontext_t &st, uint32_t reg) noexcept {
+    return reg == 31U ? st.sp : st.regs[reg];
+}
+
+inline void WriteGpOrSp(mcontext_t &st, uint32_t reg, uint64_t val) noexcept {
+    if (reg == 31U) st.sp = val;
+    else st.regs[reg] = val;
+}
+
+inline void StoreBytes(uintptr_t addr, uint64_t val, uint32_t bytes) noexcept {
+    switch (bytes) {
+        case 1: *reinterpret_cast<volatile uint8_t *>(addr) = static_cast<uint8_t>(val); break;
+        case 2: *reinterpret_cast<volatile uint16_t *>(addr) = static_cast<uint16_t>(val); break;
+        case 4: *reinterpret_cast<volatile uint32_t *>(addr) = static_cast<uint32_t>(val); break;
+        case 8: *reinterpret_cast<volatile uint64_t *>(addr) = val; break;
+        default: break;
+    }
+}
+
+// Emulate common ARM64 GP store instructions in-handler while the watched page
+// is temporarily RW, then advance PC by 4 so the page can be re-protected RO.
+bool EmulateArm64Store(mcontext_t &st, uint32_t insn, uintptr_t &outAddr, uint64_t &outVal, uint32_t &outSize) noexcept {
+    // 1. Unsigned-offset STR / STRW / STRH / STRB: [31:30]=size, [29:22]=11100100
+    if ((insn & 0x3fc00000U) == 0x39000000U) {
+        const uint32_t szLog = (insn >> 30) & 3U;
+        const uint32_t bytes = 1U << szLog;
+        const uint64_t imm12 = static_cast<uint64_t>((insn >> 10) & 0xfffU) << szLog;
+        const uint32_t rn = (insn >> 5) & 31U;
+        const uint32_t rt = insn & 31U;
+        const uintptr_t addr = static_cast<uintptr_t>(ReadGpOrSp(st, rn) + imm12);
+        const uint64_t val = ReadGpOrZr(st, rt);
+        StoreBytes(addr, val, bytes);
+        st.pc += 4;
+        outAddr = addr; outVal = val; outSize = bytes;
+        return true;
+    }
+    // 2. Unscaled STUR / pre-index STR / post-index STR: [29:21]=111000000, [11:10]!=10
+    if ((insn & 0x3fe00000U) == 0x38000000U) {
+        const uint32_t mode = (insn >> 10) & 3U;
+        if (mode != 2U) {
+            const uint32_t szLog = (insn >> 30) & 3U;
+            const uint32_t bytes = 1U << szLog;
+            const int64_t simm9 = SignExtend((insn >> 12) & 0x1ffU, 9);
+            const uint32_t rn = (insn >> 5) & 31U;
+            const uint32_t rt = insn & 31U;
+            const uint64_t base = ReadGpOrSp(st, rn);
+            const uintptr_t addr = (mode == 1U)
+                ? static_cast<uintptr_t>(base)
+                : static_cast<uintptr_t>(static_cast<int64_t>(base) + simm9);
+            const uint64_t val = ReadGpOrZr(st, rt);
+            StoreBytes(addr, val, bytes);
+            if (mode == 1U || mode == 3U) {
+                WriteGpOrSp(st, rn, static_cast<uint64_t>(static_cast<int64_t>(base) + simm9));
+            }
+            st.pc += 4;
+            outAddr = addr; outVal = val; outSize = bytes;
+            return true;
+        }
+    }
+    // 3. Register-offset STR / STRW / STRH / STRB: [29:21]=111000001, [11:10]=10
+    if ((insn & 0x3fe00c00U) == 0x38200800U) {
+        const uint32_t szLog = (insn >> 30) & 3U;
+        const uint32_t bytes = 1U << szLog;
+        const uint32_t rm = (insn >> 16) & 31U;
+        const uint32_t option = (insn >> 13) & 7U;
+        const uint32_t sBit = (insn >> 12) & 1U;
+        const uint32_t rn = (insn >> 5) & 31U;
+        const uint32_t rt = insn & 31U;
+        uint64_t idx = ReadGpOrZr(st, rm);
+        if (option == 2U) idx = static_cast<uint32_t>(idx); // UXTW
+        else if (option == 6U) idx = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(idx))); // SXTW
+        else if (option != 3U && option != 7U) return false; // only UXTW/LSL/SXTW/SXTX
+        if (sBit) idx <<= szLog;
+        const uintptr_t addr = static_cast<uintptr_t>(ReadGpOrSp(st, rn) + idx);
+        const uint64_t val = ReadGpOrZr(st, rt);
+        StoreBytes(addr, val, bytes);
+        st.pc += 4;
+        outAddr = addr; outVal = val; outSize = bytes;
+        return true;
+    }
+    // 4. STP / STNP (32-bit opc=00, 64-bit opc=10): [29:26]=1010, [22]=0, [25:23] in 0..3
+    if ((insn & 0x7c400000U) == 0x28000000U) {
+        const uint32_t opc = (insn >> 30) & 3U;
+        const uint32_t mode = (insn >> 23) & 7U;
+        if ((opc == 0U || opc == 2U) && mode <= 3U) {
+            const uint32_t elemBytes = (opc == 2U) ? 8U : 4U;
+            const int64_t simm7 = SignExtend((insn >> 15) & 0x7fU, 7) * static_cast<int64_t>(elemBytes);
+            const uint32_t rt2 = (insn >> 10) & 31U;
+            const uint32_t rn = (insn >> 5) & 31U;
+            const uint32_t rt1 = insn & 31U;
+            const uint64_t base = ReadGpOrSp(st, rn);
+            const uintptr_t addr = (mode == 1U)
+                ? static_cast<uintptr_t>(base)
+                : static_cast<uintptr_t>(static_cast<int64_t>(base) + simm7);
+            const uint64_t v1 = ReadGpOrZr(st, rt1);
+            const uint64_t v2 = ReadGpOrZr(st, rt2);
+            StoreBytes(addr, v1, elemBytes);
+            StoreBytes(addr + elemBytes, v2, elemBytes);
+            if (mode == 1U || mode == 3U) {
+                WriteGpOrSp(st, rn, static_cast<uint64_t>(static_cast<int64_t>(base) + simm7));
+            }
+            st.pc += 4;
+            outAddr = addr; outVal = v1; outSize = elemBytes * 2U;
+            return true;
+        }
+    }
+    // 5. STLR / STLRW / STLRH / STLRB: [29:10]=00100010011111111111
+    if ((insn & 0x3ffffc00U) == 0x089ffc00U) {
+        const uint32_t szLog = (insn >> 30) & 3U;
+        const uint32_t bytes = 1U << szLog;
+        const uint32_t rn = (insn >> 5) & 31U;
+        const uint32_t rt = insn & 31U;
+        const uintptr_t addr = static_cast<uintptr_t>(ReadGpOrSp(st, rn));
+        const uint64_t val = ReadGpOrZr(st, rt);
+        std::atomic_thread_fence(std::memory_order_release);
+        StoreBytes(addr, val, bytes);
+        st.pc += 4;
+        outAddr = addr; outVal = val; outSize = bytes;
+        return true;
+    }
+    return false;
+}
+#endif
+} // namespace
+
+int WatchpointAdd(uint32_t pid, uintptr_t addr, size_t size, uint32_t maxHits, std::string &out) {
+    if (addr < 0x10000ULL) {
+        out = "watch: invalid address\n";
+        return 1;
+    }
+    if (size == 0) size = 8;
+    if (size > 65536) size = 65536;
+    if (maxHits == 0) maxHits = 1;
+    if (maxHits > 16) maxHits = 16;
+
+    const long ps = sysconf(_SC_PAGESIZE);
+    const uintptr_t pageSize = (ps > 0) ? static_cast<uintptr_t>(ps) : 4096ULL;
+    const uintptr_t pageBase = addr & ~(pageSize - 1ULL);
+    const uintptr_t pageEnd = (addr + size + pageSize - 1ULL) & ~(pageSize - 1ULL);
+    const size_t pageLen = static_cast<size_t>(pageEnd - pageBase);
+
+    size_t chosen = kMaxWatchpoints;
+    int mprotectErr = 0;
+    {
+        WatchSpinGuard lock;
+        for (size_t i = 0; i < kMaxWatchpoints; ++i) {
+            if (gWatchpoints[i].active && gWatchpoints[i].pid == pid && gWatchpoints[i].startAddr == addr) {
+                chosen = i;
+                break;
+            }
+        }
+        if (chosen == kMaxWatchpoints) {
+            for (size_t i = 0; i < kMaxWatchpoints; ++i) {
+                if (!gWatchpoints[i].active) {
+                    chosen = i;
+                    break;
+                }
+            }
+        }
+        if (chosen == kMaxWatchpoints) {
+            out = "watch: all 8 watchpoint slots in use (run `probe unwatch <pid> all`)\n";
+            return 1;
+        }
+        if (mprotect(reinterpret_cast<void *>(pageBase), pageLen, PROT_READ) != 0) {
+            mprotectErr = errno;
+        } else {
+            const bool wasActive = gWatchpoints[chosen].active;
+            gWatchpoints[chosen] = {true, pid, addr, size, pageBase, pageLen, 0, maxHits};
+            if (!wasActive) {
+                gWatchActiveCount.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
+    if (mprotectErr != 0) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+            "watch: mprotect(0x%llx, %zu, PROT_READ) failed: errno=%d (%s)\n",
+            static_cast<unsigned long long>(pageBase), pageLen, mprotectErr, std::strerror(mprotectErr));
+        out = buf;
+        return 1;
+    }
+    char buf[220];
+    std::snprintf(buf, sizeof(buf),
+        "watch #%zu armed: pid=%u addr=0x%llx size=%zu page=0x%llx+%zu max_hits=%u\n",
+        chosen, pid, static_cast<unsigned long long>(addr), size,
+        static_cast<unsigned long long>(pageBase), pageLen, maxHits);
+    out = buf;
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosWatch",
+        "ProbeWatch ARMED slot=%{public}zu pid=%{public}u addr=0x%{public}llx size=%{public}zu page=0x%{public}llx+%{public}zu maxHits=%{public}u",
+        chosen, pid, (unsigned long long)addr, size, (unsigned long long)pageBase, pageLen, maxHits);
+    return 0;
+}
+
+int WatchpointRemove(uint32_t pid, uintptr_t addr, bool removeAll, std::string &out) {
+    size_t removed = 0;
+    {
+        WatchSpinGuard lock;
+        for (size_t i = 0; i < kMaxWatchpoints; ++i) {
+            auto &wp = gWatchpoints[i];
+            if (!wp.active) continue;
+            if (pid != 0 && wp.pid != pid) continue;
+            if (!removeAll && wp.startAddr != addr) continue;
+            const uintptr_t pBase = wp.pageBase;
+            const size_t pLen = wp.pageLen;
+            wp.active = false;
+            gWatchActiveCount.fetch_sub(1, std::memory_order_release);
+            if (!AnyOtherActiveOverlapsLocked(i, pBase, pLen)) {
+                mprotect(reinterpret_cast<void *>(pBase), pLen, PROT_READ | PROT_WRITE);
+            }
+            ++removed;
+        }
+    }
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "unwatched %zu watchpoint(s)\n", removed);
+    out = buf;
+    return removed > 0 || removeAll ? 0 : 1;
+}
+
+void WatchpointList(uint32_t filterPid, std::vector<WatchpointInfo> &out) {
+    out.clear();
+    WatchSpinGuard lock;
+    for (size_t i = 0; i < kMaxWatchpoints; ++i) {
+        const auto &wp = gWatchpoints[i];
+        if (!wp.active) continue;
+        if (filterPid != 0 && wp.pid != filterPid) continue;
+        out.push_back({static_cast<uint32_t>(i), wp.pid, wp.startAddr, wp.size,
+            wp.pageBase, wp.pageLen, wp.hitCount, wp.maxHits, wp.active});
+    }
+}
+
+void WatchpointCleanupPid(uint32_t pid) {
+    if (pid == 0 || gWatchActiveCount.load(std::memory_order_relaxed) == 0) return;
+    std::string ignored;
+    WatchpointRemove(pid, 0, true, ignored);
+}
+
+bool TryHandleWatchpointFault(const siginfo_t *info, void *context) noexcept {
+#if defined(__aarch64__)
+    if (gWatchActiveCount.load(std::memory_order_acquire) == 0) return false;
+    if (!info || !context || info->si_code != SEGV_ACCERR) return false;
+    auto &st = static_cast<ucontext_t *>(context)->uc_mcontext;
+    const uintptr_t faultAddr = reinterpret_cast<uintptr_t>(info->si_addr);
+    if (faultAddr == st.pc) return false;
+
+    bool pageMatched = false;
+    bool targetHit = false;
+    bool keepProtected = false;
+    bool emulated = false;
+    bool autoUnprotected = false;
+    uintptr_t pageBase = 0;
+    size_t pageLen = 0;
+    uint32_t hitSlot = 0;
+    uint32_t hitPid = 0;
+    uint32_t hitNum = 0;
+    uint32_t hitMax = 0;
+    uint64_t beforeVal = 0;
+    uint32_t insn = 0;
+    uintptr_t emuAddr = 0;
+    uint64_t emuVal = 0;
+    uint32_t emuSize = 0;
+    const uint64_t faultPcSnap = st.pc;
+    const uint64_t faultLrSnap = st.regs[30];
+    const uint64_t x0 = st.regs[0], x1 = st.regs[1], x2 = st.regs[2], x3 = st.regs[3];
+    uint64_t bt[4] {};
+
+    {
+        WatchSpinGuard lock;
+        for (size_t i = 0; i < kMaxWatchpoints; ++i) {
+            const auto &wp = gWatchpoints[i];
+            if (!wp.active) continue;
+            if (faultAddr >= wp.pageBase && faultAddr < wp.pageBase + wp.pageLen) {
+                pageMatched = true;
+                pageBase = wp.pageBase;
+                pageLen = wp.pageLen;
+                break;
+            }
+        }
+        if (!pageMatched) return false;
+
+        if ((st.pc & 3ULL) == 0 && st.pc >= 0x10000ULL) {
+            insn = *reinterpret_cast<const uint32_t *>(st.pc);
+        }
+
+        // Check if faultAddr falls inside any active watchpoint's exact [startAddr, startAddr+size).
+        for (size_t i = 0; i < kMaxWatchpoints; ++i) {
+            auto &wp = gWatchpoints[i];
+            if (!wp.active) continue;
+            if (faultAddr >= wp.startAddr && faultAddr < wp.startAddr + wp.size) {
+                if (!targetHit) {
+                    // Page is currently PROT_READ, so reading beforeVal is safe.
+                    const uintptr_t readAddr = (faultAddr + 8 <= wp.pageBase + wp.pageLen)
+                        ? faultAddr : (wp.pageBase + wp.pageLen - 8);
+                    std::memcpy(&beforeVal, reinterpret_cast<const void *>(readAddr), sizeof(beforeVal));
+                    hitSlot = static_cast<uint32_t>(i);
+                    hitPid = wp.pid;
+                    hitNum = wp.hitCount + 1;
+                    hitMax = wp.maxHits;
+                    targetHit = true;
+                }
+                ++wp.hitCount;
+                if (wp.hitCount >= wp.maxHits) {
+                    wp.active = false;
+                    gWatchActiveCount.fetch_sub(1, std::memory_order_release);
+                }
+            }
+        }
+
+        // Determine if any active watchpoint still needs this page protected.
+        for (size_t i = 0; i < kMaxWatchpoints; ++i) {
+            if (gWatchpoints[i].active &&
+                RangesOverlap(gWatchpoints[i].pageBase, gWatchpoints[i].pageLen, pageBase, pageLen)) {
+                keepProtected = true;
+                break;
+            }
+        }
+
+        // Temporarily unprotect the page to allow the store.
+        mprotect(reinterpret_cast<void *>(pageBase), pageLen, PROT_READ | PROT_WRITE);
+
+        if (keepProtected) {
+            // Try to emulate the faulting store instruction and re-arm PROT_READ.
+            if (insn != 0 && EmulateArm64Store(st, insn, emuAddr, emuVal, emuSize)) {
+                emulated = true;
+                mprotect(reinterpret_cast<void *>(pageBase), pageLen, PROT_READ);
+            } else {
+                // Unemulated store: deactivate watchpoints on this page so we never deadlock.
+                for (size_t i = 0; i < kMaxWatchpoints; ++i) {
+                    if (gWatchpoints[i].active &&
+                        RangesOverlap(gWatchpoints[i].pageBase, gWatchpoints[i].pageLen, pageBase, pageLen)) {
+                        gWatchpoints[i].active = false;
+                        gWatchActiveCount.fetch_sub(1, std::memory_order_release);
+                    }
+                }
+                autoUnprotected = true;
+            }
+        }
+    }
+
+    if (targetHit || autoUnprotected) {
+        const uint64_t gBase = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
+        const uint64_t pcOff = (gBase && faultPcSnap >= gBase) ? (faultPcSnap - gBase) : 0;
+        const uint64_t lrOff = (gBase && faultLrSnap >= gBase) ? (faultLrSnap - gBase) : 0;
+        const long tid = syscall(SYS_gettid);
+        if (activeGuest) {
+            uint64_t fp = st.regs[29];
+            for (int f = 0; f < 4 && fp >= 0x10000ULL && !(fp & 7ULL); ++f) {
+                uint64_t pair[2] {};
+                if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(pair), sizeof(pair)) != 0) break;
+                bt[f] = hm_pac_strip_instruction(pair[1]);
+                if (pair[0] <= fp) break;
+                fp = pair[0];
+            }
+        }
+        if (targetHit) {
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosWatch",
+                "ProbeWatch HIT slot=%{public}u pid=%{public}u tid=%{public}ld hit=%{public}u/%{public}u addr=0x%{public}llx before=0x%{public}llx pc=0x%{public}llx(cache+0x%{public}llx) lr=0x%{public}llx(cache+0x%{public}llx) insn=0x%{public}08x x0=0x%{public}llx x1=0x%{public}llx x2=0x%{public}llx x3=0x%{public}llx bt=0x%{public}llx,0x%{public}llx,0x%{public}llx,0x%{public}llx mode=%{public}s",
+                hitSlot, hitPid, tid, hitNum, hitMax,
+                (unsigned long long)faultAddr, (unsigned long long)beforeVal,
+                (unsigned long long)faultPcSnap, (unsigned long long)pcOff,
+                (unsigned long long)faultLrSnap, (unsigned long long)lrOff,
+                insn,
+                (unsigned long long)x0, (unsigned long long)x1,
+                (unsigned long long)x2, (unsigned long long)x3,
+                (unsigned long long)bt[0], (unsigned long long)bt[1],
+                (unsigned long long)bt[2], (unsigned long long)bt[3],
+                emulated ? "emulated" : (autoUnprotected ? "auto-unprotect" : "final-unprotect"));
+        } else if (autoUnprotected) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosWatch",
+                "ProbeWatch auto-unprotected (unemulated collateral store) addr=0x%{public}llx pc=0x%{public}llx(cache+0x%{public}llx) insn=0x%{public}08x",
+                (unsigned long long)faultAddr, (unsigned long long)faultPcSnap,
+                (unsigned long long)pcOff, insn);
+        }
+    }
+    return true;
+#else
+    (void)info;
+    (void)context;
+    return false;
+#endif
 }
 
 void ConfigureGuestBreakpointScope(int scope) noexcept
@@ -408,6 +841,7 @@ bool IsGuestProbeActive() noexcept
 bool TryFastGuestCacheDataFault(const siginfo_t *info, const void *context) noexcept
 {
 #if defined(__OHOS__) && defined(__aarch64__)
+    if (TryHandleWatchpointFault(info, const_cast<void *>(context))) return true;
     if (!info || info->si_code != SEGV_ACCERR || !activeProbe || !activeGuest) return false;
     const auto faultAddr = reinterpret_cast<uintptr_t>(info->si_addr);
     const auto savedErrno = errno;
@@ -473,6 +907,9 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
 {
     SignalHandlerGuard signalDepthGuard;
 #if defined(__aarch64__)
+    if (number == SIGSEGV && info && context && TryHandleWatchpointFault(info, context)) {
+        return;
+    }
     if (number == SIGTRAP && context && IsGuestCacheTlsBreakpoint(info, context)) {
         // The outer route has already matched the active guest and code range.
         // Fast-path our runtime opcodes; let guest brk #0/#1 fall through to

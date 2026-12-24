@@ -1195,7 +1195,84 @@ int ExecHelp(std::string &out) {
         "  probe trace <target> \"-[Cls sel:*]\" [--bt] [-n N] [--once]\n"
         "  probe stub <target> \"-[Cls sel:]\" --ret <val> [--bt] [-n N] [--once]\n"
         "  probe list [target] [--json] | probe rm <id|all> | probe log [id] [-n N] | probe clear\n"
-        "  probe sym <target> <0xaddr|cache+0xoff> | probe dump <target> <0xaddr> [len]\n";
+        "  probe sym <target> <0xaddr|cache+0xoff> | probe dump <target> <0xaddr> [len]\n"
+        "  probe watch <target> <0xaddr> [size] [max_hits] | probe unwatch <target> <0xaddr|all>\n";
+    return 0;
+}
+
+int ExecWatch(uint32_t pid, const std::vector<std::string> &args, std::string &out) {
+    if (args.size() < 3) {
+        out = "usage: probe watch <target> <0xaddr> [size] [max_hits]\n";
+        return 1;
+    }
+    uint64_t addr = 0;
+    if (!ParseHexOrDecU64(args[2], addr)) {
+        out = "bad address: " + args[2] + "\n";
+        return 1;
+    }
+    size_t size = 8;
+    if (args.size() >= 4) {
+        uint64_t s = 8;
+        if (ParseHexOrDecU64(args[3], s)) size = static_cast<size_t>(s);
+    }
+    uint32_t maxHits = 1;
+    if (args.size() >= 5) {
+        uint64_t m = 1;
+        if (ParseHexOrDecU64(args[4], m)) maxHits = static_cast<uint32_t>(m);
+    }
+    return WatchpointAdd(pid, static_cast<uintptr_t>(addr), size, maxHits, out);
+}
+
+int ExecUnwatch(uint32_t pid, const std::vector<std::string> &args, std::string &out) {
+    if (args.size() < 3) {
+        out = "usage: probe unwatch <target> <0xaddr|all>\n";
+        return 1;
+    }
+    if (args[2] == "all") {
+        return WatchpointRemove(pid, 0, true, out);
+    }
+    uint64_t addr = 0;
+    if (!ParseHexOrDecU64(args[2], addr)) {
+        out = "bad address: " + args[2] + "\n";
+        return 1;
+    }
+    return WatchpointRemove(pid, static_cast<uintptr_t>(addr), false, out);
+}
+
+int ExecWatches(uint32_t filterPid, bool json, std::string &out) {
+    std::vector<WatchpointInfo> items;
+    WatchpointList(filterPid, items);
+    std::ostringstream oss;
+    if (json) {
+        oss << "{\"watchpoints\":[";
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i) oss << ",";
+            const auto &w = items[i];
+            char abuf[32], pbuf[32];
+            snprintf(abuf, sizeof(abuf), "0x%llx", static_cast<unsigned long long>(w.startAddr));
+            snprintf(pbuf, sizeof(pbuf), "0x%llx", static_cast<unsigned long long>(w.pageBase));
+            oss << "{\"slot\":" << w.slot << ",\"pid\":" << w.pid
+                << ",\"addr\":\"" << abuf << "\",\"size\":" << w.size
+                << ",\"page\":\"" << pbuf << "\",\"pageLen\":" << w.pageLen
+                << ",\"hits\":" << w.hitCount << ",\"maxHits\":" << w.maxHits << "}";
+        }
+        oss << "]}\n";
+        out = oss.str();
+        return 0;
+    }
+    if (items.empty()) {
+        out = "(no active watchpoints)\n";
+        return 0;
+    }
+    for (const auto &w : items) {
+        char line[192];
+        snprintf(line, sizeof(line),
+            "#%u pid=%u addr=0x%llx size=%zu page=0x%llx+%zu hits=%u/%u\n",
+            w.slot, w.pid, static_cast<unsigned long long>(w.startAddr), w.size,
+            static_cast<unsigned long long>(w.pageBase), w.pageLen, w.hitCount, w.maxHits);
+        oss << line;
+    }
+    out = oss.str();
     return 0;
 }
 
@@ -1443,6 +1520,7 @@ void hm_probe_drain_pid(uint32_t pid) {
 }
 
 void hm_probe_cleanup_pid(uint32_t pid) {
+    hm::probe::WatchpointCleanupPid(pid);
     {
         std::lock_guard<std::mutex> lock(hm::probe::g_hooksMutex);
         for (auto &s : hm::probe::g_hookSlots) {
@@ -1497,6 +1575,21 @@ int hm_probe_exec(uint32_t pid, const char *cmdline, char *out, size_t out_cap) 
     int status = 0;
     if (cmd == "dump") {
         status = hm::probe::ExecDump(args, result);
+        hm::probe::WriteOut(out, out_cap, result);
+        return status;
+    }
+    if (cmd == "watch") {
+        status = hm::probe::ExecWatch(pid, args, result);
+        hm::probe::WriteOut(out, out_cap, result);
+        return status;
+    }
+    if (cmd == "unwatch") {
+        status = hm::probe::ExecUnwatch(pid, args, result);
+        hm::probe::WriteOut(out, out_cap, result);
+        return status;
+    }
+    if (cmd == "watches") {
+        status = hm::probe::ExecWatches(pid, json, result);
         hm::probe::WriteOut(out, out_cap, result);
         return status;
     }
