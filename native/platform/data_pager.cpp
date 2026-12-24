@@ -1982,7 +1982,8 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
         }
     }
 
-    const uint64_t kClusterPages = std::clamp<uint64_t>(clusterPages_, 1, kMaxClusterPages);
+    const uint64_t kClusterPages =
+        (totalPages <= 32) ? 32ULL : std::clamp<uint64_t>(clusterPages_, 1, kMaxClusterPages);
 
     const uint64_t alignedStart = index & ~(kClusterPages - 1);
     const uint64_t alignedEnd = std::min<uint64_t>(alignedStart + kClusterPages, totalPages);

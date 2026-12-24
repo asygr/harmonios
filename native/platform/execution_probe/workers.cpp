@@ -438,6 +438,26 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 continue;
             }
             idleSpins = 0;
+            struct WorkerBusyGuard {
+                GuestWorkers *owner;
+                ~WorkerBusyGuard() {
+                    std::lock_guard<std::mutex> wLock(owner->workersMutex);
+                    if (owner->workersBusy > 0) --owner->workersBusy;
+                }
+            } busyGuard {this};
+            {
+                std::lock_guard<std::mutex> wLock(workersMutex);
+                ++workersBusy;
+                if (!stopping.load(std::memory_order_acquire) &&
+                    !session->stopRequested.load(std::memory_order_acquire) &&
+                    workersBusy >= workersLaunched &&
+                    workersLaunched < activeWorkerCount) {
+                    const size_t nextIdx = workersLaunched++;
+                    workers[nextIdx].host = std::thread([this, nextIdx] {
+                        Run(workers[nextIdx], 0x10000 + nextIdx);
+                    });
+                }
+            }
             if (CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
                 hm_game_mode_is_active()) {
                 const char *exe = CurrentSession().customArgv.empty()
@@ -1034,8 +1054,16 @@ bool GuestWorkers::Start() {
         // Main guest enters userspace with guestGate released (matching Run and
         // RunDynamic) and reacquires it on Darwin traps via DynamicGuestGateGuard.
         guestStopping = &stopping;
-        for (size_t i = 0; i < activeWorkerCount; ++i)
-            workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
+        {
+            std::lock_guard<std::mutex> wLock(workersMutex);
+            const size_t initialWorkers = std::min<size_t>(
+                activeWorkerCount,
+                IsInteractivePrioritySession(session) ? 4u : 2u);
+            workersLaunched = initialWorkers;
+            workersBusy = 0;
+            for (size_t i = 0; i < initialWorkers; ++i)
+                workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
+        }
         {
             std::lock_guard<std::mutex> dynLock(dynamicMutex);
             dynamicHostsLaunched = 1;
@@ -1072,7 +1100,15 @@ std::string GuestWorkers::Finish() {
         { std::lock_guard<std::mutex> lock(timerMutex); timerDone = true; }
         timerCondition.notify_all();
         GuestWaitLeave();
-        for (auto &worker : workers) if (worker.host.joinable()) worker.host.join();
+        for (size_t idx = 0; ; ++idx) {
+            std::thread toJoin;
+            {
+                std::lock_guard<std::mutex> wLock(workersMutex);
+                if (idx >= workersLaunched) break;
+                toJoin = std::move(workers[idx].host);
+            }
+            if (toJoin.joinable()) toJoin.join();
+        }
         for (size_t idx = 0; ; ++idx) {
             std::thread toJoin;
             {

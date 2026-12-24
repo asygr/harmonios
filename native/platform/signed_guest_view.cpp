@@ -28,7 +28,7 @@ constexpr size_t kArenaMinSpan = 1ULL << 30; // 1 GiB+ views (dyld_shared_cache)
 constexpr size_t kArenaTargetSlots = 68;   // 68 * 6 GiB = 408 GiB, leaving ~100 GiB VA for heaps/stacks/Vulkan/targetViews
 // Keep a small reserve for foreground apps and their transitively promoted
 // XPC dependencies (mach_hub.rs) so background daemons cannot exhaust all slots.
-constexpr size_t kArenaForegroundReserve = 6;
+constexpr size_t kArenaForegroundReserve = 4;
 constexpr size_t kSmallPoolBytes = 512ULL << 20; // 512 MiB packed VA arena for runtimeView / targetView (< 64 MiB)
 constexpr size_t kSmallPoolMaxView = 64ULL << 20;
 
@@ -209,9 +209,9 @@ ArenaAcquireStatus AcquireArenaSlot(size_t span, size_t alignment, bool foregrou
         for (uintptr_t sBase : deferredCommpageUnmaps) {
             munmap(reinterpret_cast<void *>(sBase), stride);
         }
-        // Keep ~12 GiB (2 slots) unreserved for dynamic heaps/stacks/Vulkan
+        // Keep ~6.6-13.2 GiB (1-2 slots) unreserved for dynamic heaps/stacks/Vulkan
         // so large GPU apps never hit VK_ERROR_OUT_OF_HOST_MEMORY in 39-bit VA.
-        const size_t keepHeadroom = a.slotBases.size() > 54 ? 2 : 0;
+        const size_t keepHeadroom = a.slotBases.size() > 60 ? 2 : (a.slotBases.size() > 56 ? 1 : 0);
         for (size_t k = 0; k < keepHeadroom && !a.slotBases.empty(); ++k) {
             munmap(reinterpret_cast<void *>(a.slotBases.back()), stride);
             a.slotBases.pop_back();
