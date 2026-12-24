@@ -130,7 +130,8 @@ impl CacheSegmentKind {
 
     /// Classify a `dyld_shared_cache` subcache mapping from its Mach-O VM
     /// `max_protection` (`1=R, 2=W, 4=X`) and `dyld_cache_mapping_and_slide_info`
-    /// `flags` (`1=AUTH, 2=DIRTY, 4=CONST, 8=TEXT_STUBS, 32=RO_DATA`).
+    /// `flags` (`1=AUTH, 2=DIRTY, 4=CONST, 8=TEXT_STUBS, 32=RO_DATA,
+    /// 64/128=CONST_TPRO_DATA`).
     pub fn from_mapping_flags(max_protection: u32, flags: u64) -> Self {
         if (max_protection & 4) != 0 {
             if (flags & 8) != 0 {
@@ -148,6 +149,14 @@ impl CacheSegmentKind {
             let is_auth = (flags & 1) != 0;
             let is_dirty = (flags & 2) != 0;
             let is_const = (flags & 4) != 0;
+            // TPRO-protected const mappings (`flags & 0xc0`, e.g. dyld
+            // `sMemoryManagerInitialized` / Allocator state) are mutated per
+            // process at startup via `mprotect` / TPRO writes, so they MUST
+            // live in per-process `PrivateData` rather than `ShareableDataConst`.
+            let is_tpro = (flags & 0xc0) != 0;
+            if is_tpro {
+                return if is_auth { Self::Auth } else { Self::Data };
+            }
             match (is_const, is_auth, is_dirty) {
                 (true, true, _) => Self::AuthConst,
                 (true, false, _) => Self::DataConst,
