@@ -7,7 +7,10 @@ export interface DevicePreset {
   width: number;
   height: number;
   ppi: number;
-  displayTag: 'island' | 'notch' | 'home' | 'pad' | 'watch';
+  displayTag: 'island' | 'notch' | 'home' | 'pad' | 'watch' | 'duo';
+  innerWidth?: number;
+  innerHeight?: number;
+  innerPpi?: number;
   genOrder: number; // higher = newer generation
 }
 
@@ -21,6 +24,8 @@ export interface RankedDevicePreset {
 export const DEFAULT_DEVICE_MODEL = 'iPhone15,3';
 
 export const DEVICE_PRESETS: DevicePreset[] = [
+  // iPhone Duo (foldable)
+  { model: 'iPhone19,4', name: 'iPhone Duo', category: 'iphone', width: 1398, height: 2034, ppi: 460, innerWidth: 2007, innerHeight: 2853, innerPpi: 460, displayTag: 'duo', genOrder: 194 },
   // iPhone 17 series (2025)
   { model: 'iPhone18,2', name: 'iPhone 17 Pro Max', category: 'iphone', width: 1320, height: 2868, ppi: 460, displayTag: 'island', genOrder: 172 },
   { model: 'iPhone18,1', name: 'iPhone 17 Pro', category: 'iphone', width: 1206, height: 2622, ppi: 460, displayTag: 'island', genOrder: 171 },
@@ -87,6 +92,13 @@ export function formatAspectRatio(width: number, height: number): string {
   return `${(ratio * 9).toFixed(1)}:9`;
 }
 
+export function isWideFoldableAspect(width: number, height: number): boolean {
+  const shortSide = Math.max(1, Math.min(width, height));
+  const longSide = Math.max(width, height);
+  const ratio = longSide / shortSide;
+  return ratio >= 1.30 && ratio <= 1.55;
+}
+
 export function rankDevicesForHost(
   hostWidth: number,
   hostHeight: number,
@@ -95,6 +107,7 @@ export function rankDevicesForHost(
   const hostShort = Math.max(1, Math.min(hostWidth, hostHeight));
   const hostLong = Math.max(hostWidth, hostHeight);
   const hostRatio = hostLong / hostShort;
+  const hostIsWideFoldable = isWideFoldableAspect(hostWidth, hostHeight);
 
   const pool = filter === 'all'
     ? DEVICE_PRESETS.slice()
@@ -102,13 +115,21 @@ export function rankDevicesForHost(
 
   const scored: RankedDevicePreset[] = pool.map((preset): RankedDevicePreset => {
     const devRatio = Math.max(preset.width, preset.height) / Math.max(1, Math.min(preset.width, preset.height));
-    const ratioDiff = Math.abs(devRatio - hostRatio);
+    let bestRatioDiff = Math.abs(devRatio - hostRatio);
+    if (hostIsWideFoldable && preset.displayTag === 'duo' && preset.innerWidth && preset.innerHeight) {
+      const innerRatio = Math.max(preset.innerWidth, preset.innerHeight) / Math.max(1, Math.min(preset.innerWidth, preset.innerHeight));
+      bestRatioDiff = Math.min(bestRatioDiff, Math.abs(innerRatio - hostRatio));
+    }
     // Relative closeness of pixel resolution (short side) as a secondary tie-breaker
     const pxDiff = Math.abs(Math.min(preset.width, preset.height) - hostShort) / hostShort;
+    let score = bestRatioDiff + pxDiff * 0.15;
+    if (hostIsWideFoldable && preset.displayTag === 'duo') {
+      score = Math.max(0, score - 0.15);
+    }
     const item: RankedDevicePreset = {
       preset,
       recommended: false,
-      ratioDiff: ratioDiff + pxDiff * 0.15,
+      ratioDiff: score,
       aspectLabel: formatAspectRatio(preset.width, preset.height)
     };
     return item;

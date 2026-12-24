@@ -11,7 +11,7 @@ pub fn analyze_app<P: AsRef<Path>>(app: &ExtractedApp, source_path: P) -> Result
 
     let arch = match parsed.architecture {
         "arm64" => {
-            if parsed.cpu_subtype & 0x00ff_ffff == 2 {
+            if parsed.cpu_subtype & 0x00ff_ffff == 2 || (parsed.cpu_subtype & 0x8000_0000) != 0 {
                 Architecture::Arm64e
             } else {
                 Architecture::Arm64

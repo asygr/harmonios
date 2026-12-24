@@ -1069,7 +1069,7 @@ pub fn repack_guest_hap(
     let mut exec_bytes = exec_bytes;
     let mut exec_overridden = false;
     if let Ok(parsed) = harmonios_format::macho::parse(&exec_bytes) {
-        if (parsed.cpu_subtype & 0x00ff_ffff) == 2 {
+        if super::macho::is_arm64e_subtype(parsed.cpu_subtype) {
             let pac = super::pacstrip::strip_macho_code(&mut exec_bytes)?;
             if !pac.left.is_empty() {
                 return Err(format!(

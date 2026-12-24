@@ -996,13 +996,36 @@ pub fn resolve_quartzcore_windowserver_patches_with_reader(
         if let Some(reader) = cryptex_reader {
             let tmp_sym = primary_cache.with_extension("symbols.tmp");
             let mut extracted = false;
+            let base_name = primary_cache
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("dyld_shared_cache_arm64e");
+            let sym_name = format!("{base_name}.symbols");
+            let dir_candidates = [
+                "System/Library/Caches/com.apple.dyld",
+                "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+            ];
+            let mut seen_entries: Vec<String> = Vec::new();
             for vol_idx in 0..reader.volumes().len() {
-                for rel in [
-                    "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.symbols",
-                    "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.symbols",
-                ] {
-                    if reader.extract_file_to_path(vol_idx, rel, &tmp_sym)? {
+                for dir in dir_candidates {
+                    let exact = format!("{dir}/{sym_name}");
+                    if reader.extract_file_to_path(vol_idx, &exact, &tmp_sym)? {
                         extracted = true;
+                        break;
+                    }
+                    if let Ok(Some(entries)) = reader.list_dir(vol_idx, dir) {
+                        for entry in entries {
+                            seen_entries.push(format!("v{vol_idx}:{dir}/{}", entry.name));
+                            if entry.name.ends_with(".symbols") {
+                                let found_rel = format!("{dir}/{}", entry.name);
+                                if reader.extract_file_to_path(vol_idx, &found_rel, &tmp_sym)? {
+                                    extracted = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if extracted {
                         break;
                     }
                 }
@@ -1011,7 +1034,15 @@ pub fn resolve_quartzcore_windowserver_patches_with_reader(
                 }
             }
             if !extracted {
-                return Err("dyld_shared_cache_arm64e.symbols not found in Cryptex DMG".into());
+                let sample = if seen_entries.is_empty() {
+                    "none".to_string()
+                } else {
+                    seen_entries.into_iter().take(12).collect::<Vec<_>>().join(", ")
+                };
+                return Err(format!(
+                    "dyld_shared_cache_arm64e.symbols not found in Cryptex DMG (base={base_name}, vols={}, seen=[{sample}])",
+                    reader.volumes().len()
+                ));
             }
             fs::rename(&tmp_sym, &sym_path).map_err(|e| e.to_string())?;
             extracted_temp_sym = true;
@@ -1547,7 +1578,7 @@ fn pac_strip_macho_in_place(path: &Path) {
     let Ok(parsed) = harmonios_format::macho::parse(&bytes) else {
         return;
     };
-    if (parsed.cpu_subtype & 0x00ff_ffff) == 2
+    if super::macho::is_arm64e_subtype(parsed.cpu_subtype)
         && pacstrip::strip_macho_code(&mut bytes)
             .map(|r| r.left.is_empty())
             .unwrap_or(false)

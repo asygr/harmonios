@@ -54,8 +54,8 @@ struct FastSvcStubPage {
 }
 
 impl FastSvcStubPage {
-    fn new(offset: u64) -> Self {
-        let mut bytes = vec![0u8; PAGE as usize];
+    fn new(offset: u64, size: u64) -> Self {
+        let mut bytes = vec![0u8; size as usize];
         // Fill unused tail with NOP (0xd503201f) for clean disassembly.
         for chunk in bytes.chunks_exact_mut(4) {
             chunk.copy_from_slice(&0xd503_201fu32.to_le_bytes());
@@ -131,28 +131,21 @@ impl FastSvcStubPool {
         }
     }
 
-    fn alloc_stub(&mut self, site_off: u64) -> Option<(u32, u64)> {
-        let ret_off = site_off.checked_add(4)?;
-        // First try an existing stub page within +-120 MiB that has space for a 12-byte stub.
-        let mut page_idx = self.pages.iter().position(|p| {
-            p.next_slot + 12 <= PAGE as usize
-                && p.offset.abs_diff(site_off) <= FAST_SVC_MAX_BRANCH_DIST
-        });
-        if page_idx.is_none() && self.pages.len() < self.max_pages {
-            // Carve a new 16 KiB stub page from the closest free gap within +-120 MiB.
+    fn alloc_stub_page_near(&mut self, site_off: u64, preferred_sizes: &[u64]) -> Option<usize> {
+        for &sz in preferred_sizes {
             let mut best: Option<(usize, u64, u64)> = None;
             for (i, &(gs, ge)) in self.free_gaps.iter().enumerate() {
-                if ge - gs < PAGE {
+                if ge.saturating_sub(gs) < sz {
                     continue;
                 }
                 let cand = if site_off < gs {
                     gs
                 } else if site_off >= ge {
-                    ge - PAGE
+                    ge - sz
                 } else {
-                    (site_off & !(PAGE - 1)).clamp(gs, ge - PAGE)
+                    (site_off & !(PAGE - 1)).clamp(gs, ge - sz)
                 };
-                let dist = cand.abs_diff(site_off);
+                let dist = cand.abs_diff(site_off).max((cand + sz - 4).abs_diff(site_off));
                 if dist <= FAST_SVC_MAX_BRANCH_DIST
                     && best.is_none_or(|(_, _, best_dist)| dist < best_dist)
                 {
@@ -164,12 +157,30 @@ impl FastSvcStubPool {
                 if page_off > gs {
                     self.free_gaps.push((gs, page_off));
                 }
-                if page_off + PAGE < ge {
-                    self.free_gaps.push((page_off + PAGE, ge));
+                if page_off + sz < ge {
+                    self.free_gaps.push((page_off + sz, ge));
                 }
-                self.pages.push(FastSvcStubPage::new(page_off));
-                page_idx = Some(self.pages.len() - 1);
+                self.pages.push(FastSvcStubPage::new(page_off, sz));
+                return Some(self.pages.len() - 1);
             }
+        }
+        None
+    }
+
+    fn alloc_stub(&mut self, site_off: u64) -> Option<(u32, u64)> {
+        let ret_off = site_off.checked_add(4)?;
+        // First try an existing stub page within +-120 MiB that has space for a 12-byte stub.
+        let mut page_idx = self.pages.iter().position(|p| {
+            p.next_slot + 12 <= p.bytes.len()
+                && p.offset.abs_diff(site_off) <= FAST_SVC_MAX_BRANCH_DIST
+                && (p.offset + p.next_slot as u64).abs_diff(site_off) <= FAST_SVC_MAX_BRANCH_DIST
+        });
+        // Reserve stub pages for FEAT_CSSC trampolines so early svc #0x80
+        // sites cannot starve high-offset frameworks like CoreServicesStore.
+        let cssc_reserve = 24usize.min(self.max_pages / 2);
+        let svc_page_cap = self.max_pages.saturating_sub(cssc_reserve);
+        if page_idx.is_none() && self.pages.len() < svc_page_cap {
+            page_idx = self.alloc_stub_page_near(site_off, &[PAGE]);
         }
         let page = &mut self.pages[page_idx?];
         let stub_off = page.offset + page.next_slot as u64;
@@ -182,6 +193,135 @@ impl FastSvcStubPool {
         page.bytes[slot + 4..slot + 8].copy_from_slice(&add.to_le_bytes());
         page.bytes[slot + 8..slot + 12].copy_from_slice(&to_common.to_le_bytes());
         page.next_slot += 12;
+        self.rewritten_sites += 1;
+        Some((site_b, stub_off))
+    }
+
+    fn alloc_cssc_stub(&mut self, site_off: u64, insn: u32) -> Option<(u32, u64)> {
+        let is_reg = (insn & 0x7fe0_f000) == 0x1ac0_6000;
+        let is_imm = (insn & 0x7ff0_0000) == 0x11c0_0000;
+        let is_ctz = (insn & 0x7fff_fc00) == 0x5ac0_1800;
+        if !is_reg && !is_imm && !is_ctz {
+            return None;
+        }
+        let sf = (insn >> 31) != 0;
+        let rd = insn & 31;
+        let rn = (insn >> 5) & 31;
+        if rd == 31 || rn == 31 {
+            return None;
+        }
+        if is_ctz {
+            // CTZ <d>, <n> lowers directly to RBIT <d>, <n>; CLZ <d>, <d>; B ret
+            // (3 words, zero stack, zero scratch regs, preserves NZCV).
+            let stub_words = 3usize;
+            let stub_bytes = stub_words * 4;
+            let ret_off = site_off.checked_add(4)?;
+            let mut page_idx = self.pages.iter().position(|p| {
+                p.next_slot + stub_bytes <= p.bytes.len()
+                    && (p.offset + p.next_slot as u64).abs_diff(site_off)
+                        <= FAST_SVC_MAX_BRANCH_DIST
+            });
+            if page_idx.is_none() && self.pages.len() < self.max_pages {
+                page_idx = self.alloc_stub_page_near(site_off, &[0x40000, 0x10000, PAGE]);
+            }
+            let page = &mut self.pages[page_idx?];
+            let stub_off = page.offset + page.next_slot as u64;
+            let site_b = encode_arm64_b(site_off, stub_off)?;
+            let back_b = encode_arm64_b(stub_off + 8, ret_off)?;
+            let rbit = (if sf { 0xdac0_0000u32 } else { 0x5ac0_0000u32 }) | (rn << 5) | rd;
+            let clz = (if sf { 0xdac0_1000u32 } else { 0x5ac0_1000u32 }) | (rd << 5) | rd;
+            let slot = page.next_slot;
+            page.bytes[slot..slot + 4].copy_from_slice(&rbit.to_le_bytes());
+            page.bytes[slot + 4..slot + 8].copy_from_slice(&clz.to_le_bytes());
+            page.bytes[slot + 8..slot + 12].copy_from_slice(&back_b.to_le_bytes());
+            page.next_slot += stub_bytes;
+            self.rewritten_sites += 1;
+            return Some((site_b, stub_off));
+        }
+        let (op, rm_opt, imm8_opt) = if is_reg {
+            let rm = (insn >> 16) & 31;
+            if rm == 31 {
+                return None;
+            }
+            ((insn >> 10) & 3, Some(rm), None)
+        } else {
+            ((insn >> 18) & 3, None, Some((insn >> 10) & 0xff))
+        };
+        let cond: u32 = match op {
+            0 => 12, // SMAX -> GT
+            1 => 8,  // UMAX -> HI
+            2 => 11, // SMIN -> LT
+            _ => 3,  // UMIN -> LO
+        };
+        let stub_words: usize = if is_reg { 11 } else { 13 };
+        let stub_bytes = stub_words * 4;
+        let ret_off = site_off.checked_add(4)?;
+        let mut page_idx = self.pages.iter().position(|p| {
+            p.next_slot + stub_bytes <= p.bytes.len()
+                && (p.offset + p.next_slot as u64).abs_diff(site_off) <= FAST_SVC_MAX_BRANCH_DIST
+        });
+        if page_idx.is_none() && self.pages.len() < self.max_pages {
+            page_idx = self.alloc_stub_page_near(site_off, &[0x40000, 0x10000, PAGE]);
+        }
+        let page = &mut self.pages[page_idx?];
+        let stub_off = page.offset + page.next_slot as u64;
+        let site_b = encode_arm64_b(site_off, stub_off)?;
+        let back_b = encode_arm64_b(stub_off + ((stub_words - 1) * 4) as u64, ret_off)?;
+        let slot = page.next_slot;
+        let mut emit = |idx: usize, w: u32| {
+            let off = slot + idx * 4;
+            page.bytes[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        let pick_scratch = |used: &[u32]| -> u32 {
+            for r in [16u32, 17, 15, 14, 13, 12] {
+                if !used.contains(&r) {
+                    return r;
+                }
+            }
+            16
+        };
+        let cmp_base = if sf { 0xeb00_001fu32 } else { 0x6b00_001fu32 };
+        let csel_base = if sf { 0x9a80_0000u32 } else { 0x1a80_0000u32 };
+        if let Some(rm) = rm_opt {
+            let t1 = pick_scratch(&[rd, rn, rm]);
+            emit(0, 0xd100_43ff); // sub sp, sp, #16
+            emit(1, 0xf900_03e0 | t1); // str x<t1>, [sp]
+            emit(2, 0xd53b_4200 | t1); // mrs x<t1>, nzcv
+            emit(3, 0xf900_07e0 | t1); // str x<t1>, [sp, #8]
+            emit(4, cmp_base | (rm << 16) | (rn << 5)); // cmp <rn>, <rm>
+            emit(5, csel_base | (rm << 16) | (cond << 12) | (rn << 5) | rd); // csel <rd>, <rn>, <rm>, <cond>
+            emit(6, 0xf940_07e0 | t1); // ldr x<t1>, [sp, #8]
+            emit(7, 0xd51b_4200 | t1); // msr nzcv, x<t1>
+            emit(8, 0xf940_03e0 | t1); // ldr x<t1>, [sp]
+            emit(9, 0x9100_43ff); // add sp, sp, #16
+            emit(10, back_b);
+        } else {
+            let imm8 = imm8_opt?;
+            let t1 = pick_scratch(&[rd, rn]);
+            let t2 = pick_scratch(&[rd, rn, t1]);
+            let is_signed = op == 0 || op == 2;
+            let mov_imm = if is_signed && (imm8 as i8) < 0 {
+                let sv = (imm8 as i8) as i64;
+                let inv = (!sv as u64) & 0xffff;
+                0x9280_0000u32 | ((inv as u32) << 5) | t2 // movn x<t2>, #(~sv)
+            } else {
+                0xd280_0000u32 | (imm8 << 5) | t2 // movz x<t2>, #imm8
+            };
+            emit(0, 0xd100_83ff); // sub sp, sp, #32
+            emit(1, 0xa900_03e0 | (t2 << 10) | t1); // stp x<t1>, x<t2>, [sp]
+            emit(2, 0xd53b_4200 | t1); // mrs x<t1>, nzcv
+            emit(3, 0xf900_0be0 | t1); // str x<t1>, [sp, #16]
+            emit(4, mov_imm);
+            emit(5, cmp_base | (t2 << 16) | (rn << 5)); // cmp <rn>, <t2>
+            emit(6, csel_base | (t2 << 16) | (cond << 12) | (rn << 5) | rd); // csel <rd>, <rn>, <t2>, <cond>
+            emit(7, 0xf940_0be0 | t1); // ldr x<t1>, [sp, #16]
+            emit(8, 0xd51b_4200 | t1); // msr nzcv, x<t1>
+            emit(9, 0xa940_03e0 | (t2 << 10) | t1); // ldp x<t1>, x<t2>, [sp]
+            emit(10, 0x9100_83ff); // add sp, sp, #32
+            emit(11, 0xd503_201f); // nop (align back_b slot 12)
+            emit(12, back_b);
+        }
+        page.next_slot += stub_bytes;
         self.rewritten_sites += 1;
         Some((site_b, stub_off))
     }
@@ -934,7 +1074,15 @@ pub fn pack(
         if !(4096..=65536).contains(&n) {
             return Err("invalid ELF program-header limit".into());
         }
-        ranges = coalesce(&c, ranges, ((n - 64) / 56 - fixed_headers) as usize)?;
+        let max_ranges = ((n - 64) / 56 - fixed_headers) as usize;
+        // Reserve PHDR slots for fast_svc + FEAT_CSSC trampoline stub pages so
+        // coalesced RX subcache mappings cannot starve CSSC patching (e.g. CoreServicesStore).
+        const STUB_PAGE_HEADROOM: usize = 48;
+        let target_ranges = max_ranges.saturating_sub(STUB_PAGE_HEADROOM);
+        ranges = match coalesce(&c, ranges.clone(), target_ranges) {
+            Ok(r) => r,
+            Err(_) => coalesce(&c, ranges, max_ranges)?,
+        };
     }
     let mut ordered = c.images.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|i| i.address);
@@ -1060,6 +1208,8 @@ pub fn pack(
         .map(|m| ((m.saturating_sub(64) / 56) as usize).saturating_sub(exec_range_count + 7))
         .unwrap_or(16);
     let mut fast_svc_pool = FastSvcStubPool::new(&c, &ranges, max_fast_svc_pages);
+    let mut cssc_rewritten: usize = 0;
+    let mut cssc_skipped: usize = 0;
     let mut piece_paths: Vec<PathBuf> = Vec::with_capacity(ranges.len() + 4);
     for (i, r) in ranges.iter_mut().enumerate() {
         let mut b = cache::vm(&c, r.address, r.size as usize).or_else(|_| {
@@ -1149,6 +1299,51 @@ pub fn pack(
                             format!("mrs x{reg}, tpidr_el0"),
                             format!("mov x{reg}, #0"),
                         ))
+                    } else if pac_mode == pacstrip::PacMode::Strip
+                        && ((w & 0x7fe0_f000) == 0x1ac0_6000
+                            || (w & 0x7ff0_0000) == 0x11c0_0000
+                            || (w & 0x7fff_fc00) == 0x5ac0_1800)
+                        && image.as_deref().is_some_and(|p| {
+                            p.contains("CoreFoundation.framework")
+                                || p.contains("CoreServicesStore.framework")
+                                || p.contains("libsystem_malloc.dylib")
+                                || p.contains("libdispatch.dylib")
+                                || p.contains("libsystem_c.dylib")
+                                || p == "/usr/lib/dyld"
+                                || p.contains("vImage.framework")
+                                || p.contains("libcompression.dylib")
+                                || p.contains("libc++abi.dylib")
+                                || p.contains("libFontParser.dylib")
+                                || p.contains("IconServices.framework")
+                                || p.contains("CoreGraphics.framework")
+                                || p.contains("Foundation.framework")
+                                || p.contains("SpringBoardHome.framework")
+                                || p.contains("CoreSVG.framework")
+                                || p.contains("CMCapture.framework")
+                                || p.contains("QuartzCore.framework")
+                                || p.contains("libswiftCore.dylib")
+                                || p.contains("libicucore.A.dylib")
+                                || p.contains("CoreServicesInternal.framework")
+                                || p.contains("AccessibilityUtilities.framework")
+                                || p.contains("AXCoreUtilities.framework")
+                                || p.contains("CoreImage.framework")
+                                || p.contains("libobjc.A.dylib")
+                        })
+                    {
+                        match fast_svc_pool.alloc_cssc_stub(at - c.preferred_base, w) {
+                            Some((branch_insn, stub_off)) => {
+                                cssc_rewritten += 1;
+                                Some((
+                                    branch_insn,
+                                    format!("cssc {w:#010x}"),
+                                    format!("b cssc@{stub_off:#x}"),
+                                ))
+                            }
+                            None => {
+                                cssc_skipped += 1;
+                                None
+                            }
+                        }
                     } else {
                         None
                     };
@@ -1200,6 +1395,11 @@ pub fn pack(
     }
     // Emit fast_svc RX trampoline stub pages and merge into `ranges` sorted by
     // cache offset so ELF PT_LOAD segments stay in ascending vaddr order.
+    let fast_svc_page_count = fast_svc_pool.pages.len();
+    let fast_svc_rewritten = fast_svc_pool.rewritten_sites;
+    eprintln!(
+        "cache_pack stubs: execRanges={exec_range_count} maxPages={max_fast_svc_pages} usedPages={fast_svc_page_count} rewritten={fast_svc_rewritten} csscRewritten={cssc_rewritten} csscSkipped={cssc_skipped}"
+    );
     let mut range_pieces: Vec<(Range, PathBuf)> =
         ranges.into_iter().zip(piece_paths).collect();
     for (k, stub_page) in fast_svc_pool.pages.into_iter().enumerate() {
@@ -1210,7 +1410,7 @@ pub fn pack(
             Range {
                 address: c.preferred_base + stub_page.offset,
                 offset: stub_page.offset,
-                size: PAGE,
+                size: stub_page.bytes.len() as u64,
                 path: PathBuf::from("<fast-svc-trampoline>"),
                 file_offset: 0,
                 protection: 5,
@@ -1400,7 +1600,7 @@ pub fn pack(
 /// This list belongs to the toolchain, not to a hand-edited JSON demand file:
 /// every entry is a private framework whose mach service UIKit looks up during
 /// scene connection.
-const RUNTIME_SERVICE_IMAGES: [&str; 63] = [
+const RUNTIME_SERVICE_IMAGES: [&str; 64] = [
     // SFSymbols resolves UIImage(systemName:) for every SwiftUI icon; without
     // it mapped the resolve path returns nil and SwiftUICore asserts (BRK #1).
     "/System/Library/PrivateFrameworks/SFSymbols.framework/SFSymbols",
@@ -1424,6 +1624,7 @@ const RUNTIME_SERVICE_IMAGES: [&str; 63] = [
     "/System/Library/PrivateFrameworks/CoverSheet.framework/CoverSheet",
     "/System/Library/PrivateFrameworks/TraitsArbiter.framework/TraitsArbiter",
     "/System/Library/PrivateFrameworks/FrontBoard.framework/FrontBoard",
+    "/System/Library/PrivateFrameworks/UnblockClient.framework/UnblockClient",
     "/System/Library/PrivateFrameworks/PosterBoard.framework/PosterBoard",
     "/System/Library/PrivateFrameworks/PosterKit.framework/PosterKit",
     "/System/Library/PrivateFrameworks/PosterUIFoundation.framework/PosterUIFoundation",
@@ -1587,7 +1788,11 @@ pub fn derive_standard_demand(primary: &Path, overrides: Option<&Value>) -> Resu
         // metadata accessors.
         for img in &c.images {
             if (img.path.starts_with("/System/Library/ControlCenter/Bundles/")
-                || img.path.starts_with("/System/Library/PreferenceBundles/"))
+                || img.path.starts_with("/System/Library/PreferenceBundles/")
+                || img.path.starts_with("/System/Library/HIDPlugins/")
+                || img.path.contains("BackBoard")
+                || img.path.contains("DisplayServices")
+                || img.path.contains("CoreDisplay"))
                 && !images.iter().any(|p| p == &img.path)
             {
                 images.push(img.path.clone());

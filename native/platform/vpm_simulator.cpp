@@ -3129,6 +3129,20 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 sim.booting = false;
                 return;
             }
+            const uint32_t earlyPanelW = sim.config.width ? sim.config.width : 1284;
+            const uint32_t earlyPanelH = sim.config.height ? sim.config.height : 2778;
+            const uint32_t earlyPanelPpi = sim.config.ppi ? sim.config.ppi : 458;
+            const uint32_t earlyPanelHz = sim.config.refreshHz ? sim.config.refreshHz : 120;
+            // Seed active panel geometry before `hm_vpm_prune_uncompiled_launchd_jobs`
+            // runs `seed_simulator_boot_preferences`, so `.mg_cache_mode_v1` reflects
+            // the actual device resolution instead of the default 1284x2778@3x.
+            hm_iokit_set_root_and_panel(
+                sim.config.iosRoot.c_str(),
+                sim.config.iosRoot.size(),
+                earlyPanelW,
+                earlyPanelH,
+                earlyPanelPpi,
+                earlyPanelHz);
             const uint32_t prunedJobs = hm_vpm_prune_uncompiled_launchd_jobs(sim.config.iosRoot.c_str());
             if (prunedJobs > 0) {
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
@@ -3510,6 +3524,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                         rec.executable.find("MobileGestaltHelper") != std::string::npos ||
                                         rec.executable.find("iconservicesagent") != std::string::npos ||
                                         rec.executable.find("/dasd") != std::string::npos ||
+                                        rec.executable.find("/lsd") != std::string::npos ||
+                                        rec.executable.find("/installd") != std::string::npos ||
+                                        rec.executable.find("/containermanagerd") != std::string::npos ||
                                         rec.executable.find("/configd") != std::string::npos ||
                                         rec.executable.find("/securityd") != std::string::npos ||
                                         rec.executable.find("/assistantd") != std::string::npos ||

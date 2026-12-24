@@ -1009,55 +1009,6 @@ pub(super) fn send_local_unrouted_with_auxiliary(
             *slot = LocalMessage::default();
             return SEND_INVALID_DEST;
         }
-        {
-            if let Some(patch) = crate::darwin::wifi::status_bar::maybe_patch_mach_message(
-                &mut slot.bytes[..message_size],
-                false,
-            ) {
-                static LOCAL_SB_LOGS: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                if LOCAL_SB_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                    console_line(
-                        process,
-                        format_args!(
-                            "SimStatusBarPatch(local): pid={} id=0x{:x} off={} time={} wifi={} cell={}",
-                            process.pid,
-                            patch.msg_id,
-                            patch.data_offset,
-                            patch.patched_time,
-                            patch.patched_wifi,
-                            patch.patched_cellular,
-                        ),
-                    );
-                }
-            } else if message_size >= 24 {
-                let local_id = u32::from_le_bytes([
-                    slot.bytes[20],
-                    slot.bytes[21],
-                    slot.bytes[22],
-                    slot.bytes[23],
-                ]);
-                if crate::darwin::wifi::status_bar::is_status_bar_mig_id(local_id) {
-                    static LOCAL_SB_MISS_LOGS: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(0);
-                    if LOCAL_SB_MISS_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                        let local_bits = u32::from_le_bytes([
-                            slot.bytes[0],
-                            slot.bytes[1],
-                            slot.bytes[2],
-                            slot.bytes[3],
-                        ]);
-                        console_line(
-                            process,
-                            format_args!(
-                                "SimStatusBarPatch(local-miss): pid={} id=0x{:x} bits=0x{:x} len={}",
-                                process.pid, local_id, local_bits, message_size,
-                            ),
-                        );
-                    }
-                }
-            }
-        }
         if send_once {
             let consumed = if self_send_once {
                 process.ports.consume_self_send_once(destination)
@@ -2363,10 +2314,16 @@ fn should_unblock_local_only_sync_reply_wait(
         || timed_wait
         || vector
         || elapsed < Duration::from_millis(200)
-        || (a[1] & 0x4000) != 0
         || (a[1] & SYNC_XPC_REPLY_OPTS_MASK) != SYNC_XPC_REPLY_OPTS_MASK
         || a[6] != 0x4000
     {
+        return false;
+    }
+    // `MACH_RCV_SYNC_WAIT` (0x4000) is occasionally used for genuine
+    // synchronous replies; only unblock those if they remain completely
+    // orphaned (`local-only`, `self_so == 0`, `local_n == 0`) for >= 3s
+    // (fixes `lsd` hanging all of SpringBoard at boot on iOS 27.3).
+    if (a[1] & 0x4000) != 0 && elapsed < Duration::from_secs(3) {
         return false;
     }
     if process.ports.self_send_once_refs(port) != 0 {

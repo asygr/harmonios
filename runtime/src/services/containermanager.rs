@@ -151,6 +151,10 @@ impl ContainerManagerService {
     }
 
     fn extract_identifier<'a>(root: crate::xpc::Value<'a>) -> &'a [u8] {
+        Self::extract_identifier_depth(root, 0)
+    }
+
+    fn extract_identifier_depth<'a>(root: crate::xpc::Value<'a>, depth: usize) -> &'a [u8] {
         if let Some(id_val) = XpcDecoder::dictionary_get(root, b"Identifier") {
             if id_val.kind == XPC_TYPE_STRING {
                 return id_val.body.strip_suffix(b"\0").unwrap_or(id_val.body);
@@ -166,6 +170,16 @@ impl ContainerManagerService {
                         if first.kind == XPC_TYPE_STRING {
                             return first.body.strip_suffix(b"\0").unwrap_or(first.body);
                         }
+                    }
+                }
+            }
+        }
+        if depth < 2 {
+            if let Some(query) = XpcDecoder::dictionary_get(root, b"Query") {
+                if query.kind == crate::xpc::XPC_TYPE_DICTIONARY {
+                    let nested = Self::extract_identifier_depth(query, depth + 1);
+                    if nested != b"default" {
+                        return nested;
                     }
                 }
             }
@@ -559,5 +573,25 @@ mod tests {
         assert_eq!(set.kind, crate::xpc::XPC_TYPE_DATA);
         assert_eq!(word(set.body, 0x08), Some(1));
         assert_eq!(set.body[0x18 + 0x10], 0x40 | 13);
+    }
+
+    #[test]
+    fn extract_identifier_reads_nested_query_dictionary() {
+        let mut q_buf = [0u8; 256];
+        let mut q = XpcDictValueBuilder::new(&mut q_buf).expect("q dict");
+        q.put_string(b"Identifier", b"com.apple.lsd").expect("put id");
+        let q_len = q.finish();
+
+        let mut req_buf = [0u8; 512];
+        let mut b = XpcReplyBuilder::new_simple(&mut req_buf, 0x100).expect("builder");
+        b.put_uint64(b"Command", 39).expect("put cmd");
+        b.put_raw_value(b"Query", &q_buf[..q_len]).expect("put query");
+        let req_len = b.finish().expect("finish");
+
+        let root = XpcDecoder::parse_root(&req_buf[24..req_len]).expect("parse root");
+        assert_eq!(
+            ContainerManagerService::extract_identifier(root),
+            b"com.apple.lsd"
+        );
     }
 }

@@ -185,7 +185,8 @@ fn hsp_cache_base(
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        if &cache_header[..16] == b"dyld_v1  arm64e\0"
+        if (&cache_header[..16] == b"dyld_v1  arm64e\0"
+            || &cache_header[..16] == b"dyld_v1arm64ex1\0")
             && uuid == expected_uuid
             && found.replace(elf_u64(header, at + 16)?).is_some()
         {

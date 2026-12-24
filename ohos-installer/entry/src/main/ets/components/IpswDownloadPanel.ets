@@ -96,13 +96,59 @@ export struct IpswOtherDownloadBanner {
 export struct IpswDownloadProgressCard {
   @Prop dlSnap: IpswDownloadSnapshot;
   @Prop installEnabled: boolean = false;
+  @Prop isInstalled: boolean = false;
   onPause: () => void = () => {};
   onResume: () => void = () => {};
   onCancel: () => void = () => {};
   onInstall: () => void = () => {};
+  onDelete: () => void = () => {};
 
   build() {
-    Column({ space: 8 }) {
+    if (this.dlSnap.phase === 'completed' && this.isInstalled) {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text('已下载固件')
+            .fontSize(12.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+          Text(formatBytes(this.dlSnap.totalBytes))
+            .fontSize(11)
+            .fontColor($r('app.color.text_secondary'))
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Button('重新安装')
+          .height(34)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+          .backgroundColor($r('app.color.card_background'))
+          .border({ width: 0.75, color: $r('app.color.border_subtle') })
+          .borderRadius(9)
+          .padding({ left: 14, right: 14 })
+          .enabled(this.installEnabled)
+          .onClick(() => this.onInstall())
+
+        Button() {
+          SymbolGlyph($r('sys.symbol.trash'))
+            .fontSize(16)
+            .fontColor([$r('app.color.status_danger')])
+        }
+          .width(34)
+          .height(34)
+          .borderRadius(9)
+          .backgroundColor($r('app.color.card_background'))
+          .border({ width: 0.75, color: $r('app.color.border_subtle') })
+          .onClick(() => this.onDelete())
+      }
+      .width('100%')
+      .padding(12)
+      .alignItems(VerticalAlign.Center)
+      .backgroundColor($r('app.color.inset_background'))
+      .borderRadius(14)
+    } else {
+      Column({ space: 8 }) {
       Row({ space: 8 }) {
         Text(this.dlSnap.statusText)
           .fontSize(12.5)
@@ -226,6 +272,7 @@ export struct IpswDownloadProgressCard {
     .padding(12)
     .backgroundColor($r('app.color.inset_background'))
     .borderRadius(14)
+    }
   }
 }
 
@@ -285,7 +332,7 @@ export struct IpswDownloadStartControls {
           SymbolGlyph($r('sys.symbol.arrow_down_circle'))
             .fontSize(16)
             .fontColor(['#FFFFFF'])
-          Text('内置下载并自动校验（推荐）')
+          Text('下载')
             .fontSize(14.5)
             .fontWeight(FontWeight.Medium)
             .fontColor('#FFFFFF')

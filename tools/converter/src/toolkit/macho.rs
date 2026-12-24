@@ -665,7 +665,7 @@ fn entry_replay_kind(instruction: u32) -> u32 {
 pub fn audit_arm64e_target(input: &Path) -> Result<serde_json::Value> {
     let original = read(input)?;
     let image = macho::parse(&original)?;
-    if image.file_type != 2 || image.cpu_subtype & 0x00ff_ffff != 2 || image.encrypted {
+    if image.file_type != 2 || !is_arm64e_subtype(image.cpu_subtype) || image.encrypted {
         return Err("expected an unencrypted arm64e executable".into());
     }
     let fixups = macho::fixups::parse(&original, &image)?;
@@ -702,7 +702,7 @@ pub fn prepare_arm64e_experiment(input: &Path, output: &Path) -> Result<serde_js
     let original = read(input)?;
     let image = macho::parse(&original)?;
     if image.file_type != 2
-        || image.cpu_subtype & 0x00ff_ffff != 2
+        || !is_arm64e_subtype(image.cpu_subtype)
         || !matches!(image.platform, Some(2) | Some(4))
         || image.encrypted
         || image.slice_offset != 0
@@ -1290,7 +1290,7 @@ fn collect_embedded_dylibs_for_elf(
             continue;
         }
         total_bytes += span;
-        let is_arm64e_dylib = (m.cpu_subtype & 0x00ff_ffff) == 2;
+        let is_arm64e_dylib = is_arm64e_subtype(m.cpu_subtype);
         let mut elf_segs = Vec::with_capacity(segs.len());
         for s in &segs {
             let mut seg_bytes = if s.file_size > 0 {
@@ -1380,6 +1380,11 @@ fn collect_embedded_dylibs_for_elf(
     out
 }
 
+pub(crate) fn is_arm64e_subtype(cpu_subtype: u32) -> bool {
+    let base = cpu_subtype & 0x00ff_ffff;
+    base == 2 || (cpu_subtype & 0x8000_0000) != 0
+}
+
 pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
     if !matches!(role, "target" | "bootstrap" | "dyld") {
         return Err("invalid Mach-O role".into());
@@ -1387,7 +1392,7 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
     let path = input.canonicalize().map_err(|e| e.to_string())?;
     let mut b = read(&path)?;
     let mut m = macho::parse(&b)?;
-    let is_arm64e = (m.cpu_subtype & 0x00ff_ffff) == 2;
+    let is_arm64e = is_arm64e_subtype(m.cpu_subtype);
     if m.architecture != "arm64"
         || m.encrypted
         || !matches!(m.file_type, 2 | 7)
@@ -1885,7 +1890,7 @@ pub fn build_target_elf_bytes(
     let path = input.canonicalize().map_err(|e| e.to_string())?;
     let mut b = read(&path)?;
     let mut m = macho::parse(&b)?;
-    let is_arm64e = (m.cpu_subtype & 0x00ff_ffff) == 2;
+    let is_arm64e = is_arm64e_subtype(m.cpu_subtype);
     let is_executable = m.file_type == 2;
     let is_loadable_image = matches!(m.file_type, 2 | 6 | 8); // MH_EXECUTE | MH_DYLIB | MH_BUNDLE
     if m.architecture != "arm64"
@@ -2409,7 +2414,7 @@ pub fn build_arm64e_system_target_elf_bytes(
     let path = input.canonicalize().map_err(|e| e.to_string())?;
     let mut b = read(&path)?;
     let mut m = macho::parse(&b)?;
-    let is_arm64e = (m.cpu_subtype & 0x00ff_ffff) == 2;
+    let is_arm64e = is_arm64e_subtype(m.cpu_subtype);
     let is_executable = m.file_type == 2;
     let is_loadable_image = matches!(m.file_type, 2 | 6 | 8); // MH_EXECUTE | MH_DYLIB | MH_BUNDLE
     if m.architecture != "arm64"
@@ -2622,7 +2627,7 @@ pub fn build_standalone_dylib_elf_file(
     let path = input.canonicalize().map_err(|e| e.to_string())?;
     let mut b = read(&path)?;
     let mut m = macho::parse(&b)?;
-    let is_arm64e = (m.cpu_subtype & 0x00ff_ffff) == 2;
+    let is_arm64e = is_arm64e_subtype(m.cpu_subtype);
     if m.architecture != "arm64" || m.encrypted || !matches!(m.file_type, 6 | 8) {
         return Err(format!(
             "standalone dylib ELF requires unencrypted ARM64/ARM64e MH_DYLIB/MH_BUNDLE (type={})",

@@ -260,8 +260,12 @@ pub fn duo_state_snapshot() -> (f32, u32, [f32; 4]) {
     (angle_deg, posture, rect)
 }
 
+static DUO_RECONFIG_EPOCH: AtomicU32 = AtomicU32::new(0);
+
 /// Update active panel geometry atomically with range guards.
 pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
+    let prev_w = PANEL_WIDTH.load(Ordering::Acquire);
+    let prev_h = PANEL_HEIGHT.load(Ordering::Acquire);
     if width_px >= 64 {
         PANEL_WIDTH.store(width_px, Ordering::Release);
     }
@@ -273,6 +277,62 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
     }
     if (24..=240).contains(&hz) {
         PANEL_REFRESH_HZ.store(hz, Ordering::Release);
+    }
+    let mut ios_root_for_reconfig: Option<PathBuf> = None;
+    if let Ok(mut reg) = registry_lock().try_write() {
+        if reg.loaded {
+            sync_display_timing(&mut reg);
+            ios_root_for_reconfig = reg.ios_root.clone();
+        }
+    }
+    let new_w = PANEL_WIDTH.load(Ordering::Acquire);
+    let new_h = PANEL_HEIGHT.load(Ordering::Acquire);
+    let duo_panel_switched = crate::darwin::sysctl::is_iphone_duo()
+        && prev_w >= 64
+        && prev_h >= 64
+        && (prev_w <= prev_h) != (new_w <= new_h);
+    if duo_panel_switched {
+        let procs = super::vpm_proc::snapshot_processes();
+        let has_live_bb = procs.iter().any(|p| {
+            !p.exited
+                && p.pid > 1
+                && p.executable.rsplit('/').next() == Some("backboardd")
+        });
+        if has_live_bb {
+            if let Some(root) = ios_root_for_reconfig {
+                let mg_cache = root.join(
+                    "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+                );
+                let _ = std::fs::remove_file(&mg_cache);
+                let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
+            }
+            let epoch = DUO_RECONFIG_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let _ = std::thread::Builder::new()
+                .name("duo-reconfig".into())
+                .spawn(move || {
+                    // Debounce rapid hinge-slider drags before hot-reconfiguring display.
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if DUO_RECONFIG_EPOCH.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    let snap = super::vpm_proc::snapshot_processes();
+                    for p in &snap {
+                        if !p.exited && p.pid > 1 && p.executable.rsplit('/').next() == Some("backboardd") {
+                            let _ = super::vpm_proc::kill_guest_process(p.pid, 15);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    if DUO_RECONFIG_EPOCH.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    let snap2 = super::vpm_proc::snapshot_processes();
+                    for p in &snap2 {
+                        if !p.exited && p.pid > 1 && p.executable.rsplit('/').next() == Some("SpringBoard") {
+                            let _ = super::vpm_proc::kill_guest_process(p.pid, 15);
+                        }
+                    }
+                });
+        }
     }
 }
 static PANEL_ON: AtomicBool = AtomicBool::new(true);
@@ -542,6 +602,15 @@ pub fn display_render_scale() -> f32 {
     let bits = RENDER_SCALE_BITS.load(Ordering::Acquire);
     if bits != 0 {
         f32::from_bits(bits).clamp(0.40, 1.0)
+    } else if crate::darwin::sysctl::is_iphone_duo() {
+        // Outer cover display (1398×2034): native @3x -> exact 466×678 pt.
+        // Inner unfolded display (2853×2007): 2/3 scale -> 1902×1338 @2x ->
+        // exact 951×669 pt logical size at 44% of the pixel cost.
+        if PANEL_WIDTH.load(Ordering::Acquire) <= PANEL_HEIGHT.load(Ordering::Acquire) {
+            1.0
+        } else {
+            2.0 / 3.0
+        }
     } else {
         default_render_scale_for_panel(
             PANEL_WIDTH.load(Ordering::Acquire),
@@ -1781,7 +1850,7 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         ),
         (
             "artwork-scale-factor",
-            OsValue::data(3u32.to_le_bytes().to_vec()),
+            OsValue::data(u32::from(render_display_metrics().display_scale).to_le_bytes().to_vec()),
         ),
         (
             "artwork-display-gamut",
@@ -1794,9 +1863,18 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         (
             "display-corner-radius",
             if crate::darwin::sysctl::is_iphone_duo() {
-                // 59 pt corner radius at @3x scale (matches iDroid's island_phones.inc).
-                let mut v = (59u32 * 3u32).to_le_bytes().to_vec();
-                v.extend_from_slice(&3u32.to_le_bytes());
+                // Outer cover display: 59 pt corner radius (matches iDroid's
+                // island_phones.inc); inner unfolded display: 55 pt.
+                let corner_pt = if PANEL_WIDTH.load(Ordering::Acquire)
+                    <= PANEL_HEIGHT.load(Ordering::Acquire)
+                {
+                    59u32
+                } else {
+                    55u32
+                };
+                let scale = u32::from(render_display_metrics().display_scale);
+                let mut v = (corner_pt * scale).to_le_bytes().to_vec();
+                v.extend_from_slice(&scale.to_le_bytes());
                 OsValue::data(v)
             } else {
                 OsValue::data(0u32.to_le_bytes().to_vec())
@@ -1967,9 +2045,18 @@ fn post_process_registry(reg: &mut SimRegistry) {
                         OsValue::data(loc.to_le_bytes().to_vec()),
                     );
                 }
+                let scale = u32::from(render_display_metrics().display_scale);
+                dict_set(d, "artwork-scale-factor", OsValue::data(scale.to_le_bytes().to_vec()));
                 if crate::darwin::sysctl::is_iphone_duo() {
-                    let mut v = (59u32 * 3u32).to_le_bytes().to_vec();
-                    v.extend_from_slice(&3u32.to_le_bytes());
+                    let corner_pt = if PANEL_WIDTH.load(Ordering::Acquire)
+                        <= PANEL_HEIGHT.load(Ordering::Acquire)
+                    {
+                        59u32
+                    } else {
+                        55u32
+                    };
+                    let mut v = (corner_pt * scale).to_le_bytes().to_vec();
+                    v.extend_from_slice(&scale.to_le_bytes());
                     dict_set(d, "display-corner-radius", OsValue::data(v));
                 }
                 dict_set(
@@ -2030,6 +2117,7 @@ fn post_process_registry(reg: &mut SimRegistry) {
             reg.nodes[dt_root].children.push(prod_idx);
         }
     }
+    prune_unbacked_display_subsystems(reg);
     sync_display_timing(reg);
     size_disk(reg);
     add_virtual_services(reg);
@@ -2129,6 +2217,58 @@ fn add_camera_services(reg: &mut SimRegistry) {
     }
 }
 
+/// Remove secondary/external `device_type = "display-subsystem"` or
+/// `"ext-display-subsystem"` DeviceTree nodes (such as `dispsec` and `dispext0`
+/// on `iPhone19,4` / iPhone Duo) that have no backing `IOMobileFramebufferShim`
+/// child. Otherwise `IOMobileFramebuffer.framework` (`getDisplayListNumber` +
+/// `iomfb_populate_all_display_infos`) counts `expect >= 2` and blocks 25s in
+/// `backboardd` + 25s in `SpringBoard` (= 50s boot stall) waiting for
+/// framebuffer services that never register.
+fn prune_unbacked_display_subsystems(reg: &mut SimRegistry) {
+    let mut to_prune = Vec::new();
+    for (idx, node) in reg.nodes.iter().enumerate() {
+        let is_display_subsystem = node.props.as_dict().is_some_and(|d| {
+            d.iter().any(|(k, v)| {
+                k == "device_type"
+                    && matches!(
+                        v,
+                        OsValue::Data(b)
+                            if matches!(
+                                b.as_slice(),
+                                b"display-subsystem\0"
+                                    | b"display-subsystem"
+                                    | b"ext-display-subsystem\0"
+                                    | b"ext-display-subsystem"
+                            )
+                    )
+            })
+        });
+        if !is_display_subsystem {
+            continue;
+        }
+        let has_fb_child = node.children.iter().any(|&c| {
+            reg.nodes
+                .get(c)
+                .is_some_and(|child| child.cls == "IOMobileFramebufferShim")
+        });
+        if !has_fb_child {
+            to_prune.push(idx);
+        }
+    }
+    for idx in to_prune {
+        if let Some(parent_idx) = reg.nodes[idx].parent.take() {
+            if let Some(parent) = reg.nodes.get_mut(parent_idx) {
+                parent.children.retain(|&c| c != idx);
+            }
+        }
+        reg.nodes[idx].planes = 0;
+        reg.nodes[idx].children.clear();
+        if let Some(d) = reg.nodes[idx].props.as_dict_mut() {
+            d.retain(|(k, _)| k != "device_type");
+        }
+    }
+}
+
 fn sync_display_timing(reg: &mut SimRegistry) {
     let metrics = render_display_metrics();
     let w = metrics.render_width;
@@ -2155,6 +2295,7 @@ fn sync_display_timing(reg: &mut SimRegistry) {
         }
         if n.name == "product" {
             if let Some(d) = n.props.as_dict_mut() {
+                let scale = u32::from(metrics.display_scale);
                 for (k, val) in d.iter_mut() {
                     if k == "artwork-scale-factor" {
                         if let OsValue::Data(bytes) = val {
@@ -2163,6 +2304,18 @@ fn sync_display_timing(reg: &mut SimRegistry) {
                             }
                         }
                     }
+                }
+                if crate::darwin::sysctl::is_iphone_duo() {
+                    let corner_pt = if PANEL_WIDTH.load(Ordering::Acquire)
+                        <= PANEL_HEIGHT.load(Ordering::Acquire)
+                    {
+                        59u32
+                    } else {
+                        55u32
+                    };
+                    let mut v = (corner_pt * scale).to_le_bytes().to_vec();
+                    v.extend_from_slice(&scale.to_le_bytes());
+                    dict_set(d, "display-corner-radius", OsValue::data(v));
                 }
             }
             continue;
@@ -4107,18 +4260,27 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
         let byte_len = count * std::mem::size_of::<HidDigitizerElement>();
         let raw_bytes =
             unsafe { std::slice::from_raw_parts(elements.as_ptr().cast::<u8>(), byte_len) };
-        static HID_TOUCH_LOGGED: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-        if !HID_TOUCH_LOGGED.swap(true, Ordering::Relaxed) {
-            eprintln!(
-                "SimHidTouchDeliver: owner_pid={} notify_port=0x{:x} queue_ready={} phase={} x={:.3} y={:.3}",
+        static HID_TOUCH_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+        if HID_TOUCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 8 {
+            let line = format!(
+                "SimHidTouchDeliver: owner_pid={} notify_port=0x{:x} node_id=0x{:x} queue_ready={} phase={} x={:.3} y={:.3} mask=0x{:x}",
                 hid.services[svc_idx].owner_pid,
                 hid.services[svc_idx].notify_port,
+                node_id,
                 !hid.services[svc_idx].host_queue.is_null(),
                 phase,
                 cx,
-                cy
+                cy,
+                change
             );
+            eprintln!("{line}");
+            #[cfg(target_os = "linux")]
+            if let Ok(cs) = std::ffi::CString::new(line) {
+                extern "C" {
+                    fn hm_hw_log_str(msg: *const std::ffi::c_char);
+                }
+                unsafe { hm_hw_log_str(cs.as_ptr()); }
+            }
         }
         (
             hid_enqueue_bytes(&mut hid.services[svc_idx], raw_bytes, true),
@@ -6118,15 +6280,18 @@ fn serve_iokit_request(
                 }
                 svc.shared_fd = fd;
                 svc.host_queue = q_ptr;
-                eprintln!(
-                    "SimHidQueueMap: pid={} node={} usage={:#x}/{:#x} fd={} host_queue={:p}..{:p}",
-                    process.pid,
-                    node,
-                    svc.usage_page,
-                    svc.usage,
-                    fd,
-                    q_ptr,
-                    unsafe { q_ptr.cast::<u8>().add(HID_QUEUE_BYTES as usize) }
+                crate::darwin::xpc::console_line(
+                    process,
+                    format_args!(
+                        "SimHidQueueMap: pid={} node={} usage={:#x}/{:#x} fd={} notify={:#x} owner={}",
+                        process.pid,
+                        node,
+                        svc.usage_page,
+                        svc.usage,
+                        fd,
+                        svc.notify_port,
+                        svc.owner_pid
+                    ),
                 );
             }
             let mut guest_addr = 0u64;

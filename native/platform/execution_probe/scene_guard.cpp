@@ -1073,6 +1073,39 @@ void InstallAperturePreferenceGuard(GuestSceneCalls &calls)
             reinterpret_cast<void *>(&HookApplyPreferences)));
     }
 }
+
+using CopyRenderLayerImp = void *(*)(void *, void *, void *, unsigned int, unsigned int *);
+static CopyRenderLayerImp gOrigSecureIndicatorCopyRenderLayer = nullptr;
+
+static void *HookSecureIndicatorCopyRenderLayer(
+    void *self, void *cmd, void *txn, unsigned int layerFlags, unsigned int *commitFlags)
+{
+    (void)self;
+    (void)cmd;
+    (void)txn;
+    (void)layerFlags;
+    (void)commitFlags;
+    return nullptr;
+}
+
+void InstallSecureIndicatorLayerGuard(GuestSceneCalls &calls)
+{
+    void *cls = calls.getClass("CASecureIndicatorLayer");
+    if (!cls) return;
+    static uint64_t sLastSecureIndicatorPid = 0;
+    const uint64_t pid = CurrentSession().logicalPid;
+    if (pid == sLastSecureIndicatorPid && gOrigSecureIndicatorCopyRenderLayer) return;
+    void *orig = hm::probe::kits::SwizzleInstanceMethod(
+        calls, cls, "_copyRenderLayer:layerFlags:commitFlags:",
+        reinterpret_cast<void *>(&HookSecureIndicatorCopyRenderLayer));
+    if (orig) {
+        gOrigSecureIndicatorCopyRenderLayer = reinterpret_cast<CopyRenderLayerImp>(orig);
+        sLastSecureIndicatorPid = pid;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "Installed CASecureIndicatorLayer guard on pid=%{public}llu",
+            static_cast<unsigned long long>(pid));
+    }
+}
 } // namespace
 #endif
 
@@ -1140,6 +1173,67 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 if (profile.has(hm::probe::kProfBackboard)) {
                     CurrentSession().exceptionObserverInstalled = false;
                     InstallExceptionObserver();
+                    auto *outerGuardProbe = activeProbe;
+                    sigjmp_buf innerGuardJump;
+                    if (sigsetjmp(innerGuardJump, 1) == 0) {
+                        activeProbe = &innerGuardJump;
+                        static auto nsArrayFloatValue = [](void *self, void *cmd) -> float {
+                            (void)cmd;
+                            if (!self) return 0.0f;
+                            GuestX18Guard cbX18;
+                            using SelFn = void *(*)(const char *);
+                            using MsgCountFn = size_t (*)(void *, void *);
+                            using MsgObjFn = void *(*)(void *, void *);
+                            using MsgBoolFn = bool (*)(void *, void *, void *);
+                            using MsgFloatFn = float (*)(void *, void *);
+                            const auto selReg = reinterpret_cast<SelFn>(GuestObjcRuntimeSymbol("_sel_registerName"));
+                            const auto msgSend = GuestObjcRuntimeSymbol("_objc_msgSend");
+                            if (!selReg || !msgSend) return 0.0f;
+                            SyncCurrentGuestX18();
+                            const size_t count = reinterpret_cast<MsgCountFn>(msgSend)(self, selReg("count"));
+                            float result = 0.0f;
+                            if (count > 0) {
+                                void *last = reinterpret_cast<MsgObjFn>(msgSend)(self, selReg("lastObject"));
+                                void *floatSel = selReg("floatValue");
+                                if (last && floatSel &&
+                                    reinterpret_cast<MsgBoolFn>(msgSend)(
+                                        last, selReg("respondsToSelector:"), floatSel)) {
+                                    result = reinterpret_cast<MsgFloatFn>(msgSend)(last, floatSel);
+                                }
+                            }
+                            static uint32_t logged = 0;
+                            if (logged < 8) {
+                                ++logged;
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+                                    "Backboardd NSArray floatValue guard hit self=%{public}p count=%{public}zu -> %{public}.3f",
+                                    self, count, static_cast<double>(result));
+                            }
+                            return result;
+                        };
+                        using GetClsFn = void *(*)(const char *);
+                        using SelFn = void *(*)(const char *);
+                        using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+                        const auto getCls = reinterpret_cast<GetClsFn>(GuestObjcRuntimeSymbol("_objc_getClass"));
+                        const auto selReg = reinterpret_cast<SelFn>(GuestObjcRuntimeSymbol("_sel_registerName"));
+                        const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
+                        if (getCls && selReg && addMethod) {
+                            SyncCurrentGuestX18();
+                            void *nsArrayCls = getCls("NSArray");
+                            void *floatSel = selReg("floatValue");
+                            if (nsArrayCls && floatSel) {
+                                const bool added = addMethod(
+                                    nsArrayCls, floatSel,
+                                    reinterpret_cast<void *>(+nsArrayFloatValue), "f@:");
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                                    "Installed backboardd NSArray floatValue guard added=%{public}d",
+                                    added ? 1 : 0);
+                            }
+                        }
+                    } else {
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+                            "Backboardd NSArray floatValue guard install faulted");
+                    }
+                    activeProbe = outerGuardProbe;
                 }
                 // Align SpringBoard/app ISDefaults with iconservicesagent so Home Screen
                 // icons don't get a mismatched Solarium corner-radius white rim.
@@ -1254,8 +1348,10 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     // Safari/WebKit internals rely on native WebPageProxy invariants.
                 }
                 if (guestExe.find("/SpringBoard") != std::string::npos) {
+                    InstallExceptionObserver();
                     InstallSystemApertureDiag(ccCalls);
                     InstallAperturePreferenceGuard(ccCalls);
+                    InstallSecureIndicatorLayerGuard(ccCalls);
                 }
                 }
             }

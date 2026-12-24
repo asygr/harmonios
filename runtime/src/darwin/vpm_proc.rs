@@ -3355,10 +3355,11 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.securityd",
         "com.apple.usernotificationsd",
         "com.apple.managedconfiguration.profiled",
-        "com.apple.dasd",
         "com.apple.coreservicesd",
         "com.apple.splashboard",
         "com.apple.TextInput.kbd",
+        "com.apple.donotdisturbd",
+        "com.apple.chronod",
     ];
     const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
         "com.apple.cfprefsd.xpc.daemon",
@@ -3366,10 +3367,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.containermanagerd.system",
         "com.apple.managedconfiguration.profiled",
         "com.apple.nehelper",
-        "com.apple.accountsd",
         "com.apple.lsd",
-        "com.apple.chronod",
-        "com.apple.dasd",
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",
         "com.apple.assistivetouchd",
@@ -3383,10 +3381,11 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.mobileactivationd",
         "com.apple.tccd",
         "com.apple.securityd",
-        "com.apple.usernotificationsd",
         "com.apple.coreservicesd",
         "com.apple.splashboard",
         "com.apple.TextInput.kbd",
+        "com.apple.donotdisturbd",
+        "com.apple.chronod",
     ];
     let mut removed = 0u32;
     for section in ["LaunchDaemons", "LaunchAgents", "XPCServices"] {
@@ -3451,8 +3450,15 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     "com.apple.passd",
                     "com.apple.CommCenterGizmo",
                 ];
+                let bt_missing_firmware = label == "com.apple.bluetoothd"
+                    && !ios_root
+                        .join("usr/share/firmware/bluetooth")
+                        .read_dir()
+                        .ok()
+                        .is_some_and(|mut d| d.next().is_some());
                 let watch_disabled = is_watch && WATCH_DISABLED_LABELS.contains(&label);
                 let label_disabled = watch_disabled
+                    || bt_missing_firmware
                     || (DISABLED_HARDWARE_OR_TELEMETRY_LABELS.contains(&label)
                         && !(is_watch && WATCH_OWN_LABELS.contains(&label)));
                 let key_disabled = (!pkd_daemon_ready && is_pkd)

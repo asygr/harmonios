@@ -7,6 +7,26 @@ import { vibrator } from '@kit.SensorServiceKit';
 import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 import { HostLocationFix, simulatorHardwareBridge } from '../model/SimulatorHardwareBridge';
+import {
+  DUO_INNER_DISPLAY,
+  DUO_MODEL,
+  DUO_OUTER_DISPLAY,
+  DUO_POSTURE_EXPANDED,
+  DUO_POSTURE_FOLDED,
+  DUO_POSTURE_HALF_FOLDED,
+  DuoCreaseRectPt,
+  DuoDisplayConfig,
+  DuoHostBridge,
+  DuoHostClass,
+  DuoViewportRect,
+  classifyHostDisplay,
+  computeDuoViewport,
+  defaultAngleForPosture,
+  postureFromAngle,
+  queryCreaseRectsGuestPt,
+  queryCurrentPosture,
+  resolveDuoDisplayForPosture,
+} from '../model/DuoHostBridge';
 
 const DOMAIN = 0x484d;
 const TAG = 'HarmoniosSimulator';
@@ -245,6 +265,10 @@ interface SimulatorHwRuntimeExports extends RuntimeExports {
     subLocality: string, street: string, postalCode: string
   ) => boolean;
   getIosSimulatorBrightness?: () => SimulatorBrightnessPayload;
+  dispatchIosSimulatorHinge?: (angleDeg: number, posture: number) => void;
+  setIosSimulatorCreaseRegion?: (x: number, y: number, w: number, h: number) => void;
+  setIosSimulatorDisplayGeometry?: (widthPx: number, heightPx: number, ppi: number, hz: number) => void;
+  setIosSimulatorDeviceModel?: (model: string) => void;
 }
 
 interface SimulatorStatusPayload {
@@ -306,6 +330,18 @@ struct SimulatorRunner {
   @State watchSideBtnPressed: boolean = false;
   @State watchYaw: number = 0;
   @State watchPitch: number = 0;
+  @State isDuoMode: boolean = false;
+  @State duoHostClass: DuoHostClass = 'adaptive-case';
+  @State duoHingeAngle: number = 0;
+  @State duoPosture: number = DUO_POSTURE_FOLDED;
+  @State duoControlsExpanded: boolean = false;
+  @State duoShowBezel: boolean = true;
+  @State duoCreaseRectPt: DuoCreaseRectPt = { x: 0, y: 0, width: 0, height: 0 };
+  @State duoContainerWidthVp: number = 428;
+  @State duoContainerHeightVp: number = 926;
+
+  private readonly duoBridge: DuoHostBridge = new DuoHostBridge();
+  private duoDetentBucket: number = 3;
 
   private readonly watchBandColors: string[] = [
     '#20242E', // Midnight
@@ -373,7 +409,12 @@ struct SimulatorRunner {
   aboutToAppear(): void {
     this.bootStartedMs = Date.now();
     this.readHostDisplayMetrics();
+    this.duoContainerWidthVp = Math.max(1, this.surfaceWidthPx / Math.max(1, this.pixelRatio));
+    this.duoContainerHeightVp = Math.max(1, this.surfaceHeightPx / Math.max(1, this.pixelRatio));
     this.detectWatchModeFromActiveVm();
+    if (this.isDuoMode) {
+      this.startDuoHostBridge();
+    }
     this.capturePendingOpenAppFromWant();
     this.startBootStatusPoller();
   }
@@ -385,13 +426,224 @@ struct SimulatorRunner {
       const activeVmPath = `${filesDir}/active_vm.json`;
       if (fs.accessSync(activeVmPath)) {
         const parsed = JSON.parse(fs.readTextSync(activeVmPath)) as Record<string, Object>;
-        if (String(parsed['osType'] ?? '').trim().toLowerCase() === 'watch') {
+        const osType = String(parsed['osType'] ?? '').trim().toLowerCase();
+        const vmModel = String(parsed['deviceModel'] ?? parsed['model'] ?? '').trim();
+        if (osType === 'watch') {
           this.isWatchMode = true;
+        }
+        if (vmModel === DUO_MODEL) {
+          this.enableDuoMode();
         }
       }
       const vmCfg = this.resolveActiveVmConfig(filesDir);
       this.detectWatchModeFromRoot(vmCfg.iosRoot);
     } catch (_) {}
+  }
+
+  private enableDuoMode(): void {
+    if (this.isDuoMode) {
+      return;
+    }
+    this.isDuoMode = true;
+    this.duoHostClass = classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
+    const posture = queryCurrentPosture();
+    this.duoPosture = posture;
+    this.duoHingeAngle = defaultAngleForPosture(posture);
+    this.duoDetentBucket = this.duoDetentBucketForAngle(this.duoHingeAngle);
+    this.syncDuoCreaseFromHost();
+  }
+
+  private duoDetentBucketForAngle(angleDeg: number): number {
+    if (angleDeg < 30) {
+      return 0;
+    }
+    if (angleDeg < 90) {
+      return 1;
+    }
+    if (angleDeg < 150) {
+      return 2;
+    }
+    return 3;
+  }
+
+  private startDuoHostBridge(): void {
+    this.duoBridge.start({
+      onFoldAngleChange: (angleDeg: number, posture: number) => {
+        this.applyDuoHingeAngle(angleDeg, posture, false);
+      },
+      onFoldStatusChange: (posture: number) => {
+        const angle = defaultAngleForPosture(posture);
+        this.applyDuoHingeAngle(angle, posture, false);
+        this.syncDuoCreaseFromHost();
+      },
+      onDisplayModeChange: (_mode: number) => {
+        this.readHostDisplayMetrics();
+        this.duoHostClass = classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
+        this.syncDuoCreaseFromHost();
+      },
+    });
+  }
+
+  private syncDuoCreaseFromHost(): void {
+    const disp = resolveDuoDisplayForPosture(this.duoPosture);
+    const guestW = disp.width / 3;
+    const guestH = disp.height / 3;
+    const rects = queryCreaseRectsGuestPt(
+      this.surfaceWidthPx,
+      this.surfaceHeightPx,
+      guestW,
+      guestH,
+      this.getUIContext()
+    );
+    if (rects.length > 0) {
+      this.duoCreaseRectPt = rects[0];
+    } else if (this.duoPosture === DUO_POSTURE_FOLDED) {
+      this.duoCreaseRectPt = { x: 0, y: 0, width: 0, height: 0 };
+    } else {
+      // Synthetic narrow center crease in guest pt for adaptive-case simulation
+      const creaseWidthPt = 4;
+      this.duoCreaseRectPt = {
+        x: Math.max(0, (guestW - creaseWidthPt) / 2),
+        y: 0,
+        width: creaseWidthPt,
+        height: guestH,
+      };
+    }
+    const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
+    try {
+      rt?.setIosSimulatorCreaseRegion?.(
+        this.duoCreaseRectPt.x,
+        this.duoCreaseRectPt.y,
+        this.duoCreaseRectPt.width,
+        this.duoCreaseRectPt.height
+      );
+    } catch (_) {}
+  }
+
+  private pushDuoStateToNative(postureChanged: boolean): void {
+    const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
+    if (!rt) {
+      return;
+    }
+    if (postureChanged) {
+      const disp = resolveDuoDisplayForPosture(this.duoPosture);
+      try {
+        rt.setIosSimulatorDisplayGeometry?.(disp.width, disp.height, disp.ppi, disp.hz);
+      } catch (_) {}
+    }
+    try {
+      rt.dispatchIosSimulatorHinge?.(this.duoHingeAngle, this.duoPosture);
+    } catch (_) {}
+    this.syncDuoCreaseFromHost();
+  }
+
+  private applyDuoHingeAngle(angleDeg: number, explicitPosture?: number, withHaptic: boolean = true): void {
+    const clamped = Math.max(0, Math.min(180, angleDeg));
+    const nextPosture = explicitPosture !== undefined ? explicitPosture : postureFromAngle(clamped);
+    const prevPosture = this.duoPosture;
+    const prevDisplay = resolveDuoDisplayForPosture(prevPosture);
+    const nextDisplay = resolveDuoDisplayForPosture(nextPosture);
+    const displayChanged = prevDisplay.width !== nextDisplay.width || prevDisplay.height !== nextDisplay.height;
+
+    if (withHaptic) {
+      const nextBucket = this.duoDetentBucketForAngle(clamped);
+      if (nextBucket !== this.duoDetentBucket) {
+        this.duoDetentBucket = nextBucket;
+        this.triggerWatchHaptic(false);
+      }
+    }
+
+    this.duoHingeAngle = clamped;
+    this.duoPosture = nextPosture;
+    this.pushDuoStateToNative(displayChanged || prevPosture !== nextPosture);
+  }
+
+  private duoPostureLabel(posture: number): string {
+    if (posture === DUO_POSTURE_FOLDED) {
+      return '外屏';
+    }
+    if (posture === DUO_POSTURE_HALF_FOLDED) {
+      return '半折叠';
+    }
+    return '展开';
+  }
+
+  private duoViewportMetrics(): DuoViewportRect {
+    const reserveTopVp = 36;
+    const reserveBottomVp = this.duoControlsExpanded ? 148 : 88;
+    const padX = this.duoShowBezel ? 18 : 4;
+    const maxAvailW = Math.max(120, this.duoContainerWidthVp - padX * 2);
+    const maxAvailH = Math.max(160, this.duoContainerHeightVp - reserveTopVp - reserveBottomVp);
+    // Compute one unified physical scale (vp per px) from the OPEN landscape
+    // inner canvas (2853 × 2007 px, 951 × 669 pt @3x, 460 ppi) so folding
+    // closed (1398 × 2034 px, 466 × 678 pt @3x) preserves physical height.
+    const openAspect = DUO_INNER_DISPLAY.width / DUO_INNER_DISPLAY.height; // 2853/2007 ≈ 1.4215
+    const openFit = computeDuoViewport(maxAvailW, maxAvailH, DUO_INNER_DISPLAY.width, DUO_INNER_DISPLAY.height);
+    const targetH = Math.max(120, openFit.height);
+    if (this.duoPosture === DUO_POSTURE_FOLDED) {
+      const closedAspect = DUO_OUTER_DISPLAY.width / DUO_OUTER_DISPLAY.height; // 1398/2034 ≈ 0.6873
+      const w = Math.min(maxAvailW, Math.round(targetH * closedAspect));
+      return { width: w, height: Math.round(w / closedAspect), scale: w / DUO_OUTER_DISPLAY.width };
+    }
+    // Smooth book-fold foreshortening (cos-like width compression as angle closes).
+    const rad = (this.duoHingeAngle * Math.PI) / 180;
+    const foldWidthFactor = Math.max(0.54, Math.min(1.0, Math.sin(rad / 2)));
+    const w = Math.max(120, Math.round(openFit.width * (0.34 + 0.66 * foldWidthFactor)));
+    return { width: w, height: Math.round(openFit.width / openAspect), scale: w / DUO_INNER_DISPLAY.width };
+  }
+
+  private duoCornerRadiusPair(extraVp: number): BorderRadiuses {
+    if (!this.duoShowBezel) {
+      return { topLeft: 0, topRight: 0, bottomLeft: 0, bottomRight: 0 };
+    }
+    const m = this.duoViewportMetrics();
+    // scale is vp per px; logical pt is 3 px.
+    const vpPerPt = m.scale * 3;
+    if (this.duoPosture === DUO_POSTURE_FOLDED) {
+      // phone15.devicechrome: hinge side (left) = 8pt, outer side (right) = 59pt
+      const hingeR = Math.max(3, Math.round(8 * vpPerPt)) + (extraVp > 0 ? 2 : 0);
+      const outerR = Math.max(18, Math.round(59 * vpPerPt)) + extraVp;
+      return { topLeft: hingeR, bottomLeft: hingeR, topRight: outerR, bottomRight: outerR };
+    }
+    // phone14.devicechrome: symmetric 55pt inner corners
+    const innerR = Math.max(14, Math.round(55 * vpPerPt)) + extraVp;
+    return { topLeft: innerR, topRight: innerR, bottomLeft: innerR, bottomRight: innerR };
+  }
+
+  private duoTiltAngleDeg(): number {
+    if (this.duoHingeAngle < 40 || this.duoHingeAngle > 162) {
+      return 0;
+    }
+    // Pronounced 3D book-spine yaw peaking around 90°–115°
+    const normalized = Math.sin(((180 - this.duoHingeAngle) / 180) * Math.PI);
+    return Math.max(0, Math.min(18, normalized * 18));
+  }
+
+  private duoPitchAngleDeg(): number {
+    if (this.duoHingeAngle < 40 || this.duoHingeAngle > 162) {
+      return 0;
+    }
+    const normalized = Math.sin(((180 - this.duoHingeAngle) / 180) * Math.PI);
+    return Math.max(0, Math.min(4.5, normalized * 4.5));
+  }
+
+  private duoLeftLeafAngleDeg(): number {
+    // Book-fold unfolds from the LEFT hinge spine:
+    // 0° (closed) -> -88° (swung behind/shut), 90° -> -45°, 110° -> -35°, 180° (open) -> 0°
+    if (this.duoPosture === DUO_POSTURE_FOLDED || this.duoHingeAngle <= 2) {
+      return -88;
+    }
+    if (this.duoHingeAngle >= 178) {
+      return 0;
+    }
+    return -Math.max(0, Math.min(88, ((180 - this.duoHingeAngle) / 180) * 88));
+  }
+
+  private duoCreaseOpacity(): number {
+    if (this.duoPosture === DUO_POSTURE_FOLDED || this.duoHingeAngle >= 178) {
+      return 0;
+    }
+    return Math.max(0, Math.min(0.88, ((180 - this.duoHingeAngle) / 180) * 0.92));
   }
 
   private resolveWatchDisplayConfig(): WatchDisplayConfig {
@@ -444,6 +696,7 @@ struct SimulatorRunner {
     this.stopWebViewBridgePoller();
     this.stopWatchCrownCoasting();
     this.clearWatchCrownHoldTimer();
+    this.duoBridge.stop();
     simulatorHardwareBridge.stopBluetoothObserver();
     simulatorHardwareBridge.stopWifiObserver();
     simulatorHardwareBridge.stopLocationObserver();
@@ -577,6 +830,10 @@ struct SimulatorRunner {
       if (fs.accessSync(featPath)) {
         const parsed = JSON.parse(fs.readTextSync(featPath)) as Record<string, Object>;
         const model = String(parsed['deviceModel'] ?? '');
+        if (model === DUO_MODEL) {
+          this.enableDuoMode();
+          return;
+        }
         if (model.startsWith('Watch')) {
           this.isWatchMode = true;
           this.watchModel = model;
@@ -818,10 +1075,16 @@ struct SimulatorRunner {
     } catch (_) {}
     this.ensureCameraProviderInstalled(ctx, iosRoot);
     const watchDisplay = this.isWatchMode ? this.resolveWatchDisplayConfig() : undefined;
-    const simWidthPx = watchDisplay ? watchDisplay.width : this.surfaceWidthPx;
-    const simHeightPx = watchDisplay ? watchDisplay.height : this.surfaceHeightPx;
-    const simPpi = watchDisplay ? watchDisplay.ppi : this.displayPpi;
-    const simHz = watchDisplay ? watchDisplay.hz : 120;
+    const duoDisplay = this.isDuoMode ? resolveDuoDisplayForPosture(this.duoPosture) : undefined;
+    const simWidthPx = watchDisplay ? watchDisplay.width : (duoDisplay ? duoDisplay.width : this.surfaceWidthPx);
+    const simHeightPx = watchDisplay ? watchDisplay.height : (duoDisplay ? duoDisplay.height : this.surfaceHeightPx);
+    const simPpi = watchDisplay ? watchDisplay.ppi : (duoDisplay ? duoDisplay.ppi : this.displayPpi);
+    const simHz = watchDisplay ? watchDisplay.hz : (duoDisplay ? duoDisplay.hz : 120);
+    if (this.isDuoMode) {
+      try {
+        (this.runtime as SimulatorHwRuntimeExports).setIosSimulatorDeviceModel?.(DUO_MODEL);
+      } catch (_) {}
+    }
     const res = startFn(
       iosRoot,
       filesDir,
@@ -839,6 +1102,9 @@ struct SimulatorRunner {
     this.simulatorStarted = true;
     this.bootErrorText = '';
     this.appendBootLog('START_OK');
+    if (this.isDuoMode) {
+      this.pushDuoStateToNative(false);
+    }
     this.initHardwareBridges(ctx);
     this.flushPendingOpenApp();
   }
@@ -1396,6 +1662,9 @@ struct SimulatorRunner {
         const hasSbReadyField = typeof snap.springBoardReady === 'boolean';
         const sbReady = hasSbReadyField ? Boolean(snap.springBoardReady) : (frames > 0);
         if (sbReady) {
+          if (!this.firstFramePresented) {
+            this.firstFramePresented = true;
+          }
           this.bootCompleted = true;
           this.markBootCompleted();
           const readyFlagsHex = `0x${(snap.springBoardBootFlags ?? 0).toString(16)}`;
@@ -1862,9 +2131,451 @@ struct SimulatorRunner {
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
   }
 
+  @Builder
+  private duoBootOverlay() {
+    if (!this.firstFramePresented) {
+      Column({ space: 12 }) {
+        if (this.bootErrorText.length === 0) {
+          LoadingProgress()
+            .width(36)
+            .height(36)
+            .color('#FFFFFF')
+          Text(this.bootPhaseText)
+            .fontSize(13)
+            .fontColor('#B8B8C0')
+            .textAlign(TextAlign.Center)
+            .padding({ left: 20, right: 20 })
+          Text(this.elapsedText)
+            .fontSize(11)
+            .fontColor('#6E6E77')
+        } else {
+          Text('iPhone Duo')
+            .fontSize(18)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+          Text(this.bootErrorText)
+            .fontSize(12)
+            .fontColor('#FF6B6B')
+            .textAlign(TextAlign.Center)
+            .padding({ left: 20, right: 20 })
+        }
+      }
+      .hitTestBehavior(HitTestMode.None)
+    }
+  }
+
+  @Builder
+  private duoQuickPostureButton(label: string, angle: number, posture: number) {
+    Button(label)
+      .height(28)
+      .fontSize(11.5)
+      .fontWeight(this.duoPosture === posture && Math.abs(this.duoHingeAngle - angle) < 8
+        ? FontWeight.Medium
+        : FontWeight.Normal)
+      .fontColor(this.duoPosture === posture && Math.abs(this.duoHingeAngle - angle) < 8
+        ? '#0B0C0F'
+        : '#E5E7EE')
+      .backgroundColor(this.duoPosture === posture && Math.abs(this.duoHingeAngle - angle) < 8
+        ? '#F2F4F8'
+        : '#00000000')
+      .borderRadius(999)
+      .padding({ left: 11, right: 11 })
+      .onClick(() => {
+        animateTo({ duration: 280, curve: Curve.EaseInOut }, () => {
+          this.applyDuoHingeAngle(angle, posture, true);
+        });
+      })
+  }
+
+  @Builder
+  private duoCaseView() {
+    Stack({ alignContent: Alignment.Center }) {
+      // Soft radial studio backdrop matching Xcode Device Hub canvas
+      Column()
+        .width('100%')
+        .height('100%')
+        .linearGradient({
+          angle: 180,
+          colors: [
+            ['#14161D', 0.0],
+            ['#0C0E13', 0.55],
+            ['#08090D', 1.0],
+          ]
+        })
+
+      Column() {
+        Blank()
+
+        // Xcode Device Hub–style 3D folding iPhone Duo hardware chassis
+        // Modeled from phone15.devicechrome (folded: left hinge 8pt, right 59pt, vol top, power right)
+        // and phone14.devicechrome (unfolded: symmetric 55pt, center hinge axis notches).
+        Stack({ alignContent: Alignment.Center }) {
+          Column({ space: 0 }) {
+            // Top-edge hardware buttons when folded (phone15.devicechrome: Volume Down / Up on top)
+            if (this.duoShowBezel && this.duoPosture === DUO_POSTURE_FOLDED) {
+              Row({ space: 10 }) {
+                Row()
+                  .width(24)
+                  .height(3)
+                  .borderRadius({ topLeft: 2, topRight: 2 })
+                  .linearGradient({
+                    angle: 90,
+                    colors: [['#3B404C', 0.0], ['#A4AAB8', 0.5], ['#3B404C', 1.0]]
+                  })
+                Row()
+                  .width(24)
+                  .height(3)
+                  .borderRadius({ topLeft: 2, topRight: 2 })
+                  .linearGradient({
+                    angle: 90,
+                    colors: [['#3B404C', 0.0], ['#A4AAB8', 0.5], ['#3B404C', 1.0]]
+                  })
+              }
+              .width(this.duoViewportMetrics().width)
+              .justifyContent(FlexAlign.Start)
+              .padding({ left: Math.round(this.duoViewportMetrics().width * 0.36) })
+              .margin({ bottom: -0.5 })
+            }
+
+            Row({ space: 0 }) {
+              // Left brushed-titanium cylindrical hinge spine (folded phone15)
+              if (this.duoShowBezel && this.duoPosture === DUO_POSTURE_FOLDED) {
+                Column({ space: 0 }) {
+                  Row()
+                    .width(8)
+                    .height(Math.max(60, this.duoViewportMetrics().height - 16))
+                    .borderRadius({ topLeft: 6, bottomLeft: 6 })
+                    .linearGradient({
+                      angle: 90,
+                      colors: [
+                        ['#1B1E25', 0.0],
+                        ['#585E6C', 0.18],
+                        ['#A8B0BF', 0.40],
+                        ['#717787', 0.65],
+                        ['#2B2F39', 0.88],
+                        ['#12141A', 1.0],
+                      ]
+                    })
+                    .border({ width: { top: 0.6, bottom: 0.6, left: 0.6 }, color: '#68FFFFFF' })
+                    .shadow({ radius: 10, color: '#88000000', offsetX: -3, offsetY: 4 })
+                }
+                .width(8)
+                .justifyContent(FlexAlign.Center)
+                .margin({ right: -1.5 })
+              }
+
+              // Main Grade-5 Titanium Chassis
+              Stack({ alignContent: Alignment.Center }) {
+                // Inner glass bezel & display surface
+                Stack({ alignContent: Alignment.Center }) {
+                  this.simulatorSurface()
+
+                  // Left-side hinged leaf shading & spine overlay (book opens to the LEFT)
+                  if (this.duoPosture !== DUO_POSTURE_FOLDED && this.duoHingeAngle < 178) {
+                    Row() {
+                      Row()
+                        .width('50%')
+                        .height('100%')
+                        .linearGradient({
+                          angle: 90,
+                          colors: [
+                            ['#66000000', 0.0],
+                            ['#28000000', 0.45],
+                            ['#0AFFFFFF', 0.94],
+                            ['#55000000', 1.0],
+                          ]
+                        })
+                        .rotate({
+                          x: 0,
+                          y: 1,
+                          z: 0,
+                          centerX: '100%',
+                          centerY: '50%',
+                          angle: this.duoLeftLeafAngleDeg(),
+                          perspective: 1200,
+                        })
+                        .animation({ duration: 360, curve: Curve.FastOutSlowIn })
+                      Blank()
+                        .width('50%')
+                    }
+                    .width('100%')
+                    .height('100%')
+                    .opacity(this.duoCreaseOpacity())
+                    .hitTestBehavior(HitTestMode.None)
+                  }
+
+                  // 3D book-fold center crease shadow + specular ridge
+                  if (this.duoCreaseOpacity() > 0.01) {
+                    Row()
+                      .width(56)
+                      .height('100%')
+                      .linearGradient({
+                        angle: 90,
+                        colors: [
+                          ['#00000000', 0.0],
+                          ['#28000000', 0.28],
+                          ['#88000000', 0.47],
+                          ['#30FFFFFF', 0.50],
+                          ['#70000000', 0.53],
+                          ['#26000000', 0.72],
+                          ['#00000000', 1.0],
+                        ]
+                      })
+                      .opacity(this.duoCreaseOpacity())
+                      .hitTestBehavior(HitTestMode.None)
+
+                    // Left / right 3D page-angle directional shading
+                    Row() {
+                      Row()
+                        .width('50%')
+                        .height('100%')
+                        .linearGradient({
+                          angle: 90,
+                          colors: [['#38000000', 0.0], ['#14000000', 0.18], ['#00000000', 0.55], ['#0FFFFFFF', 1.0]]
+                        })
+                      Row()
+                        .width('50%')
+                        .height('100%')
+                        .linearGradient({
+                          angle: 90,
+                          colors: [['#22000000', 0.0], ['#00000000', 0.35], ['#0AFFFFFF', 0.72], ['#2E000000', 1.0]]
+                        })
+                    }
+                    .width('100%')
+                    .height('100%')
+                    .opacity(this.duoCreaseOpacity())
+                    .hitTestBehavior(HitTestMode.None)
+                  }
+
+                  // Subtle diagonal OLED glass reflection sheen
+                  Row()
+                    .width('100%')
+                    .height('100%')
+                    .linearGradient({
+                      angle: 132,
+                      colors: [
+                        ['#0DFFFFFF', 0.0],
+                        ['#00FFFFFF', 0.26],
+                        ['#00FFFFFF', 0.74],
+                        ['#08FFFFFF', 1.0],
+                      ]
+                    })
+                    .hitTestBehavior(HitTestMode.None)
+
+                  // Centered boot overlay while waiting for first frame
+                  Stack({ alignContent: Alignment.Center }) {
+                    this.duoBootOverlay()
+                  }
+                  .width('100%')
+                  .height('100%')
+                  .hitTestBehavior(HitTestMode.None)
+                }
+                .width(this.duoViewportMetrics().width)
+                .height(this.duoViewportMetrics().height)
+                .borderRadius(this.duoCornerRadiusPair(0))
+                .clip(true)
+                .backgroundColor('#000000')
+                .animation({ duration: 340, curve: Curve.FastOutSlowIn })
+
+                // Center hinge notches on top & bottom frame edge when unfolded (phone14)
+                if (this.duoShowBezel && this.duoPosture !== DUO_POSTURE_FOLDED) {
+                  Column() {
+                    Row()
+                      .width(22)
+                      .height(2.5)
+                      .borderRadius(1.5)
+                      .backgroundColor('#8A92A4')
+                      .opacity(0.65)
+                    Blank()
+                    Row()
+                      .width(22)
+                      .height(2.5)
+                      .borderRadius(1.5)
+                      .backgroundColor('#8A92A4')
+                      .opacity(0.65)
+                  }
+                  .height(this.duoViewportMetrics().height + 8)
+                  .hitTestBehavior(HitTestMode.None)
+                }
+              }
+              .padding(this.duoShowBezel ? 4.5 : 0)
+              .borderRadius(this.duoCornerRadiusPair(4.5))
+              .linearGradient(this.duoShowBezel
+                ? {
+                    angle: 135,
+                    colors: [
+                      ['#22262E', 0.0],
+                      ['#0A0B0F', 0.35],
+                      ['#07080B', 0.65],
+                      ['#1D2028', 1.0],
+                    ]
+                  }
+                : { angle: 0, colors: [['#000000', 0.0], ['#000000', 1.0]] })
+              .border(this.duoShowBezel
+                ? { width: 2.2, color: '#7D8496' }
+                : { width: 0, color: '#00000000' })
+              .shadow(this.duoShowBezel
+                ? {
+                    radius: 44 + Math.round(this.duoTiltAngleDeg() * 0.8),
+                    color: '#D8000000',
+                    offsetX: Math.round(-this.duoTiltAngleDeg() * 0.6),
+                    offsetY: 18 + Math.round(this.duoPitchAngleDeg() * 1.5),
+                  }
+                : { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 })
+              .animation({ duration: 340, curve: Curve.FastOutSlowIn })
+
+              // Right-edge Power / Touch ID side button
+              if (this.duoShowBezel) {
+                Column() {
+                  Row()
+                    .width(3)
+                    .height(this.duoPosture === DUO_POSTURE_FOLDED ? 48 : 38)
+                    .borderRadius({ topRight: 2.5, bottomRight: 2.5 })
+                    .linearGradient({
+                      angle: 180,
+                      colors: [['#B5BCCB', 0.0], ['#636977', 0.5], ['#2F333E', 1.0]]
+                    })
+                    .border({ width: { top: 0.4, bottom: 0.4, right: 0.4 }, color: '#55FFFFFF' })
+                }
+                .margin({
+                  left: -0.5,
+                  top: this.duoPosture === DUO_POSTURE_FOLDED
+                    ? -Math.round(this.duoViewportMetrics().height * 0.34)
+                    : -Math.round(this.duoViewportMetrics().height * 0.42),
+                })
+              }
+            }
+            .alignItems(VerticalAlign.Center)
+          }
+          .alignItems(HorizontalAlign.Center)
+        }
+        .rotate({
+          x: 0.12,
+          y: 1,
+          z: 0,
+          centerX: '0%',
+          centerY: '50%',
+          angle: -this.duoTiltAngleDeg(),
+          perspective: 1100,
+        })
+        .rotate({
+          x: 1,
+          y: 0,
+          z: 0,
+          angle: this.duoPitchAngleDeg(),
+          perspective: 1100,
+        })
+        .animation({ duration: 360, curve: Curve.FastOutSlowIn })
+
+        Blank()
+
+        // Xcode Device Hub–style minimal translucent posture toolbar beneath the bezel
+        Column({ space: 8 }) {
+          if (this.duoControlsExpanded) {
+            Row({ space: 10 }) {
+              Text('0°')
+                .fontSize(10.5)
+                .fontColor('#8A909E')
+              Slider({
+                value: this.duoHingeAngle,
+                min: 0,
+                max: 180,
+                step: 1,
+                style: SliderStyle.OutSet,
+              })
+                .layoutWeight(1)
+                .trackColor('#333846')
+                .selectedColor('#F2F4F8')
+                .blockColor('#FFFFFF')
+                .onChange((value: number, _mode: SliderChangeMode) => {
+                  this.applyDuoHingeAngle(value, undefined, true);
+                })
+              Text(`${Math.round(this.duoHingeAngle)}°`)
+                .fontSize(10.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#E5E7EE')
+                .width(30)
+                .textAlign(TextAlign.End)
+            }
+            .width('100%')
+            .padding({ left: 6, right: 6 })
+            .alignItems(VerticalAlign.Center)
+          }
+
+          Row({ space: 2 }) {
+            this.duoQuickPostureButton('闭合', 0, DUO_POSTURE_FOLDED)
+            this.duoQuickPostureButton('半折', 90, DUO_POSTURE_HALF_FOLDED)
+            this.duoQuickPostureButton('书本', 110, DUO_POSTURE_HALF_FOLDED)
+            this.duoQuickPostureButton('展开', 180, DUO_POSTURE_EXPANDED)
+
+            Divider()
+              .vertical(true)
+              .height(16)
+              .color('#2EFFFFFF')
+              .margin({ left: 4, right: 4 })
+
+            Button(this.duoShowBezel ? '无框' : '边框')
+              .height(28)
+              .fontSize(11)
+              .fontColor(this.duoShowBezel ? '#C6CBD6' : '#0B0C0F')
+              .backgroundColor(this.duoShowBezel ? '#00000000' : '#E6EAF2')
+              .borderRadius(999)
+              .padding({ left: 9, right: 9 })
+              .onClick(() => {
+                animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
+                  this.duoShowBezel = !this.duoShowBezel;
+                });
+                this.triggerWatchHaptic(false);
+              })
+
+            Button(this.duoControlsExpanded ? '收起' : `${Math.round(this.duoHingeAngle)}°`)
+              .height(28)
+              .fontSize(11)
+              .fontColor('#D4D8E4')
+              .backgroundColor(this.duoControlsExpanded ? '#2C3240' : '#00000000')
+              .borderRadius(999)
+              .padding({ left: 9, right: 9 })
+              .onClick(() => {
+                animateTo({ duration: 200, curve: Curve.EaseOut }, () => {
+                  this.duoControlsExpanded = !this.duoControlsExpanded;
+                });
+                this.triggerWatchHaptic(false);
+              })
+          }
+          .alignItems(VerticalAlign.Center)
+        }
+        .padding({ left: 6, right: 6, top: this.duoControlsExpanded ? 8 : 5, bottom: 5 })
+        .width(this.duoControlsExpanded ? Math.min(360, this.duoContainerWidthVp - 24) : undefined)
+        .borderRadius(999)
+        .backgroundColor('#CC181B24')
+        .border({ width: 0.75, color: '#2EFFFFFF' })
+        .shadow({ radius: 22, color: '#80000000', offsetX: 0, offsetY: 8 })
+        .margin({ bottom: 26 })
+      }
+      .width('100%')
+      .height('100%')
+      .alignItems(HorizontalAlign.Center)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#08090D')
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      const w = Number(newArea.width);
+      const h = Number(newArea.height);
+      if (w > 0 && h > 0) {
+        this.duoContainerWidthVp = w;
+        this.duoContainerHeightVp = h;
+      }
+    })
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+  }
+
   build() {
     if (this.isWatchMode) {
       this.watchCaseView()
+    } else if (this.isDuoMode && this.duoHostClass !== 'native-wide-fold') {
+      this.duoCaseView()
     } else {
       Stack({ alignContent: Alignment.Center }) {
         this.simulatorSurface()

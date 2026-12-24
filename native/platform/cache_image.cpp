@@ -1245,7 +1245,12 @@ std::string hm_prepare_cache_dynamic_data(HmCacheImage &image)
     if (hm_sim_resolve_host_path(image.sysroot, cachePath, resolvedHostPath)) {
         physicalPath = std::move(resolvedHostPath);
     }
-    if (lstat(physicalPath.c_str(), &info) || !S_ISREG(info.st_mode)) return "cache-backing-file-missing";
+    if (lstat(physicalPath.c_str(), &info) || !S_ISREG(info.st_mode)) {
+        const std::string packFallback = std::string(image.sysroot) + "/cache-data.pack";
+        if (lstat(packFallback.c_str(), &info) || !S_ISREG(info.st_mode)) {
+            return "cache-backing-file-missing";
+        }
+    }
     image.cacheFileDevice = static_cast<uint32_t>(info.st_dev);
     image.cacheFileInode = info.st_ino;
     if (!image.cacheFileDevice || !static_cast<uint32_t>(image.cacheFileInode)) return "cache-file-id-unrepresentable";

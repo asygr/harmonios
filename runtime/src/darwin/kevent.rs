@@ -1793,12 +1793,11 @@ fn dispatch_changes(
                 threads::id(process),
             )?;
             if let Some(waiter) = waiter {
-                workloop_sync::wait_with_deadline(
+                workloop_sync::wait(
                     &waiter,
                     &process.stopping,
                     process.wait_leave,
                     process.wait_enter,
-                    Some(std::time::Duration::from_millis(1000)),
                 )?;
             }
             Ok(())
@@ -1820,6 +1819,15 @@ fn dispatch_changes(
             };
             match error {
                 Some(70) if note.fflags & 0x100 != 0 => {
+                    if workloop
+                        && (note.fflags & NOTE_WL_COMMANDS_MASK) == NOTE_WL_SYNC_WAKE
+                        && frame.arguments[0] != note.ident
+                    {
+                        process
+                            .workqueue
+                            .sync
+                            .wake_existing((frame.arguments[0], note.ident));
+                    }
                     if std::env::var_os("HM_TRACE_WL").is_some()
                         && (note.fflags & NOTE_WL_COMMANDS_MASK) == NOTE_WL_SYNC_WAKE
                     {

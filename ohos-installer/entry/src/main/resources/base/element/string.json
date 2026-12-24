@@ -1,7 +1,7 @@
 {
   "string": [
     { "name": "module_desc", "value": "Harmonios On-Device Installer" },
-    { "name": "InstallerAbility_desc", "value": "Install Harmonios runtime and iOS IPA packages on-device" },
+    { "name": "InstallerAbility_desc", "value": "Install Harmonios runtime and IPA packages on-device" },
     { "name": "InstallerAbility_label", "value": "Harmonios" },
 
     { "name": "common_cancel", "value": "Cancel" },
@@ -49,7 +49,7 @@
     { "name": "toast_sign_first", "value": "Please complete signing setup first" },
     { "name": "toast_incoming_connect_first", "value": "Task received. Please connect local wireless debugging first." },
     { "name": "toast_incoming_sign_first", "value": "Task received. Please sign in to your Huawei Developer account first." },
-    { "name": "toast_incoming_ipsw_first", "value": "Package received. Please import an iOS firmware first to install the runtime environment." },
+    { "name": "toast_incoming_ipsw_first", "value": "Package received. Please import a system firmware first to install the runtime environment." },
     { "name": "toast_incoming_installing", "value": "Package received, installing..." },
     { "name": "toast_job_busy", "value": "Another task is currently running. Please try again later." },
     { "name": "toast_job_done", "value": "Task completed" },
@@ -57,7 +57,7 @@
     { "name": "toast_cancel_failed", "value": "Cancel failed: %s" },
     { "name": "toast_hdc_addr_invalid", "value": "Enter a full wireless debugging IP:port (e.g. 127.0.0.1:37269)" },
     { "name": "toast_hdc_connected", "value": "Connected: %s" },
-    { "name": "toast_ipsw_url_copied", "value": "Copied iOS 27 IPSW download link" },
+    { "name": "toast_ipsw_url_copied", "value": "Copied IPSW download link" },
     { "name": "toast_copy_failed", "value": "Copy failed: %s" },
     { "name": "toast_open_browser_failed", "value": "Unable to open browser: %s" },
     { "name": "toast_import_ipsw_started", "value": "Building and installing runtime, simulator, and system apps..." },
@@ -103,7 +103,7 @@
 
     { "name": "log_desc_connected", "value": "Harmonios diagnostic logs (%1$d lines · %2$s)" },
     { "name": "log_desc_local", "value": "Installer local logs (HDC offline · %1$d lines · %2$s)" },
-    { "name": "picker_filter_ios_pkg", "value": "iOS Packages|.ipa,.tipa,.app,.deb" },
+    { "name": "picker_filter_ios_pkg", "value": "System Packages|.ipa,.tipa,.app,.deb" },
     { "name": "picker_filter_sileo_deb", "value": "Sileo Package|.deb" },
 
     { "name": "queue_status_copying", "value": "Reading package..." },
@@ -131,7 +131,7 @@
     { "name": "signing_summary_missing_files", "value": "Signing credential files missing. Please regenerate or import." },
 
     { "name": "rootfs_hint_applications", "value": "System apps" },
-    { "name": "rootfs_hint_system", "value": "Core iOS system directory" },
+    { "name": "rootfs_hint_system", "value": "Core system directory" },
     { "name": "rootfs_hint_system_library", "value": "System libraries & resources" },
     { "name": "rootfs_hint_fonts", "value": "System fonts" },
     { "name": "rootfs_hint_core_services", "value": "Core services & SpringBoard" },
@@ -152,7 +152,7 @@
     { "name": "rootfs_hint_bin", "value": "Base system commands" },
 
     { "name": "dialog_factory_reset_title", "value": "Factory Reset" },
-    { "name": "dialog_factory_reset_msg", "value": "This will erase iOS user data, installed user apps, preferences, and caches (imported firmware and shared cache are preserved). Harmonios will re-initialize on next launch. Continue?" },
+    { "name": "dialog_factory_reset_msg", "value": "This will erase user data, installed user apps, preferences, and caches (imported firmware and shared cache are preserved). Harmonios will re-initialize on next launch. Continue?" },
     { "name": "dialog_sileo_title", "value": "Enable Sileo & Rootless Bootstrap?" },
     { "name": "dialog_sileo_msg_existing", "value": "Re-enables the existing /var/jb Rootless jailbreak environment and syncs LaunchDaemons (previously removed packages will not be restored). Tweak injection stays off by default and must be enabled separately." },
     { "name": "dialog_sileo_msg_fresh", "value": "For learning and research only. Sileo and the Procursus Rootless bootstrap are not bundled: enabling this downloads ~23 MB from upstream (apt.procurs.us and github.com/Sileo), verifies SHA-256, deploys to /var/jb, and builds/signs Sileo.app.\n\nOnly install packages from trusted repositories. Disabling keeps installed packages and icons in /var/jb." },
@@ -199,7 +199,7 @@
     { "name": "check_templates_missing", "value": "Missing some components" },
 
     { "name": "wizard_sign_title", "value": "Sign In to Developer Account" },
-    { "name": "wizard_sign_desc", "value": "Sign in with your Huawei Developer account to auto-generate a local signing certificate for the runtime and iOS apps." },
+    { "name": "wizard_sign_desc", "value": "Sign in with your Huawei Developer account to auto-generate a local signing certificate for the runtime and apps." },
     { "name": "check_cert_title", "value": "Signing Certificate" },
     { "name": "check_huawei_account_title", "value": "Huawei Account" },
     { "name": "huawei_account_verified", "value": "%s (Verified · 180 days)" },
@@ -208,9 +208,9 @@
     { "name": "btn_sign_in_huawei", "value": "Sign In with Huawei Account" },
 
     { "name": "wizard_firmware_title", "value": "Install Full Runtime Environment" },
-    { "name": "wizard_firmware_desc", "value": "Select an iOS 27 firmware (.ipsw) to deploy the shared cache, simulator, and all system apps in one step." },
+    { "name": "wizard_firmware_desc", "value": "Select a system firmware (.ipsw) to deploy the shared cache, simulator, and all system apps in one step." },
     { "name": "cache_update_title", "value": "Shared Cache Update Required" },
-    { "name": "cache_update_desc", "value": "An older shared cache was detected. Select an iOS 27 firmware (.ipsw) to quickly rebuild it." },
+    { "name": "cache_update_desc", "value": "An older shared cache was detected. Select a system firmware (.ipsw) to quickly rebuild it." },
     { "name": "cache_update_btn", "value": "Select .ipsw to Update Shared Cache (ioscache)" },
 
     { "name": "update_banner_title", "value": "New Runtime Available" },
@@ -267,7 +267,7 @@
     { "name": "comp_rootfs_desc", "value": "Pick only directories to rebuild and skip the rest for faster updates" },
     { "name": "comp_rootfs_btn", "value": "Select RootFS Directories to Rebuild…" },
 
-    { "name": "ipsw_section_title", "value": "iOS Firmware (.ipsw)" },
+    { "name": "ipsw_section_title", "value": "System Firmware (.ipsw)" },
     { "name": "ipsw_file_size_hint", "value": "%s · ~11.2 GB" },
     { "name": "ipsw_btn_download", "value": "Download" },
     { "name": "ipsw_btn_copy_link", "value": "Copy Link" },
@@ -292,7 +292,7 @@
     { "name": "settings_export_logs_busy", "value": "Collecting diagnostic logs..." },
     { "name": "settings_export_logs_btn", "value": "Export & Share Recent Logs (.log)" },
     { "name": "settings_section_danger", "value": "Danger Zone" },
-    { "name": "settings_danger_desc", "value": "Erases iOS user data, installed user apps, preferences, and caches (preserves imported firmware and shared cache)." },
+    { "name": "settings_danger_desc", "value": "Erases user data, installed user apps, preferences, and caches (preserves imported firmware and shared cache)." },
     { "name": "settings_factory_reset_btn", "value": "Factory Reset" },
 
     { "name": "features_section_title", "value": "Performance & Features" },

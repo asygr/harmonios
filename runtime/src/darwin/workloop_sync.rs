@@ -30,6 +30,24 @@ impl State {
         self.0.try_lock().map(|g| g.len()).unwrap_or(0)
     }
 
+    /// Wake an already-registered sync waiter without creating a new entry.
+    /// Used when `NOTE_WL_SYNC_WAKE` hits `ESTALE` under `NOTE_WL_IGNORE_ESTALE`:
+    /// because our transport does not mirror XNU's `dq_state` owner graph,
+    /// skipping the wake outright can leave a waiter parked forever; waking an
+    /// existing waiter makes `libdispatch` safely re-check `dq_state`.
+    pub(super) fn wake_existing(&self, key: Key) {
+        let note = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some(note) = note {
+            note.status.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
+            note.condition.notify_all();
+        }
+    }
+
     pub(super) fn change(
         &self,
         key: Key,

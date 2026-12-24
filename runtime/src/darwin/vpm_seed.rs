@@ -832,7 +832,7 @@ fn seed_control_center(var_dir: &Path) {
                             })
                         })
                 });
-                !all_degraded_control_stubs && has_core_cc_modules && !has_broken_focus
+                !all_degraded_control_stubs && has_core_cc_modules && !has_broken_focus && page0.len() >= 10
             });
 
     if page0_is_healthy {
@@ -926,6 +926,48 @@ fn seed_control_center(var_dir: &Path) {
             "com.apple.mediaremote.controlcenter.audio",
             "smallTall",
         ),
+        make_cc_module(
+            "CC010007-0000-4000-8000-000000000007",
+            "CC010007-0000-4000-8000-000000000107",
+            "com.apple.springboard",
+            "com.apple.control-center.FlashlightModule",
+            "small",
+        ),
+        make_cc_module(
+            "CC010008-0000-4000-8000-000000000008",
+            "CC010008-0000-4000-8000-000000000108",
+            "com.apple.springboard",
+            "com.apple.mobiletimer.controlcenter.timer",
+            "small",
+        ),
+        make_cc_module(
+            "CC010009-0000-4000-8000-000000000009",
+            "CC010009-0000-4000-8000-000000000109",
+            "com.apple.springboard",
+            "com.apple.control-center.CalculatorModule",
+            "small",
+        ),
+        make_cc_module(
+            "CC010010-0000-4000-8000-000000000010",
+            "CC010010-0000-4000-8000-000000000110",
+            "com.apple.springboard",
+            "com.apple.control-center.CameraModule",
+            "small",
+        ),
+        make_cc_module(
+            "CC010011-0000-4000-8000-000000000011",
+            "CC010011-0000-4000-8000-000000000111",
+            "com.apple.springboard",
+            "com.apple.control-center.LowPowerModule",
+            "small",
+        ),
+        make_cc_module(
+            "CC010012-0000-4000-8000-000000000012",
+            "CC010012-0000-4000-8000-000000000112",
+            "com.apple.springboard",
+            "com.apple.control-center.AppearanceModule",
+            "small",
+        ),
     ]);
     let page1 = plist::Value::Array(vec![make_cc_module(
         "7CC4F71D-BE1F-47DB-BF41-3B39A6888A04",
@@ -1008,30 +1050,100 @@ fn seed_control_center(var_dir: &Path) {
 pub fn seed_simulator_boot_preferences(ios_root: &Path) {
     let var_dir = ios_root.join("private/var");
     crate::darwin::sysctl::load_identity_from_ios_root(ios_root);
-    // Ensure partial/extracted sysroots still provide BackBoard's HID event
-    // processor configuration so `backboardd-exec` can complete boot without
-    // aborting on missing `/System/Library/BackBoard/EventProcessorConfiguration.plist`.
+    // Ensure partial/extracted sysroots provide BackBoard's full HID event
+    // processor configuration (including `BKHIDDirectTouchEventProcessor` in
+    // `ProcessorChains.Digitizer`). An empty `ProcessorChains` causes
+    // `backboardd` to route all touch events through `BKHIDDefaultEventProcessor`
+    // without hit-testing (`contextID == 0`), causing UIKit to drop every touch.
     let bb_cfg = ios_root.join("System/Library/BackBoard/EventProcessorConfiguration.plist");
-    if !bb_cfg.exists() {
+    let bb_cfg_has_digitizer = plist::Value::from_file(&bb_cfg)
+        .ok()
+        .and_then(|v| v.as_dictionary().cloned())
+        .and_then(|d| d.get("ProcessorChains").and_then(|c| c.as_dictionary()).cloned())
+        .is_some_and(|chains| {
+            chains
+                .get("Digitizer")
+                .and_then(|d| d.as_array())
+                .is_some_and(|arr| !arr.is_empty())
+        });
+    if !bb_cfg_has_digitizer {
         if let Some(parent) = bb_cfg.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let s = |v: &str| plist::Value::String(v.into());
+        let mut chains = plist::Dictionary::new();
+        chains.insert("Accelerometer".into(), plist::Value::Array(vec![s("BKAccelerometerInterface")]));
+        chains.insert(
+            "Biometric".into(),
+            plist::Value::Array(vec![s("BKHumanPresenceHIDEventProcessor"), s("BKHIDBiometricEventProcessor")]),
+        );
+        chains.insert("Button".into(), plist::Value::Array(vec![s("BKHIDGameControllerEventProcessor")]));
+        chains.insert(
+            "Digitizer".into(),
+            plist::Value::Array(vec![
+                s("BKHIDDirectTouchEventProcessor"),
+                s("BKHIDMousePointerEventProcessor"),
+                s("BKHIDNullEventProcessor"),
+            ]),
+        );
+        chains.insert("GameController".into(), plist::Value::Array(vec![s("BKHIDGameControllerEventProcessor")]));
+        chains.insert("GenericGesture".into(), plist::Value::Array(vec![s("BKHIDGenericGestureEventProcessor")]));
+        chains.insert(
+            "Keyboard".into(),
+            plist::Value::Array(vec![
+                s("BKHIDEventRecognizerEngine"),
+                s("BKKeyboardHIDEventProcessor"),
+                s("BKSmartCoverHIDEventProcessor"),
+                s("BKButtonHIDEventProcessor"),
+            ]),
+        );
+        chains.insert("NavigationSwipe".into(), plist::Value::Array(vec![s("BKHIDNavigationSwipeEventProcessor")]));
+        chains.insert(
+            "Pointer".into(),
+            plist::Value::Array(vec![s("BKHIDMousePointerEventProcessor"), s("BKHIDPointerEventProcessor")]),
+        );
+        chains.insert("Proximity".into(), plist::Value::Array(vec![s("BKHIDProximityEventProcessor")]));
+        chains.insert("Scale".into(), plist::Value::Array(vec![s("BKHIDMousePointerEventProcessor")]));
+        chains.insert(
+            "Scroll".into(),
+            plist::Value::Array(vec![s("BKHIDMousePointerEventProcessor"), s("BKHIDScrollEventProcessor")]),
+        );
+        chains.insert(
+            "TouchSensitiveButton".into(),
+            plist::Value::Array(vec![s("BKHIDTouchSensitiveButtonEventProcessor")]),
+        );
+        chains.insert("Unicode".into(), plist::Value::Array(vec![s("BKKeyboardHIDEventProcessor")]));
+        chains.insert(
+            "VendorDefined".into(),
+            plist::Value::Array(vec![s("BKHIDEventRecognizerEngine"), s("BKHIDVendorDefinedEventProcessor")]),
+        );
         let mut dict = plist::Dictionary::new();
         dict.insert(
             "CreationOrder".into(),
             plist::Value::Array(vec![
-                plist::Value::String("BKHIDDefaultEventProcessor".into()),
-                plist::Value::String("BKHIDNullEventProcessor".into()),
+                s("BKHIDDefaultEventProcessor"),
+                s("BKHIDNullEventProcessor"),
+                s("BKHIDEventRecognizerEngine"),
+                s("BKSmartCoverHIDEventProcessor"),
+                s("BKKeyboardHIDEventProcessor"),
+                s("BKHumanPresenceHIDEventProcessor"),
+                s("BKButtonHIDEventProcessor"),
+                s("BKHIDNavigationSwipeEventProcessor"),
+                s("BKHIDDirectTouchEventProcessor"),
+                s("BKHIDGameControllerEventProcessor"),
+                s("BKHIDVendorDefinedEventProcessor"),
+                s("BKHIDPointerEventProcessor"),
+                s("BKHIDScrollEventProcessor"),
+                s("BKHIDGenericGestureEventProcessor"),
+                s("BKHIDBiometricEventProcessor"),
+                s("BKHIDMousePointerEventProcessor"),
+                s("BKAccelerometerInterface"),
+                s("BKHIDProximityEventProcessor"),
+                s("BKHIDTouchSensitiveButtonEventProcessor"),
             ]),
         );
-        dict.insert(
-            "DefaultProcessor".into(),
-            plist::Value::String("BKHIDDefaultEventProcessor".into()),
-        );
-        dict.insert(
-            "ProcessorChains".into(),
-            plist::Value::Dictionary(plist::Dictionary::new()),
-        );
+        dict.insert("DefaultProcessor".into(), s("BKHIDDefaultEventProcessor"));
+        dict.insert("ProcessorChains".into(), plist::Value::Dictionary(chains));
         let _ = plist::Value::Dictionary(dict).to_file_xml(&bb_cfg);
     }
     // Clear transient scene/snapshot state left dirty across force-stops so
@@ -1493,7 +1605,7 @@ pub fn seed_simulator_boot_preferences(ios_root: &Path) {
         "{}x{}@{}x:{}:",
         dm.render_width, dm.render_height, dm.display_scale, dm.effective_ppi
     );
-    let expected_mode = format!("{}{}:sub{}_v6\n", display_key, machine, subtype);
+    let expected_mode = format!("{}{}:sub{}_v7\n", display_key, machine, subtype);
     let mg_mode_stamp = var_dir.join(".mg_cache_mode_v1");
     let prev_mode = std::fs::read_to_string(&mg_mode_stamp).unwrap_or_default();
 

@@ -60,9 +60,12 @@ import {
   formatIpswOsName,
   formatIpswSize,
   formatIpswTitle,
+  getFallbackFirmwares,
   IPSW_DEVICE_PRESETS,
   IpswDevicePreset,
-  IpswFirmwareItem
+  IpswFirmwareItem,
+  resolveIpswDeviceId,
+  resolvePreferredFirmware
 } from '../model/IpswCatalog';
 import {
   addVmInstance,
@@ -140,6 +143,7 @@ struct Index {
   @State exportingLogs: boolean = false;
   @State featuresSaving: boolean = false;
   @State devicePickerVisible: boolean = false;
+  private navStack: NavPathStack = new NavPathStack();
   @State deviceCategoryFilter: 'all' | DeviceCategory = 'all';
   @State hostScreenW: number = 1272;
   @State hostScreenH: number = 2860;
@@ -288,6 +292,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.navStack.size() > 0) {
+      this.navStack.pop();
+      return true;
+    }
     if (this.taskSheetVisible) {
       this.taskSheetVisible = false;
       return true;
@@ -907,21 +915,15 @@ struct Index {
   }
 
   private openIpswPicker(): void {
+    this.syncIpswSelectionForVm(this.activeVm());
     this.ipswPickerVisible = true;
     this.loadIpswCatalog(this.ipswDeviceId, false);
   }
 
   private async loadIpswCatalog(deviceId: string, forceRefresh: boolean): Promise<void> {
     this.ipswDeviceId = deviceId;
-    if (deviceId === 'Watch7,1') {
-      this.ipswList = FALLBACK_WATCH_FIRMWARES;
-      this.ipswFromNetwork = false;
-    } else if (deviceId === 'iPhone14,8') {
-      this.ipswList = FALLBACK_IPSW_FIRMWARES;
-      this.ipswFromNetwork = false;
-    } else {
-      this.ipswList = [];
-    }
+    this.ipswList = getFallbackFirmwares(deviceId);
+    this.ipswFromNetwork = false;
     this.ipswLoading = this.ipswList.length === 0;
     this.ipswError = '';
     try {
@@ -948,6 +950,7 @@ struct Index {
   private selectIpswFirmware(item: IpswFirmwareItem): void {
     this.selectedIpsw = item;
     this.ipswPickerVisible = false;
+    ipswDownloader.syncCompletedForFirmware(item.url, item.filesize);
   }
 
   private persistVmRegistry(next: VmRegistry): void {
@@ -1010,17 +1013,15 @@ struct Index {
   }
 
   private syncIpswSelectionForVm(vm: VmInstance): void {
-    const targetDevice = vm.osType === 'watch'
-      ? 'Watch7,1'
-      : (vm.osType === 'ipados' ? 'iPad14,1' : 'iPhone14,8');
+    const targetDevice = resolveIpswDeviceId(vm.osType, vm.deviceModel);
     this.ipswDeviceId = targetDevice;
-    if (vm.osType === 'watch' && !this.selectedIpsw.identifier.startsWith('Watch')) {
-      const matched = FALLBACK_WATCH_FIRMWARES.find((f) => f.buildId === vm.ipswBuild);
-      this.selectedIpsw = matched ?? FALLBACK_WATCH_FIRMWARES[0];
-    } else if (vm.osType === 'ios' && !this.selectedIpsw.identifier.startsWith('iPhone')) {
-      const matched = FALLBACK_IPSW_FIRMWARES.find((f) => f.buildId === vm.ipswBuild);
-      this.selectedIpsw = matched ?? DEFAULT_IPSW_FIRMWARE;
+    if (this.selectedIpsw.identifier !== targetDevice) {
+      const preferred = resolvePreferredFirmware(targetDevice, vm.ipswBuild);
+      if (preferred) {
+        this.selectedIpsw = preferred;
+      }
     }
+    ipswDownloader.syncCompletedForFirmware(this.selectedIpsw.url, this.selectedIpsw.filesize);
   }
 
   private onSelectVm(vm: VmInstance): void {
@@ -1054,25 +1055,24 @@ struct Index {
   }
 
   private onCreateVm(): void {
-    let model = this.newVmModel;
-    if (this.newVmOsType === 'watch' && !model.startsWith('Watch')) {
-      model = 'Watch7,1';
-    } else if (this.newVmOsType === 'ipados' && !model.startsWith('iPad')) {
-      model = 'iPad16,1';
-    } else if (this.newVmOsType === 'ios' && !model.startsWith('iPhone')) {
-      model = DEFAULT_DEVICE_MODEL;
-    }
-    const isWatch = this.newVmOsType === 'watch';
+    const modelOptions = this.newVmModelOptions();
+    const model = modelOptions.some((p) => p.model === this.newVmModel)
+      ? this.newVmModel
+      : (modelOptions[0]?.model ?? DEFAULT_DEVICE_MODEL);
+    const targetDevice = resolveIpswDeviceId(this.newVmOsType, model);
+    const preferred = resolvePreferredFirmware(targetDevice);
     const next = addVmInstance(
       this.vmRegistry,
       this.newVmName,
       this.newVmOsType,
       model,
-      isWatch ? '27.2' : this.selectedIpsw.version,
-      isWatch ? '24S118' : this.selectedIpsw.buildId
+      preferred ? preferred.version : this.selectedIpsw.version,
+      preferred ? preferred.buildId : this.selectedIpsw.buildId
     );
     this.persistVmRegistry(next);
-    this.syncActiveVmToEngine(getActiveVm(next));
+    const createdVm = getActiveVm(next);
+    this.syncIpswSelectionForVm(createdVm);
+    this.syncActiveVmToEngine(createdVm);
     this.newVmName = '';
     this.vmCreateMode = false;
     this.showToast('已创建独立模拟器并切换为当前选中');
@@ -1083,12 +1083,9 @@ struct Index {
     this.syncActiveVmToEngine(vm);
     this.vmManagerVisible = false;
     this.activeTab = 1;
-    const targetDevice = vm.osType === 'watch'
-      ? 'Watch7,1'
-      : (vm.osType === 'ipados' ? 'iPad14,1' : 'iPhone14,8');
-    this.ipswDeviceId = targetDevice;
+    this.syncIpswSelectionForVm(vm);
     this.ipswPickerVisible = true;
-    this.loadIpswCatalog(targetDevice, false);
+    this.loadIpswCatalog(this.ipswDeviceId, false);
   }
 
   private async onLaunchVm(vm: VmInstance): Promise<void> {
@@ -1779,7 +1776,8 @@ struct Index {
     }
   }
 
-  private displayTagLabel(tag: 'island' | 'notch' | 'home' | 'pad' | 'watch'): Resource | string {
+  private displayTagLabel(tag: 'island' | 'notch' | 'home' | 'pad' | 'watch' | 'duo'): Resource | string {
+    if (tag === 'duo') return '折叠双屏 · 灵动岛';
     if (tag === 'island') return $r('app.string.features_device_tag_island');
     if (tag === 'notch') return $r('app.string.features_device_tag_notch');
     if (tag === 'home') return $r('app.string.features_device_tag_home');
@@ -4179,10 +4177,29 @@ struct Index {
             dlSnap: this.dlSnap,
             installEnabled: this.snapshot !== undefined && this.snapshot.device.connected &&
               this.snapshot.signingReady && !this.snapshot.job.running,
+            isInstalled: this.isActiveVmInstalled(),
             onPause: () => ipswDownloader.pause(),
             onResume: () => { ipswDownloader.resume().catch(() => {}); },
             onCancel: () => { ipswDownloader.cancel().catch(() => {}); },
-            onInstall: () => this.onInstallDownloadedIpsw()
+            onInstall: () => this.onInstallDownloadedIpsw(),
+            onDelete: () => {
+              this.getUIContext().showAlertDialog({
+                title: '删除已下载固件',
+                message: `确定删除 ${this.dlSnap.fileName} 吗？删除后不会影响已安装的模拟器。`,
+                primaryButton: {
+                  value: '取消',
+                  action: () => {}
+                },
+                secondaryButton: {
+                  value: '删除',
+                  fontColor: '#DC2626',
+                  action: () => {
+                    ipswDownloader.deleteCompleted();
+                    this.showToast('已删除固件文件');
+                  }
+                }
+              });
+            }
           })
         } else {
           IpswDownloadStartControls({
@@ -4549,6 +4566,50 @@ struct Index {
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
+
+            Divider().color($r('app.color.border_subtle'))
+
+            Row({ space: 12 }) {
+              Column() {
+                SymbolGlyph($r('sys.symbol.lock_open'))
+                  .fontSize(17)
+                  .fontColor(['#D97706'])
+              }
+              .width(32)
+              .height(32)
+              .borderRadius(9)
+              .backgroundColor('#1AD97706')
+              .justifyContent(FlexAlign.Center)
+
+              Text('越狱环境')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .layoutWeight(1)
+
+              Text(
+                this.snapshot.jailbreak?.sileoEnabled
+                  ? $r('app.string.jb_status_enabled')
+                  : (this.snapshot.jailbreak?.bootstrapInstalled
+                    ? $r('app.string.jb_status_installed')
+                    : $r('app.string.jb_status_disabled'))
+              )
+                .fontSize(12.5)
+                .fontColor(
+                  this.snapshot.jailbreak?.sileoEnabled
+                    ? $r('app.color.status_success')
+                    : $r('app.color.text_secondary')
+                )
+
+              SymbolGlyph($r('sys.symbol.chevron_right'))
+                .fontSize(14)
+                .fontColor([$r('app.color.text_secondary')])
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            .onClick(() => {
+              this.navStack.pushPathByName('jailbreak', null);
+            })
           }
         }
         .width('100%')
@@ -4558,6 +4619,64 @@ struct Index {
       }
       .width('100%')
     }
+  }
+
+  @Builder
+  private subpageMap(name: string) {
+    if (name === 'jailbreak') {
+      this.jailbreakSubpage()
+    }
+  }
+
+  @Builder
+  private jailbreakSubpage() {
+    NavDestination() {
+      Column({ space: 0 }) {
+        // Native-style second-level top bar with top-left back button
+        Row({ space: 8 }) {
+          Button({ type: ButtonType.Circle, stateEffect: true }) {
+            SymbolGlyph($r('sys.symbol.chevron_backward'))
+              .fontSize(20)
+              .fontColor([$r('app.color.text_primary')])
+          }
+          .width(38)
+          .height(38)
+          .backgroundColor($r('app.color.inset_background'))
+          .onClick(() => {
+            this.navStack.pop();
+          })
+
+          Text($r('app.string.jb_section_title'))
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .height(56)
+        .padding({ left: 16, right: 16 })
+        .alignItems(VerticalAlign.Center)
+
+        Scroll() {
+          Column({ space: 12 }) {
+            this.jailbreakCard()
+          }
+          .width('100%')
+          .constraintSize({ maxWidth: 960 })
+          .padding({ left: 16, right: 16, top: 8, bottom: Math.max(32, this.safeBottom + 20) })
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .scrollBar(BarState.Off)
+        .align(Alignment.Top)
+      }
+      .width('100%')
+      .height('100%')
+      .padding({ top: Math.max(8, this.safeTop) })
+      .backgroundColor($r('app.color.page_background'))
+    }
+    .hideTitleBar(true)
+    .backgroundColor($r('app.color.page_background'))
   }
 
   @Builder
@@ -4647,9 +4766,7 @@ struct Index {
       .width('100%')
 
       TextInput({
-        placeholder: this.newVmOsType === 'watch'
-          ? '实例名称（如：Apple Watch S9）'
-          : (this.newVmOsType === 'ipados' ? '实例名称（如：iPad mini）' : '实例名称（如：主力手机 / 测试机）'),
+        placeholder: `实例名称（默认：${findDevicePreset(this.newVmModel).name}）`,
         text: this.newVmName
       })
         .height(42)
@@ -4956,9 +5073,6 @@ struct Index {
         this.ipswImportCard()
       }
       this.featuresCard()
-      if (!this.isActiveVmWatch()) {
-        this.jailbreakCard()
-      }
       this.componentGridCard()
       if (this.isActiveVmInstalled()) {
         this.ipswImportCard()
@@ -5516,10 +5630,11 @@ struct Index {
   }
 
   build() {
-    if (this.isSplitLayout()) {
-      this.splitMainLayout()
-    } else {
-    Stack({ alignContent: Alignment.TopStart }) {
+    Navigation(this.navStack) {
+      if (this.isSplitLayout()) {
+        this.splitMainLayout()
+      } else {
+        Stack({ alignContent: Alignment.TopStart }) {
       // Layer 1: Full-bleed Scrollable Canvas (scrolls cleanly behind frosted top & bottom bars)
       Scroll() {
         Column({ space: 14 }) {
@@ -5755,6 +5870,14 @@ struct Index {
         }
       }
     })
+      }
     }
+    .mode(NavigationMode.Stack)
+    .hideTitleBar(true)
+    .hideToolBar(true)
+    .navDestination(this.subpageMap)
+    .width('100%')
+    .height('100%')
+    .backgroundColor($r('app.color.page_background'))
   }
 }

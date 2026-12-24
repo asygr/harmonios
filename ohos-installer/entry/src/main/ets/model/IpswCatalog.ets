@@ -87,6 +87,12 @@ export const IPSW_DEVICE_PRESETS: IpswDevicePreset[] = [
     archNote: 'arm64e · Cryptex1'
   },
   {
+    identifier: 'iPhone19,4',
+    label: 'iPhone Duo',
+    rangeHint: 'iOS 27.1 – 27.3.1',
+    archNote: 'arm64e · 折叠双屏'
+  },
+  {
     identifier: 'iPhone12,1',
     label: 'iPhone 11',
     rangeHint: 'iOS 13.0 – 27.x',
@@ -120,6 +126,39 @@ export const FALLBACK_IPSW_FIRMWARES: IpswFirmwareItem[] = [
     signed: true,
     releaseDate: '',
     verified: true
+  },
+  {
+    identifier: 'iPhone19,4',
+    deviceName: 'iPhone Duo',
+    version: '27.3',
+    buildId: '24C69',
+    filesize: 14397793469,
+    url: 'https://updates.cdn-apple.com/2026FallFCS/93115af1-9373-4350-9831-bb3913739d1a/iPhone19,4_27.3_24C69_Restore.ipsw',
+    signed: true,
+    releaseDate: '',
+    verified: false
+  },
+  {
+    identifier: 'iPhone19,4',
+    deviceName: 'iPhone Duo',
+    version: '27.3.1',
+    buildId: '24C101',
+    filesize: 14257948877,
+    url: 'https://updates.cdn-apple.com/2026FallFCS/846e696e-ebd5-4bd7-8099-b33c9361b3a7/iPhone19,4_27.3.1_24C101_Restore.ipsw',
+    signed: true,
+    releaseDate: '',
+    verified: false
+  },
+  {
+    identifier: 'iPhone19,4',
+    deviceName: 'iPhone Duo',
+    version: '27.1',
+    buildId: '24A94425',
+    filesize: 12724731538,
+    url: 'https://updates.cdn-apple.com/2026FallFCS/3f41a447-d8a6-48ae-83ae-056a64f57fd4/iPhone19,4_27.1_24A94425_Restore.ipsw',
+    signed: false,
+    releaseDate: '2026-10-21',
+    verified: false
   },
   {
     identifier: 'iPhone14,8',
@@ -282,6 +321,41 @@ export const FALLBACK_WATCH_FIRMWARES: IpswFirmwareItem[] = [
 
 export const DEFAULT_IPSW_FIRMWARE: IpswFirmwareItem = FALLBACK_IPSW_FIRMWARES[0]; // iOS 27.3 (24C69)
 export const DEFAULT_WATCH_FIRMWARE: IpswFirmwareItem = FALLBACK_WATCH_FIRMWARES[0]; // watchOS 27.2 (24S118)
+
+function ipswPrefixForOs(osType: string): string {
+  return osType === 'watch' ? 'Watch' : (osType === 'ipados' ? 'iPad' : 'iPhone');
+}
+
+export function resolveIpswDeviceId(osType: string, deviceModel: string): string {
+  const trimmed = deviceModel.trim();
+  if (trimmed.length > 0 && IPSW_DEVICE_PRESETS.some((p) => p.identifier === trimmed)) {
+    return trimmed;
+  }
+  const prefix = ipswPrefixForOs(osType);
+  const fallback = IPSW_DEVICE_PRESETS.find((p) => p.identifier.startsWith(prefix));
+  return fallback ? fallback.identifier : IPSW_DEVICE_PRESETS[0].identifier;
+}
+
+export function getFallbackFirmwares(deviceId: string): IpswFirmwareItem[] {
+  if (deviceId.startsWith('Watch')) {
+    return FALLBACK_WATCH_FIRMWARES;
+  }
+  return FALLBACK_IPSW_FIRMWARES.filter((f) => f.identifier === deviceId);
+}
+
+export function resolvePreferredFirmware(deviceId: string, preferredBuild?: string): IpswFirmwareItem | undefined {
+  const list = getFallbackFirmwares(deviceId);
+  if (list.length === 0) {
+    return undefined;
+  }
+  if (preferredBuild && preferredBuild.length > 0) {
+    const exact = list.find((f) => f.buildId === preferredBuild);
+    if (exact) {
+      return exact;
+    }
+  }
+  return list.find((f) => f.signed) ?? list[0];
+}
 
 const catalogCache: Map<string, IpswFirmwareItem[]> = new Map();
 

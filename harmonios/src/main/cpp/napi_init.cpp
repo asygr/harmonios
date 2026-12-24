@@ -24,6 +24,11 @@ void hm_gles_detach_surface(uint64_t handle);
 char *hm_scan_ios_root_apps(const char *ios_root, const char *icon_cache_dir);
 int32_t hm_start_ios_app_bridge_server(const char *ios_root, const char *icon_cache_dir);
 void hm_ios_apps_free_str(char *ptr);
+__attribute__((weak)) void hm_iokit_set_duo_hinge(float angle_deg, uint32_t posture);
+__attribute__((weak)) void hm_iokit_set_duo_crease(float x, float y, float w, float h);
+__attribute__((weak)) void hm_iokit_set_display_geometry(
+    uint32_t width_px, uint32_t height_px, uint32_t ppi, uint32_t hz);
+__attribute__((weak)) void hm_sysctl_set_device_model_override(const char *model);
 }
 #include <hilog/log.h>
 #include <memory>
@@ -1466,6 +1471,132 @@ napi_value DispatchIosSimulatorScroll(napi_env env, napi_callback_info info)
     return result;
 }
 
+using HmIokitSetDuoHingeFn = void (*)(float angleDeg, uint32_t posture);
+using HmIokitSetDuoCreaseFn = void (*)(float x, float y, float w, float h);
+using HmIokitSetDisplayGeometryFn = void (*)(
+    uint32_t widthPx, uint32_t heightPx, uint32_t ppi, uint32_t hz);
+using HmSysctlSetDeviceModelOverrideFn = void (*)(const char *model);
+
+HmSysctlSetDeviceModelOverrideFn ResolveDeviceModelOverrideFn()
+{
+    static HmSysctlSetDeviceModelOverrideFn fn = hm_sysctl_set_device_model_override
+        ? &hm_sysctl_set_device_model_override
+        : reinterpret_cast<HmSysctlSetDeviceModelOverrideFn>(
+              dlsym(RTLD_DEFAULT, "hm_sysctl_set_device_model_override"));
+    return fn;
+}
+
+napi_value SetIosSimulatorDeviceModel(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    char buf[128] {};
+    size_t len = 0;
+    if (argc >= 1 && napi_get_value_string_utf8(env, args[0], buf, sizeof(buf), &len) == napi_ok) {
+        if (auto fn = ResolveDeviceModelOverrideFn()) {
+            fn(buf);
+        }
+    }
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+HmIokitSetDuoHingeFn ResolveDuoHingeFn()
+{
+    static HmIokitSetDuoHingeFn fn = hm_iokit_set_duo_hinge
+        ? &hm_iokit_set_duo_hinge
+        : reinterpret_cast<HmIokitSetDuoHingeFn>(dlsym(RTLD_DEFAULT, "hm_iokit_set_duo_hinge"));
+    return fn;
+}
+
+HmIokitSetDuoCreaseFn ResolveDuoCreaseFn()
+{
+    static HmIokitSetDuoCreaseFn fn = hm_iokit_set_duo_crease
+        ? &hm_iokit_set_duo_crease
+        : reinterpret_cast<HmIokitSetDuoCreaseFn>(dlsym(RTLD_DEFAULT, "hm_iokit_set_duo_crease"));
+    return fn;
+}
+
+HmIokitSetDisplayGeometryFn ResolveDisplayGeometryFn()
+{
+    static HmIokitSetDisplayGeometryFn fn = hm_iokit_set_display_geometry
+        ? &hm_iokit_set_display_geometry
+        : reinterpret_cast<HmIokitSetDisplayGeometryFn>(
+            dlsym(RTLD_DEFAULT, "hm_iokit_set_display_geometry"));
+    return fn;
+}
+
+napi_value DispatchIosSimulatorHinge(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value args[2] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    double angleDegD = 0.0;
+    uint32_t posture = 0;
+    if (argc < 2 ||
+        napi_get_value_double(env, args[0], &angleDegD) != napi_ok ||
+        !std::isfinite(angleDegD) ||
+        napi_get_value_uint32(env, args[1], &posture) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "Expected (angleDeg, posture)");
+        return nullptr;
+    }
+    if (auto fn = ResolveDuoHingeFn()) {
+        fn(static_cast<float>(angleDegD), posture);
+    }
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+napi_value SetIosSimulatorCreaseRegion(napi_env env, napi_callback_info info)
+{
+    size_t argc = 4;
+    napi_value args[4] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    double xD = 0.0, yD = 0.0, wD = 0.0, hD = 0.0;
+    if (argc < 4 ||
+        napi_get_value_double(env, args[0], &xD) != napi_ok ||
+        napi_get_value_double(env, args[1], &yD) != napi_ok ||
+        napi_get_value_double(env, args[2], &wD) != napi_ok ||
+        napi_get_value_double(env, args[3], &hD) != napi_ok ||
+        !std::isfinite(xD) || !std::isfinite(yD) ||
+        !std::isfinite(wD) || !std::isfinite(hD)) {
+        napi_throw_type_error(env, nullptr, "Expected (x, y, w, h)");
+        return nullptr;
+    }
+    if (auto fn = ResolveDuoCreaseFn()) {
+        fn(static_cast<float>(xD), static_cast<float>(yD),
+           static_cast<float>(wD), static_cast<float>(hD));
+    }
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+napi_value SetIosSimulatorDisplayGeometry(napi_env env, napi_callback_info info)
+{
+    size_t argc = 4;
+    napi_value args[4] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint32_t widthPx = 0, heightPx = 0, ppi = 0, hz = 0;
+    if (argc < 4 ||
+        napi_get_value_uint32(env, args[0], &widthPx) != napi_ok ||
+        napi_get_value_uint32(env, args[1], &heightPx) != napi_ok ||
+        napi_get_value_uint32(env, args[2], &ppi) != napi_ok ||
+        napi_get_value_uint32(env, args[3], &hz) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "Expected (widthPx, heightPx, ppi, hz)");
+        return nullptr;
+    }
+    if (auto fn = ResolveDisplayGeometryFn()) {
+        fn(widthPx, heightPx, ppi, hz);
+    }
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
 napi_value DispatchIosSimulatorOrientation(napi_env env, napi_callback_info info)
 {
     size_t argc = 2;
@@ -1949,6 +2080,10 @@ napi_value Init(napi_env env, napi_value exports)
         {"dispatchIosSimulatorTouch",nullptr,DispatchIosSimulatorTouch,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorButton",nullptr,DispatchIosSimulatorButton,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorScroll",nullptr,DispatchIosSimulatorScroll,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"dispatchIosSimulatorHinge",nullptr,DispatchIosSimulatorHinge,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorCreaseRegion",nullptr,SetIosSimulatorCreaseRegion,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorDisplayGeometry",nullptr,SetIosSimulatorDisplayGeometry,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorDeviceModel",nullptr,SetIosSimulatorDeviceModel,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorOrientation",nullptr,DispatchIosSimulatorOrientation,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorMotion",nullptr,DispatchIosSimulatorMotion,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getIosSimulatorStatus",nullptr,GetIosSimulatorStatus,nullptr,nullptr,nullptr,napi_default,nullptr},

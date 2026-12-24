@@ -1666,7 +1666,7 @@ impl OhosInstallerEngine {
             udid,
             &bundle,
             false,
-            Duration::from_secs(300),
+            Duration::from_secs(600),
             &self.huawei_cancel,
             |url| {
                 if let Ok(mut guard) = pending_url.lock() {
@@ -5307,7 +5307,7 @@ impl OhosInstallerEngine {
             resolved_uuid = crate::ios_root_apps::deterministic_bundle_uuid(&resolved_bid);
         }
         if resolved_mod.is_empty() && resolved_uuid.is_empty() {
-            return Err("仅支持卸载用户安装的 iOS 应用".into());
+            return Err("仅支持卸载用户安装的应用".into());
         }
 
         let bundle = self.target_bundle();

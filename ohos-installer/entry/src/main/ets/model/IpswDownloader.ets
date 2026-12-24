@@ -269,9 +269,9 @@ export class IpswDownloader {
         this.snap.statusText = `正在将旧固件 ${name} 迁移到手机下载目录...`;
         this.emit();
         try {
-          fs.moveFileSync(src, dst, 0);
+          await fs.moveFile(src, dst, 0);
         } catch (_) {
-          // Cross-filesystem move (EXDEV): stream copy asynchronously then delete private copy.
+          // Cross-filesystem move (EXDEV): copy asynchronously without blocking UI thread.
           await fs.copyFile(src, dst, 0);
           const dstStat = fs.statSync(dst);
           if (dstStat.size === srcStat.size) {
@@ -291,7 +291,6 @@ export class IpswDownloader {
       try {
         if (fs.accessSync(this.publicDownloadDir)) {
           fs.listFileSync(this.publicDownloadDir);
-          await this.migrateLegacyPrivateDownloads(this.publicDownloadDir);
           return this.publicDownloadDir;
         }
       } catch (_) {
@@ -309,7 +308,6 @@ export class IpswDownloader {
           this.publicDownloadDir = resolved;
           safeWriteText(this.getDownloadDirPrefPath(), resolved);
           hilog.info(DL_DOMAIN, DL_TAG, 'Using public Download dir: %{public}s', resolved);
-          await this.migrateLegacyPrivateDownloads(resolved);
           return resolved;
         }
       }
@@ -435,6 +433,94 @@ export class IpswDownloader {
     if (this.listener) {
       this.listener(this.getSnapshot());
     }
+  }
+
+  public deleteCompleted(): void {
+    if (this.finalPath) {
+      safeUnlink(this.finalPath);
+    }
+    if (this.partPath) {
+      safeUnlink(this.partPath);
+    }
+    if (this.statePath) {
+      safeUnlink(this.statePath);
+    }
+    this.chunks = [];
+    this.finalPath = '';
+    this.partPath = '';
+    this.statePath = '';
+    this.snap = {
+      phase: 'idle',
+      url: '',
+      fileName: '',
+      localPath: '',
+      totalBytes: 0,
+      downloadedBytes: 0,
+      progress: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: -1,
+      connections: this.snap.connections || 4,
+      activeConnections: 0,
+      statusText: '',
+      error: '',
+      verified: false,
+      bgActive: false
+    };
+    this.emit();
+  }
+
+  public syncCompletedForFirmware(url: string, expectedSize: number): boolean {
+    if (!this.context || !url) return false;
+    if (this.snap.phase === 'downloading' || this.snap.phase === 'probing' || this.snap.phase === 'verifying') {
+      return false;
+    }
+    if (this.snap.phase === 'paused' && this.snap.url === url) {
+      return false;
+    }
+    if (this.snap.phase === 'completed' && this.snap.url === url && this.snap.localPath.length > 0) {
+      return true;
+    }
+    const fileName = extractFileName(url);
+    const dirs: string[] = [];
+    if (this.publicDownloadDir) {
+      dirs.push(this.publicDownloadDir);
+    }
+    const fallback = this.getFallbackPrivateDownloadDir();
+    if (fallback && fallback !== this.publicDownloadDir) {
+      dirs.push(fallback);
+    }
+    for (let d = 0; d < dirs.length; d++) {
+      const dir = dirs[d];
+      if (!dir) continue;
+      const candidate = `${dir}/${fileName}`;
+      try {
+        if (!fs.accessSync(candidate)) continue;
+        const st = fs.statSync(candidate);
+        if (st.size <= 22 || (expectedSize > 0 && st.size !== expectedSize)) continue;
+        this.pathsFor(fileName, dir);
+        this.chunks = [];
+        this.snap = {
+          phase: 'completed',
+          url: url,
+          fileName: fileName,
+          localPath: candidate,
+          totalBytes: st.size,
+          downloadedBytes: st.size,
+          progress: 100,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+          connections: this.snap.connections || 4,
+          activeConnections: 0,
+          statusText: '下载完成且校验通过！可直接点击安装',
+          error: '',
+          verified: true,
+          bgActive: false
+        };
+        this.emit();
+        return true;
+      } catch (_) {}
+    }
+    return false;
   }
 
   public async start(url: string, expectedSize: number, connections: number): Promise<void> {

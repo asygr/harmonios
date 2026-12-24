@@ -568,6 +568,16 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             errno = savedErrno;
             return;
         }
+        if (isInstrFetchFault && context) {
+            const auto &st = static_cast<const ucontext_t *>(context)->uc_mcontext;
+            const uintptr_t gBase = reinterpret_cast<uintptr_t>(activeGuest->base);
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "ExecFault miss sig=%{public}d code=%{public}d off=0x%{public}llx pc=0x%{public}llx gBase=0x%{public}llx",
+                number, info->si_code,
+                static_cast<unsigned long long>(gBase ? (st.pc - gBase) : st.pc),
+                static_cast<unsigned long long>(st.pc),
+                static_cast<unsigned long long>(gBase));
+        }
         errno = savedErrno;
     }
     if (isInstrFetchFault && activeProbe && activeGuest && info && context) {
@@ -617,6 +627,18 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     if (number == SIGILL && context && activeGuest && (static_cast<ucontext_t *>(context)->uc_mcontext.pc & 3) == 0) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
         const uint32_t insn = *reinterpret_cast<const uint32_t *>(state.pc);
+        {
+            static std::atomic<uint64_t> sSigillTotal{0};
+            const uint64_t c = sSigillTotal.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (c % 250000ULL == 1ULL) {
+                const uint64_t off = (guestBegin && state.pc >= guestBegin)
+                    ? (state.pc - guestBegin) : 0;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "SIGILL_HOT n=%{public}llu off=0x%{public}llx pc=0x%{public}llx insn=0x%{public}08x",
+                    (unsigned long long)c,
+                    (unsigned long long)off, (unsigned long long)state.pc, insn);
+            }
+        }
         bool handled = false;
         if ((insn & 0xfffffc00U) == 0xd71f0800U || (insn & 0xfffffc00U) == 0xd71f0c00U) {
             // braa / brab xN, xM
@@ -642,8 +664,8 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             state.regs[30] = state.pc + 4;
             state.pc = target;
             handled = true;
-        } else if (insn == 0xd65f0bffU || insn == 0xd65f0fffU) {
-            // retaa / retab
+        } else if ((insn & 0xfffffbe0U) == 0xd65f0be0U) {
+            // retaa / retab / retaasppcr / retabsppcr
             state.pc = hm_pac_strip_instruction(state.regs[30]);
             handled = true;
         } else if ((insn & 0xfffff000U) == 0xdac10000U || (insn & 0xfffff000U) == 0xdac12000U) {
@@ -661,6 +683,139 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             // pacga xD, xN, xM
             const uint32_t rd = insn & 31U;
             if (rd < 31U) state.regs[rd] = 0;
+            state.pc += 4;
+            handled = true;
+        } else if ((insn & 0x7ff00000U) == 0x11c00000U) {
+            // ARMv8.9 FEAT_CSSC: SMAX / UMAX / SMIN / UMIN (immediate)
+            // 0x11c00000 = SMAX (#simm8), 0x11c40000 = UMAX (#uimm8)
+            // 0x11c80000 = SMIN (#simm8), 0x11cc0000 = UMIN (#uimm8)
+            const bool sf = (insn >> 31) != 0;
+            const uint32_t op = (insn >> 18) & 3U;
+            const uint32_t imm8 = (insn >> 10) & 0xffU;
+            const uint32_t rn = (insn >> 5) & 31U;
+            const uint32_t rd = insn & 31U;
+            const uint64_t a = (rn == 31U) ? 0ULL : state.regs[rn];
+            uint64_t res = 0;
+            if (sf) {
+                if (op == 0U || op == 2U) {
+                    const int64_t sa = static_cast<int64_t>(a);
+                    const int64_t sb = static_cast<int64_t>(static_cast<int8_t>(imm8));
+                    res = (op == 0U) ? ((sa > sb) ? a : static_cast<uint64_t>(sb))
+                                     : ((sa < sb) ? a : static_cast<uint64_t>(sb));
+                } else {
+                    const uint64_t ub = static_cast<uint64_t>(imm8);
+                    res = (op == 1U) ? ((a > ub) ? a : ub) : ((a < ub) ? a : ub);
+                }
+            } else {
+                const uint32_t a32 = static_cast<uint32_t>(a);
+                if (op == 0U || op == 2U) {
+                    const int32_t sa = static_cast<int32_t>(a32);
+                    const int32_t sb = static_cast<int32_t>(static_cast<int8_t>(imm8));
+                    res = (op == 0U) ? ((sa > sb) ? static_cast<uint64_t>(a32) : static_cast<uint64_t>(static_cast<uint32_t>(sb)))
+                                     : ((sa < sb) ? static_cast<uint64_t>(a32) : static_cast<uint64_t>(static_cast<uint32_t>(sb)));
+                } else {
+                    const uint32_t ub = imm8;
+                    res = (op == 1U) ? static_cast<uint64_t>((a32 > ub) ? a32 : ub)
+                                     : static_cast<uint64_t>((a32 < ub) ? a32 : ub);
+                }
+            }
+            if (rd < 31U) state.regs[rd] = res;
+            state.pc += 4;
+            handled = true;
+        } else if ((insn & 0x7fe0f000U) == 0x1ac06000U) {
+            // ARMv8.9 FEAT_CSSC: SMAX / UMAX / SMIN / UMIN (register)
+            // 0x6000 = SMAX, 0x6400 = UMAX, 0x6800 = SMIN, 0x6c00 = UMIN
+            const bool sf = (insn >> 31) != 0;
+            const uint32_t op = (insn >> 10) & 3U;
+            const uint32_t rm = (insn >> 16) & 31U;
+            const uint32_t rn = (insn >> 5) & 31U;
+            const uint32_t rd = insn & 31U;
+            const uint64_t a = (rn == 31U) ? 0ULL : state.regs[rn];
+            const uint64_t b = (rm == 31U) ? 0ULL : state.regs[rm];
+            uint64_t res = 0;
+            if (sf) {
+                if (op == 0U) res = (static_cast<int64_t>(a) > static_cast<int64_t>(b)) ? a : b;
+                else if (op == 1U) res = (a > b) ? a : b;
+                else if (op == 2U) res = (static_cast<int64_t>(a) < static_cast<int64_t>(b)) ? a : b;
+                else res = (a < b) ? a : b;
+            } else {
+                const uint32_t a32 = static_cast<uint32_t>(a);
+                const uint32_t b32 = static_cast<uint32_t>(b);
+                if (op == 0U) res = (static_cast<int32_t>(a32) > static_cast<int32_t>(b32)) ? a32 : b32;
+                else if (op == 1U) res = (a32 > b32) ? a32 : b32;
+                else if (op == 2U) res = (static_cast<int32_t>(a32) < static_cast<int32_t>(b32)) ? a32 : b32;
+                else res = (a32 < b32) ? a32 : b32;
+            }
+            if (rd < 31U) state.regs[rd] = res;
+            state.pc += 4;
+            handled = true;
+        } else if ((insn & 0x7ffffc00U) == 0x5ac01800U || (insn & 0x7ffffc00U) == 0x5ac01c00U ||
+                   (insn & 0x7ffffc00U) == 0x5ac02000U) {
+            // ARMv8.9 FEAT_CSSC: CTZ (0x1800), CNT (0x1c00), ABS (0x2000)
+            const bool sf = (insn >> 31) != 0;
+            const uint32_t sub = (insn >> 10) & 0x3fU;
+            const uint32_t rn = (insn >> 5) & 31U;
+            const uint32_t rd = insn & 31U;
+            const uint64_t a = (rn == 31U) ? 0ULL : state.regs[rn];
+            uint64_t res = 0;
+            if (sub == 0x06U) {
+                // CTZ
+                res = sf ? static_cast<uint64_t>(a ? __builtin_ctzll(a) : 64)
+                         : static_cast<uint64_t>(static_cast<uint32_t>(a) ? __builtin_ctz(static_cast<uint32_t>(a)) : 32);
+            } else if (sub == 0x07U) {
+                // CNT
+                res = sf ? static_cast<uint64_t>(__builtin_popcountll(a))
+                         : static_cast<uint64_t>(__builtin_popcount(static_cast<uint32_t>(a)));
+            } else {
+                // ABS
+                if (sf) {
+                    const int64_t s = static_cast<int64_t>(a);
+                    res = (s < 0) ? (0ULL - a) : a;
+                } else {
+                    const uint32_t a32 = static_cast<uint32_t>(a);
+                    const int32_t s32 = static_cast<int32_t>(a32);
+                    res = (s32 < 0) ? static_cast<uint64_t>(0U - a32) : static_cast<uint64_t>(a32);
+                }
+            }
+            if (rd < 31U) state.regs[rd] = res;
+            state.pc += 4;
+            handled = true;
+        } else if (insn == 0xd50324ffU || insn == 0xdac1a3feU || insn == 0xdac1a7feU ||
+                   insn == 0xdac1bffeU || insn == 0xdac1bbfeU ||
+                   (insn & 0xffe0001fU) == 0xf380001fU || (insn & 0xffe0001fU) == 0xf3a0001fU) {
+            // ARMv9.5 FEAT_PAuth_LR: PACM / PACIASPPC / PACIBSPPC / AUTIASPPC / AUTIBSPPC / PACIBSPPCR-style
+            state.pc += 4;
+            handled = true;
+        } else if ((insn & 0xffe0001fU) == 0x5500001fU || (insn & 0xffe0001fU) == 0x5520001fU) {
+            // ARMv9.5 FEAT_PAuth_LR: RETAASPPC / RETABSPPC
+            state.pc = hm_pac_strip_instruction(state.regs[30]);
+            handled = true;
+        } else if ((insn & 0xffe00000U) == 0x9b600000U) {
+            // ARMv9.5 FEAT_CPA: MADDPT (o0=0) / MSUBPT (o0=1)
+            const bool isSub = ((insn >> 15) & 1U) != 0;
+            const uint32_t rm = (insn >> 16) & 31U;
+            const uint32_t ra = (insn >> 10) & 31U;
+            const uint32_t rn = (insn >> 5) & 31U;
+            const uint32_t rd = insn & 31U;
+            const uint64_t a = (ra == 31U) ? 0ULL : state.regs[ra];
+            const uint64_t n = (rn == 31U) ? 0ULL : state.regs[rn];
+            const uint64_t m = (rm == 31U) ? 0ULL : state.regs[rm];
+            const uint64_t prod = n * m;
+            if (rd < 31U) state.regs[rd] = isSub ? (a - prod) : (a + prod);
+            state.pc += 4;
+            handled = true;
+        } else if ((insn & 0xffe0e000U) == 0x9a002000U || (insn & 0xffe0e000U) == 0xda002000U) {
+            // ARMv9.5 FEAT_CPA: ADDPT / SUBPT
+            const bool isSub = ((insn >> 30) & 1U) != 0;
+            const uint32_t rm = (insn >> 16) & 31U;
+            const uint32_t imm3 = (insn >> 10) & 7U;
+            const uint32_t rn = (insn >> 5) & 31U;
+            const uint32_t rd = insn & 31U;
+            const uint64_t base = (rn == 31U) ? state.sp : state.regs[rn];
+            const uint64_t off = ((rm == 31U) ? 0ULL : state.regs[rm]) << imm3;
+            const uint64_t res = isSub ? (base - off) : (base + off);
+            if (rd == 31U) state.sp = res;
+            else state.regs[rd] = res;
             state.pc += 4;
             handled = true;
         } else if ((insn & 0xff200400U) == 0xf8200400U) {

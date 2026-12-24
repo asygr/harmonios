@@ -108,7 +108,8 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
       params['vmOsType'] !== undefined ||
       params['vmRootDir'] !== undefined ||
       params['vmCacheModule'] !== undefined ||
-      params['vmSystmModule'] !== undefined;
+      params['vmSystmModule'] !== undefined ||
+      params['vmDeviceModel'] !== undefined;
     if (!hasVmParam) {
       return;
     }
@@ -116,17 +117,22 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
     const rootDir = params['vmRootDir'] !== undefined ? String(params['vmRootDir']) : '';
     const cacheModule = params['vmCacheModule'] !== undefined ? String(params['vmCacheModule']) : '';
     const systmModule = params['vmSystmModule'] !== undefined ? String(params['vmSystmModule']) : '';
+    const deviceModel = params['vmDeviceModel'] !== undefined ? String(params['vmDeviceModel']).trim() : '';
     try {
       const appFilesDir = this.context.getApplicationContext().filesDir;
       if (!fs.accessSync(appFilesDir)) {
         fs.mkdirSync(appFilesDir, true);
       }
-      const payload = JSON.stringify({
-        osType: osType,
-        rootDir: rootDir,
-        cacheModule: cacheModule,
-        systmModule: systmModule
-      });
+      const record: Record<string, Object> = {
+        'osType': osType,
+        'rootDir': rootDir,
+        'cacheModule': cacheModule,
+        'systmModule': systmModule
+      };
+      if (deviceModel.length > 0) {
+        record['deviceModel'] = deviceModel;
+      }
+      const payload = JSON.stringify(record);
       const file = fs.openSync(
         `${appFilesDir}/active_vm.json`,
         fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY

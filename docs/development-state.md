@@ -1,3 +1,154 @@
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **`v1001394`–`v1001396` 三大突破：冷启动减半（`88.5s → 40.5s`）、`BKHIDDirectTouchEventProcessor` 打通真机触控、真双分辨率热展开（`1398×2034 ↔ 1902×1338`）**
+
+- **已部署验证（`10.0.0.140:37269` `MRT-AL10`，`hmruntime payloadSha256=b8bf0fc896c25485`）**：
+  1. **开机耗时减半（`88.5s → 40.5s–43.6s`，节省 ~45s）**：
+     - 真机反汇编 `IOMobileFramebuffer.framework + 0x64fc`（`getDisplayListNumber` + `iomfb_populate_all_display_infos_block_invoke`），证实其同时统计 `IODeviceTree:/arm-io` 下 `device_type = "display-subsystem"`（`disp0`、`dispsec`）与 `"ext-display-subsystem"`（`dispext0`），因 `dispsec` 与 `dispext0` 无 `IOMobileFramebufferShim` 子节点导致 `backboardd` 与 `SpringBoard` 各超时阻塞 25s（合计 50s）。
+     - 在 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 新增 `prune_unbacked_display_subsystems`，实测 `BOOT_READY` 从 `85.7s` 稳定降至 **`40.5s–43.6s`**（`elapsedMs=40553` / `41511` / `43617`），且在 [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 恢复 `com.apple.chronod` 预启动避免 `ChronoServices + 0x3ee80` 阻塞，并屏蔽无固件时的 `bluetoothd` 5 次 SIGSEGV 崩溃循环。
+  2. **打通全系统触控管道（`BKHIDDirectTouchEventProcessor`）**：
+     - 定位到 commit `223acb9` 在 [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) 中写入了空 `ProcessorChains` 的 `EventProcessorConfiguration.plist`，导致 `backboardd` 从未实例化 `BKHIDDirectTouchEventProcessor`，所有触控落入 `BKHIDDefaultEventProcessor`（`contextID == 0`）。
+     - 升级自动补全完整 `EventProcessorConfiguration.plist`（含 `Digitizer -> [BKHIDDirectTouchEventProcessor, BKHIDMousePointerEventProcessor, BKHIDNullEventProcessor]`、`Keyboard`、`Scroll`、`Accelerometer` 等）后：
+       - `SpringBoard` 中 `+[UIWindow _windowWithContextId:0x3f825578]` 命中真实 `UIWindow`，`-[UIWindow sendEvent:]` 与 `-[UITouch setPhase:]`（`0→2→3`）正常触发。
+       - **`Preferences` 真机触控实测通过**：成功上下滚动列表、点击进入「显示与亮度」（[prefs_live6.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/prefs_live6.jpeg)，可见 iPhone Duo 专属「左边缘内移」选项）并点击进入「夜览」（[home_after_swipe.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/home_after_swipe.jpeg)）。
+  3. **真双分辨率热展开（`闭合 1398×2034 ↔ 展开 1902×1338` 无拉伸）+ 左侧转轴动画**：
+     - 在 [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) `set_display_geometry` 中检测 `iPhone Duo` 外屏/内屏切换，自动清理 `MobileGestalt` 缓存并防抖 250ms 后依次热重启 `backboardd` 与 `SpringBoard`；在 [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 将 3D 翻页锚点设为左侧铰链（`centerX: '0%'`）。
+     - 真机点击「展开」实测自动切换至 `1902×1338`（`951×669 pt @2x`，底部横向 Dock，无拉伸：[v1396_unfolded.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/v1396_unfolded.jpeg)）。
+- **待继续收尾**：
+  - 修复 `SpringBoard` 主屏顶层透明窗口 `SBWindowSceneAuxiliaryContentWindow` 拦截主屏滑动/图标点击的问题（以及偶发 `configd` ↔ `wifid` 启动竞态死锁）。
+  - 打通原生状态栏 Wi-Fi 图标（经 `SBWiFiManager` → `wifid` → `systemstatusd`，保持 `status_bar.rs` 删除）、修复控制中心竖排方向锁定常亮、优化主屏左右滑动 FPS 并清理临时诊断日志。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **`UIKitCore` 反汇编直接锁定触控根因：`+[UIWindow _windowWithContextId:]` 返回 `nil`**
+
+- **从真机 `MRT-AL10` 提取并反汇编证据**：
+  - 拉取 `sysroot-hmc_9096/cache-info.json`（`UIKitCore` 偏好基址 `0x1846f0000`）与 `/usr/sbin/wifid`（`3.1 MB`）；在 `Preferences (pid=110)` 上用 `probe dump` 直接读出 `UIKitCore` 调用链机器码并用 `otool -tV` 反汇编。
+  - 证实 `0x2e05764d34` 调用 `-[UIApplication _handleHIDEvent:]` 属于日志 `"Found no UIEvent, so dispatching backing event of type directly"`（`0x2e075f854d`）的回退分支。
+  - 反汇编 `0x2e05764b54..0x2e05764e48` 与窗口查找辅助函数 `0x2e05764268`：
+    - `0x2e05764278` 调用 `BKSHIDEventGetBaseAttributes(event)` → `0x2e05764284` 读 `[attrs contextID]` → `0x2e057642a0` 调用 `+[UIWindow _windowWithContextId:contextID]`。
+    - 真机实测 `probe trace 110 "+[UIWindow _windowWithContextId:]"` 命中 `2` 次且返回值均为 **`0x0`（`nil`）**，导致 `0x2e05c477bc` 返回空 `UIEvent` 并落入 `_handleHIDEvent:` 丢弃分支。
+  - **同时确认 `wifid` 二进制不包含 `STWifiStatusDomain` 符号**：原生状态栏 Wi-Fi 图标由 `SpringBoard` 的 `SBWiFiManager` 经 `MobileWiFi.framework` 查询 `wifid` 后上报 `systemstatusd`。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **`v1001390` 证实全系统（`SpringBoard` + `Preferences`）均在 `-[UIApplication _handleHIDEvent:]` 早退**
+
+- **已部署验证（`10.0.0.140:37269` `MRT-AL10`）**：
+  - `hmruntime payloadSha256=393d9108b4da7f84`（`v1001390`），外屏与展开态均实测出图：[duo_1390_open.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/duo_1390_open.jpeg)（`wm size`: `Physical 2853x2007` / `Render 1902x1338` / `Logical 951x669 (@2x)`）、[duo_1390_prefs_now.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/duo_1390_prefs_now.jpeg)（`open com.apple.Preferences` 成功拉起 `pid=110`）。
+  - **跨进程触控实测证据**：
+    - `SpringBoard (pid=25)`：`-[UIApplication _handleHIDEvent:]` 每次点击命中 `2` 次（`-> 0xb`），`isIgnoringInteractionEvents=0`、`blockInteractionEventsCount=0`；`_enqueueHIDEvent:` / `_touchesEvent` / `sendEvent:` 均为 `0`。
+    - `Preferences (pid=110)`：**完全一致**——`-[UIApplication _handleHIDEvent:]` 命中 `2` 次（`-> 0xb`），回溯低偏移与 `SpringBoard` 完全相同（`...d38 <- ...0b0 <- ...ec0`）；`_touchesEvent` / `sendEvent:` 均为 `0`。
+    - `AssistiveTouch (pid=34)` 圆点点击亦无视觉响应。
+    - `monotonic_now_ns()` 与 `mach_absolute_time` 已核对同源（`CLOCK_MONOTONIC` + `ns * 3 / 125` 24MHz）。
+    - 下一步直接聚焦反汇编/检查 `UIKitCore` `-[UIApplication _handleHIDEvent:]` 在返回 `0xb` 前的分支条件，以及 `backboardd` `IOHIDEvent` 上下文（`contextID` / `displayUUID`）。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **`v1001389` 证实 HID 触控已到达 `SpringBoard _handleHIDEvent:` 与 `SimWifiReport` / `wifid` 实时轮询**
+
+- **真机部署验证（`10.0.0.140:37269` `MRT-AL10`）**：
+  - `hmruntime payloadSha256=fff1a4182eaef9ca`（`BOOT_READY firstBoot=0 elapsedMs=88869 flags=0x1`），[duo_1389_home.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/duo_1389_home.jpeg) 呈现真实外屏布局（右侧 `14:27` + 环形电池 + 4 图标竖向 Dock）。
+  - **触控链路精确定位**：
+    - `SimHidTouchDeliver: owner_pid=43 notify_port=0x7807 node_id=0x10000033a queue_ready=true phase=0/2 x=0.167 y=0.167 mask=0x3`。
+    - **`probe trace 25 "-[UIApplication _handleHIDEvent:]"` 每次 `input tap` 精确命中 2 次（Down + Up，参数 `0xb` = `kIOHIDEventTypeDigitizer`）**，证明 `IOSharedDataQueue` → `backboardd (pid=43)` → `SpringBoard (pid=25)` IPC 全链路已打通。
+    - `-[UIApplication _enqueueHIDEvent:]`、`-[UITouchesEvent _setHIDEvent:]`、`-[UIWindow sendEvent:]`、`-[UIApplication sendEvent:]` 均 `0` 命中，说明事件在 `SpringBoard` 的 `_handleHIDEvent:` 内部被提前丢弃/未进入 UIEvent 队列。
+  - **Wi-Fi 底层链路精确定位**：
+    - `SimWifiReport: powered=true assoc=true rssi=-47 freq=5745 speed=866 sec=3 ssid=Cinnamoroll_5G`（ArkTS 已正常透传）。
+    - `wifid (pid=64)` 已正常调用 `SIOCGA80211` `GET type=12/96/97/4/103`（均 `Ok(())`，每 ~6s 轮询 `type=103 CURRENT_NETWORK`），仅 `type=574` 返回 `Err(Enotsup)`；`configd (pid=31)` 仅在 `wifid` 启动窗口期打印两次 `com.apple.private.corewifi-xpc` `SimXpcWait >=3s`。
+  - **本地待重编修复**：
+    - [wifi_control.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/wifi_control.rs#L401-L407)：`set_kev_filter` 支持 wildcard `vendor == 0` / `kev_class == 0` / `kev_subclass == 0` 补发初始 `EVT_LINK_CHANGED`。
+    - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L263-L283)：`set_display_geometry` 调用 `sync_display_timing`，且 `sync_display_timing` 同步更新 `iPhone Duo` 的 `display-corner-radius`（外屏 `59pt` / 内屏 `55pt`）。
+  - **注意**：`probe methods 25 UIApplication Event` 后批量 `probe rm all` 或 62 个 wildcard `SBHomeScreenViewController` / `SBIconController` hook 会导致进程不稳定，排查时应仅挂 1–2 个精确 selector hook。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **彻底删除 `status_bar.rs` 拦截层、定位 `SpringBoard` 触控未派发与左翻页双屏架构**
+
+- **已删除 `runtime/src/darwin/status_bar.rs`**，并清除 [wifi.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/wifi.rs)、[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)（移除 337 行拦截与调试块）、[xpc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/xpc.rs)（移除 49 行本地 patch）中的全部 `status_bar` 覆写代码；`cargo check --manifest-path runtime/Cargo.toml --lib` 零错误通过。
+- **真机部署验证（`10.0.0.140:37269` `MRT-AL10`）**：
+  - `v1001386`（`hmruntime=64a2eff8e85b7b6d`、`harmonios=2f3052df77a4e523`）：因构建前 `kevent.rs:1796` 再次被外部回退为 `wait_with_deadline(1000ms)`，触发 `backboardd (pid=43)` SIGSEGV。
+  - `v1001387`（`hmruntime=a2971f7343f983f9`）：恢复 `kevent.rs:1796` 后零崩溃，但停在 `spawns=52 liveCount=48`（`wifid` 请求已裁剪的 `com.apple.wifianalyticsd`）。
+  - **`v1001388`（`hmruntime=8bcc15306a2edd63`）**：将 `com.apple.wifianalyticsd` 接入 `NativeServiceKind::Parked`（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L3002-L3005)）后，**无 `status_bar.rs` 下创下最快启动纪录 `BOOT_READY firstBoot=0 elapsedMs=88526 flags=0x1`（`88.5s`）**（[duo_1388_home.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/duo_1388_home.jpeg)）。
+- **左翻页展开动画**：[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 新增 `duoLeftLeafAngleDeg()` 与以中脊 `centerX: '100%'` 为轴的左侧翻页 3D 阴影层（`0° -> -88°`、`180° -> 0°`）。
+- **已用原生 `probe` 证实触控断点**：
+  - `probe trace 25 "-[UIApplication sendEvent:]"` 在 `input tap 0.5 0.5`（`q=(52820,52820)->(53200,53580)`）期间触发 **`0` 次**。
+  - `probe po 25 "[[SBOrientationLockManager sharedInstance] isUserLocked]"` 超时（`SpringBoard` 阻塞在 `mach_msg`/`kevent`）。
+  - 下一步需先打通 **dual-display（`disp0` 外屏 `1398×2034` + `disp1` 内屏 `2853×2007`）** 与 **`backboardd → SpringBoard` HID 事件路由**，再基于原生硬件路径完善 `CommCenter` / `wifid`（`corewifi-xpc`）。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **`v1001385` 修复 `vpm_seed` 显示几何初始化顺序，`.mg_cache_mode_v1` 精确匹配 `1398x2034@3x:460:iPhone19,4:sub2034_v7`**
+
+- **已部署验证（`10.0.0.140:37269` `MRT-AL10`）**：
+  - `hmruntime payloadSha256=5db81365f72cc874`（`harmonios=d6f0f0ea5ffc9aa3`、`hmc_9096=c09baa703754b9f0+59e6f22f619b6a4e`）。
+  - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L3085-L3099)：在 `hm_vpm_prune_uncompiled_launchd_jobs` 之前先调用 `hm_iokit_set_root_and_panel`，真机 `.mg_cache_mode_v1` 已从 `1284x2778@3x:458` 变为精确的 **`1398x2034@3x:460:iPhone19,4:sub2034_v7`**。
+  - `BOOT_READY firstBoot=0 elapsedMs=89017 flags=0x1`（[duo_1385_home.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/duo_1385_home.jpeg)）。
+  - `containermanager` 单测 `3 passed; 0 failed`（新增 `extract_identifier_reads_nested_query_dictionary`，本地已修嵌套 `Query` 字典提取待下次重编上线）、`darwin::wifi::control` `3 passed; 0 failed`、`darwin::pty` `2 passed; 0 failed`、`iokit_sim` `iphone_duo_profile_and_state_guards` / `render_scale_computes` 均通过。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **`v1001384` 消除 `wifid` `com.apple.security.octagon` 10s 卡死、`BOOT_READY` 提速至 `88.8s`**
+
+- **已部署验证（`10.0.0.140:37269` `MRT-AL10`）**：
+  - `hmruntime payloadSha256=486bdac57884e3e3`（`harmonios=d6f0f0ea5ffc9aa3`、`hmc_9096=c09baa703754b9f0+59e6f22f619b6a4e`）。
+  - 将 `com.apple.security.octagon` 接入 `NativeServiceKind::Parked`（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L2990-L2993)）：**`wifid[64]` `SimXpcWait >=3s` 10 秒循环卡死彻底归零**（`log show --last 3m` 中 `0` 条）。
+  - `BOOT_READY firstBoot=0 elapsedMs=88844 flags=0x1`（`@3x` 外屏最快启动记录）；截图 [duo_1384_home3.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/duo_1384_home3.jpeg) 右侧竖向 Dock 正常渲染（`SimFB SwapEnd` `swap=1..2`）。
+- **待跟进**：
+  - 排查 `backboardd` 消费 HID 事件后未路由至 `SpringBoard` 翻页的原因、排查竖排方向锁定按钮常亮原因、验证展开态热切换与 `status_bar` Wi-Fi 图标显示。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **`v1001383` 底层 `Apple80211` Wi-Fi RSSI 透传与 12 模块控制中心已上线**
+
+- **已部署验证（`10.0.0.140:37269` `MRT-AL10`）**：
+  - `harmonios payloadSha256=d6f0f0ea5ffc9aa3`、`hmruntime payloadSha256=40832287d790ddea`、`hmc_9096 payloadSha256=c09baa703754b9f0+59e6f22f619b6a4e`。
+  - **`status_bar.rs` 已按用户要求完全回退上游**，改为从底层硬件链路透传：
+    - [wifi_control.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/wifi_control.rs#L425-L458)：首次收到宿主 Wi-Fi 上报即派发 `EVT_POWER_CHANGED`/`EVT_SSID_CHANGED`/`EVT_BSSID_CHANGED`/`EVT_ASSOC_DONE`/`EVT_LINK_CHANGED`/`KEV_DL_LINK_ON`；信号变化 `>= 3 dBm` 或信号格变化时主动派发 `EVT_LINK_CHANGED`。
+    - [SimulatorHardwareBridge.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/model/SimulatorHardwareBridge.ets#L283-L289)：订阅 HarmonyOS `wifiManager.on('wifiRssiChange', ...)` 实时上报 RSSI。
+  - **控制中心已自动升级**：`ControlsIconState.plist` 从 `2540 B`（6 模块）自动升级为 `3015 B`（12 模块：[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs#L835-L968)，含手电筒、计时器、计算器、相机、低电量模式、深色模式）。
+  - `BOOT_READY firstBoot=0 elapsedMs=97065 flags=0x1`（[duo_1383_r2.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/duo_1383_r2.jpeg)）。
+  - 单测：`darwin::wifi::control::tests` **`3 passed; 0 failed`**。
+- **待跟进**：
+  - 验证真机状态栏 Wi-Fi 图标显示（取决于 `wifid` 通过 `com.apple.security.octagon` 后上报 `systemstatusd`）、排查竖排方向锁定按钮常亮原因（需在沙盒内读取 `com.apple.springboard.plist` 键值）、测优左右滑动 FPS 与 `闭合` ↔ `展开` 热切换。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **真机成功启动进入真实 Duo 主屏布局（右侧竖向 Dock + 右侧状态栏 + 精确 `466×678 pt @3x`）**（`MRT-AL10` `v1001381`）
+
+- **已真机验证（`10.0.0.140:37269` `MRT-AL10`）**：
+  - `hmruntime payloadSha256=8bae277253a34b8d`、`harmonios payloadSha256=579ca6370dcd525c`、`hmc_9096 payloadSha256=c09baa703754b9f0+59e6f22f619b6a4e`。
+  - **`BOOT_READY firstBoot=0 elapsedMs=97473 frames=0 flags=0x1`**，启动遮罩自动消失。
+  - `wm size` 精确匹配：`Physical size: 1398x2034` / `Render size: 1398x2034` / `Logical size: 466x678 (@3x)`（Host `surface=553x805`，1:1 比例对齐）。
+  - 截图证据 `duo_1381_home.jpeg`：真实 **iPhone Duo** 外屏布局 — **右侧竖向 Dock**（电话/Safari/信息/音乐）、**右侧状态栏**（`12:24` 时钟 + 圆环），与 3D 折叠机身壳（左侧 `8pt` 铰链圆角、右侧 `59pt` 外圆角）严丝合缝。
+- **两项核心根因修复**：
+  1. **`lsd` 数据库路径错位与残缺库**：`HarmoniosData/DaemonContainers/default/Library/Caches/` 下为 11:21 残留的 `4.6 MB` 不完整 `.csstore`，将 `InternalDaemon/CD2E3B12-.../Library/Caches/` 下的 `11.3 MB` `com.apple.LaunchServices-35651616-v2.csstore.known_good`（及 `SystemDataOnly-...` `11.2 MB`）复制过去后立即突破 `lsd` 阻塞并 `BOOT_READY`。
+  2. **修复 `iPhone19,4` 被误降为 `@2x`（`699×1017 pt`）及遮罩不消失**：
+     - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)：`iPhone19,4` 外屏保持原生 `@3x`（`1398×2034`，`466×678 pt`），内屏按 `2/3` 缩放（`1902×1338 @2x`，精确 `951×669 pt` 逻辑尺寸且像素成本降至 44%）；同步 `artwork-scale-factor` 与 `display-corner-radius`（外屏 `59pt` / 内屏 `55pt`）的 scale 字节。
+     - [DuoHostBridge.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/model/DuoHostBridge.ets) & [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：直板机默认从外屏 `闭合`（`DUO_POSTURE_FOLDED`）启动；`sbReady` 时同步置 `firstFramePresented = true` 移除启动遮罩。
+     - [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)：`.mg_cache_mode_v1` 升至 `_v7` 失效旧 `@2x` 缓存标记。
+     - [kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs)：确认并恢复 `1796` 行为无 deadline `workloop_sync::wait(...)`。
+- **单测验证**：`iphone_duo_profile_and_state_guards`、`render_scale_computes_balanced_1080p_and_performance_tiers_and_updates_iomfb` 均通过。
+- **已验证并修正的细节（`v1001382`，`hmruntime=f654e1edd5005f84`）**：
+  - `BOOT_READY firstBoot=0 elapsedMs=90537 flags=0x1`（较 `v1001381` 快 `7s`）。
+  - `backboardd` `SimFB SwapEnd` 实时刷新（`04:40:19.752`–`04:40:21.795` 连续 8 帧，`swap=1..8`，`44–59ms/帧` ≈ `~17–22fps` 全原生 `1398×2034 @3x`），且时钟持续更新至 `12:47`（[duo_1382_home.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/duo_1382_home.jpeg)）。
+  - **已证实 `IOSharedDataQueue` 触控队列正常映射并被 `backboardd` 实时消费**：
+    - `tap (0.500, 0.500) q=(0,0)->(380,760)`
+    - `tap (0.500, 0.500) q=(11020,11020)->(11400,11780)`
+    - `tap (0.500, 0.500) q=(11780,11780)->(12160,12540)`
+    说明触控未触发翻页的断点在 **`backboardd` 消费之后**（`BKSHIDEventDeliveryManager` / 坐标/显示绑定或 `SpringBoard` hitTest），而非队列未映射。
+  - 已上线 [pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs#L3295-L3301) 中 `wm size` 逻辑分辨率修复与 `input tap` 队列状态回显（[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs#L6148-L6159)）。
+- **待跟进**：
+  1. 排查 `backboardd` 消费 HID 事件后未路由至 `SpringBoard` 翻页的原因（`BKSHIDEventDeliveryManager` / display `senderID` / hitTest），打通后再实测 `60fps` 滑动帧率。
+  2. `闭合` ↔ `展开` 切换当前会更新 `wm size` 为 `2853×2007`（`1902×1338 @2x`），但尚未向 `backboardd`/`SpringBoard` 发送热插拔/显示模式切换事件（展开态画面暂时为外屏竖版拉伸）。
+  3. 从代码侧修复 `containermanagerd` `default` 容器映射与 `vpm_seed` 初始化顺序，清理临时诊断。
+
+### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **`SIGILL_HOT` 降 >127×、`installd`/`backboardd` 全打通，仅剩 `lsd` `CoreServices` `sys=375` 阻塞**（`MRT-AL10` `v1001372`–`v1001379`）
+
+- **已修复并真机验证（`10.0.0.140:37269` `MRT-AL10`）**：
+  1. **`cache_pack.rs` PHDR 槽位预留**（[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs#L1073-L1085)）：
+     - 预留 `STUB_PAGE_HEADROOM = 48`（合并失败自动回退）并补充 `libobjc.A.dylib` 至白名单，重建 `hmc_9096`（`payloadSha256=c09baa703754b9f0+59e6f22f619b6a4e`）后，**`SIGILL_HOT` 从 `31,750,001` 骤降至 `250,001`（>127× 改善）**，`CoreServicesStore` / `CMCapture` / `libdispatch` 陷阱全部归零。
+     - 单测：`cargo test --manifest-path tools/converter/Cargo.toml --lib cache_pack` → **`8 passed; 0 failed`**。
+  2. **修复 `kevent.rs:1796` 残留 `workloop_sync::wait_with_deadline(..., Some(1000ms))`**（[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs#L1795-L1801)）：
+     - 恢复为无 deadline 的 `workloop_sync::wait(...)` 后，`SpringBoard` (`pid=25`) 与 `backboardd` (`pid=43`) **零 `cache+0x2ed1f3f0` (`x10=0x200`) 崩溃**，`backboardd` 干净进入 `CFRunLoopRun`。
+     - **注意**：曾于 `11:02` / `11:24` 被外部/并行改动两次重置回 `HEAD` (`223acb9`)，重编前须检查 `kevent.rs:1796`。
+  3. **打通 `installd` (`pid=61`)**：
+     - 直接 park `com.apple.mobile.installd` (`v1001376`) 会导致 `SpringBoard` 报 `NSInternalInconsistencyException: Got nil for _systemAppInfo.`。
+     - 改为仅将 `com.apple.MobileInstallationHelperService` 接入 `NativeServiceKind::Parked`（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L2988-L2992)），保留真实 `/usr/libexec/installd`；`v1001378`/`v1001379` 验证 `installd` **零 `SimXpcWait` 挂死**。
+  4. **补齐 `workloop_sync::wake_existing`**（[workloop_sync.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/workloop_sync.rs#L33-L52)、[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs#L1810-L1826)）：
+     - `NOTE_WL_SYNC_WAKE` 命中 `ESTALE` (`NOTE_WL_IGNORE_ESTALE`) 时唤醒已注册 waiter；`workloop_sync` 单测 **`2 passed; 0 failed`**，真机 `v1001379`（`hmruntime payloadSha256=835fb7ff97459bc9`）仍复现 `lsd` `sys=375` 等待（说明根因不在 `ESTALE` 忽略路径）。
+- **当前唯一阻塞卡点**：
+  - `lsd` (`pid=44`) 稳定卡在 `sys=375` (`kevent_id`) `CoreServices`：
+    - `root`: `wl=0x7e07093a00` (`CoreServices+0x1aa69c <- +0x1a3774`)
+    - `w=0`: `wl=0x7e07093a00` (`CoreServices+0x40a38 <- +0x1a3d78`)
+    - `w=8`: `wl=0x7e07093700` (`CoreServices+0x40a38 <- +0x14e488`)
+    - `w=11`: `wl=0x7e07091680` (`CoreServices+0x40a38 <- +0xf0bf0`)
+  - `SpringBoard` (`pid=25`) 因此等待 `sys=544` (`UlockWait2`, `ControlCenterServices -> CoreServices`)。
+- **部署提速记录**：
+  - 用 `./ohos-installer/scripts/package_installer.sh --rebuild-runtime --install <addr>` 替代 `--deploy-sim` 可跳过 60s `InstallBundle finished` 日志超时（实测总耗时降至 `113s`）。
+
 ### 2026-12-24 macOS `arm64` `hm-emulator`（iOS 27.3 `24C69`）**修复 4 KiB 截断与缺失 `CoreFoundation.framework/Info.plist`，`SpringBoard` 突破 `FBSServiceMilestoneDataMigrationCompleted` 并推进至 `152.8k` traps**
 
 - **里程碑验证（`task-5773` / `task-5806` / `task-5847`，`--mode vpm` / `fork-cow-vpm`）**：

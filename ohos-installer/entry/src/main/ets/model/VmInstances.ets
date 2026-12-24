@@ -1,5 +1,5 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { DEFAULT_DEVICE_MODEL } from './DevicePresets';
+import { DEFAULT_DEVICE_MODEL, findDevicePreset } from './DevicePresets';
 
 export type VmOsType = 'ios' | 'ipados' | 'watch';
 
@@ -217,7 +217,7 @@ export function addVmInstance(
   const slug = `${osType}-${Date.now().toString(36)}`;
   const trimmedName = name.trim().length > 0
     ? name.trim()
-    : (osType === 'watch' ? 'Apple Watch' : (osType === 'ipados' ? 'iPad 模拟器' : 'iPhone 模拟器'));
+    : findDevicePreset(deviceModel).name;
   const baseKey = `${osType}-${ipswVersion}-${ipswBuild}`;
   // Every secondary VM instance gets its own fully isolated rootDir, sysroot,
   // and dedicated 8-byte ioscache/iossystm HSP slots (`hmc_<slot>`, `hms_<slot>`).

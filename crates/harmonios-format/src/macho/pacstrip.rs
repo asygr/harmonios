@@ -45,18 +45,30 @@ pub const NOP: u32 = 0xD503_201F;
 pub const RET: u32 = 0xD65F_03C0;
 /// Bumped whenever the table below changes shape, so cached packages built by an
 /// older transformation are invalidated instead of silently reused.
-pub const TRANSFORM_VERSION: u64 = 2;
+pub const TRANSFORM_VERSION: u64 = 5;
 
 /// Cheap pre-filter: only these top bytes can start a PAC-related encoding.
 #[inline]
 pub fn may_contain_pac(word: u32) -> bool {
-    matches!(word >> 24, 0xD5 | 0xD6 | 0xD7 | 0xDA | 0x9A | 0xF8)
+    matches!(word >> 24, 0x55 | 0x9A | 0x9B | 0xD5 | 0xD6 | 0xD7 | 0xDA | 0xF3 | 0xF8)
 }
 
 /// `(Some(new), class)` for a rewrite, `(None, Some(class))` for a reported word
 /// that must stay, `(None, None)` for everything else.
 pub fn rewrite_word(word: u32) -> (Option<u32>, Option<&'static str>) {
     match word >> 24 {
+        // ARMv9.5 FEAT_PAuth_LR (Apple A20 / iPhone19,4 arm64e):
+        // RETAASPPC <label> (0x5500_001F | imm16<<5)
+        // RETABSPPC <label> (0x5520_001F | imm16<<5)
+        0x55 => {
+            if word & 0xFFE0_001F == 0x5500_001F {
+                return (Some(RET), Some("RETAASPPC"));
+            }
+            if word & 0xFFE0_001F == 0x5520_001F {
+                return (Some(RET), Some("RETABSPPC"));
+            }
+            (None, None)
+        }
         // Bergamota leaves these HINTs because its target has no PAuth. Harmony
         // hardware and Apple silicon both do have PAuth: leaving PACIBSP while
         // replacing RETAB with RET would branch to a signed return address.
@@ -69,6 +81,7 @@ pub fn rewrite_word(word: u32) -> (Option<u32>, Option<&'static str>) {
                 0xd503239f => "AUTIAZ", 0xd50323bf => "AUTIASP",
                 0xd50323df => "AUTIBZ", 0xd50323ff => "AUTIBSP",
                 0xd50320ff => "XPACLRI",
+                0xd50324ff => "PACM",
                 _ => return (None, None),
             };
             (Some(NOP), Some(class))
@@ -79,6 +92,17 @@ pub fn rewrite_word(word: u32) -> (Option<u32>, Option<&'static str>) {
             }
             if word == 0xD65F_0FFF {
                 return (Some(RET), Some("RETAB"));
+            }
+            // RETAASPPCR / RETABSPPCR
+            if word & 0xFFFF_FBE0 == 0xD65F_0BE0 {
+                return (
+                    Some(RET),
+                    Some(if word & 0x400 != 0 {
+                        "RETABSPPCR"
+                    } else {
+                        "RETAASPPCR"
+                    }),
+                );
             }
             let rn = (word >> 5) & 31;
             let b = word & 0x400 != 0;
@@ -121,6 +145,38 @@ pub fn rewrite_word(word: u32) -> (Option<u32>, Option<&'static str>) {
                     Some(if word & 0x400 != 0 { "XPACD" } else { "XPACI" }),
                 );
             }
+            // ARMv9.5 FEAT_PAuth_LR (Apple A20 / iPhone19,4 arm64e):
+            // PACIASPPC (0xDAC1_A3FE) / PACIBSPPC (0xDAC1_A7FE) / 0xDAC1_BFFE / 0xDAC1_BBFE
+            if word == 0xDAC1_A3FE {
+                return (Some(NOP), Some("PACIASPPC"));
+            }
+            if word == 0xDAC1_A7FE {
+                return (Some(NOP), Some("PACIBSPPC"));
+            }
+            if word == 0xDAC1_BFFE || word == 0xDAC1_BBFE {
+                return (Some(NOP), Some("PACIBSPPCR"));
+            }
+            // ARMv9.5 FEAT_CPA (Apple A20 / iPhone19,4 arm64e):
+            // SUBPT <Xd|SP>, <Xn|SP>, <Xm>{, LSL #<imm3>}
+            if word & 0xFFE0_E000 == 0xDA00_2000 {
+                let imm3 = (word >> 10) & 7;
+                let (rd, rn, rm) = (word & 31, (word >> 5) & 31, (word >> 16) & 31);
+                if imm3 <= 4 {
+                    // SUB <Xd|SP>, <Xn|SP>, <Xm>, UXTX #<imm3>
+                    return (
+                        Some(0xCB20_6000 | (rm << 16) | (imm3 << 10) | (rn << 5) | rd),
+                        Some("SUBPT"),
+                    );
+                }
+                if rd != 31 && rn != 31 {
+                    // SUB <Xd>, <Xn>, <Xm>, LSL #<imm3> (shifted register supports imm6=0..63)
+                    return (
+                        Some(0xCB00_0000 | (rm << 16) | (imm3 << 10) | (rn << 5) | rd),
+                        Some("SUBPT"),
+                    );
+                }
+                return (None, Some("SUBPT"));
+            }
             (None, None)
         }
         0x9A => {
@@ -136,6 +192,52 @@ pub fn rewrite_word(word: u32) -> (Option<u32>, Option<&'static str>) {
                     Some(0xCA00_0000 | 3 << 22 | rm << 16 | k << 10 | rn << 5 | rd),
                     Some("PACGA"),
                 );
+            }
+            // ARMv9.5 FEAT_CPA (Apple A20 / iPhone19,4 arm64e):
+            // ADDPT <Xd|SP>, <Xn|SP>, <Xm>{, LSL #<imm3>}
+            if word & 0xFFE0_E000 == 0x9A00_2000 {
+                let imm3 = (word >> 10) & 7;
+                let (rd, rn, rm) = (word & 31, (word >> 5) & 31, (word >> 16) & 31);
+                if imm3 <= 4 {
+                    // ADD <Xd|SP>, <Xn|SP>, <Xm>, UXTX #<imm3>
+                    return (
+                        Some(0x8B20_6000 | (rm << 16) | (imm3 << 10) | (rn << 5) | rd),
+                        Some("ADDPT"),
+                    );
+                }
+                if rd != 31 && rn != 31 {
+                    // ADD <Xd>, <Xn>, <Xm>, LSL #<imm3> (shifted register supports imm6=0..63)
+                    return (
+                        Some(0x8B00_0000 | (rm << 16) | (imm3 << 10) | (rn << 5) | rd),
+                        Some("ADDPT"),
+                    );
+                }
+                return (None, Some("ADDPT"));
+            }
+            (None, None)
+        }
+        0x9B => {
+            // ARMv9.5 FEAT_CPA (Apple A20 / iPhone19,4 arm64e):
+            // MADDPT (o0=0) -> MADD (0x9B00_0000 | rest)
+            // MSUBPT (o0=1) -> MSUB (0x9B00_8000 | rest)
+            if word & 0xFFE0_0000 == 0x9B60_0000 {
+                let is_sub = (word & 0x8000) != 0;
+                return (
+                    Some(0x9B00_0000 | (word & 0x001F_FFFF)),
+                    Some(if is_sub { "MSUBPT" } else { "MADDPT" }),
+                );
+            }
+            (None, None)
+        }
+        0xF3 => {
+            // ARMv9.5 FEAT_PAuth_LR (Apple A20 / iPhone19,4 arm64e):
+            // AUTIASPPC <label> (0xF380_001F | imm16<<5)
+            // AUTIBSPPC <label> (0xF3A0_001F | imm16<<5)
+            if word & 0xFFE0_001F == 0xF380_001F {
+                return (Some(NOP), Some("AUTIASPPC"));
+            }
+            if word & 0xFFE0_001F == 0xF3A0_001F {
+                return (Some(NOP), Some("AUTIBSPPC"));
             }
             (None, None)
         }
@@ -497,6 +599,49 @@ mod tests {
         let mut stripped = bytes.clone();
         strip_macho_code(&mut stripped).unwrap();
         assert!(PacReport::remaining(&stripped, &[(0x1000, 0x1008)]).is_empty());
+    }
+
+    #[test]
+    fn rewrites_armv95_maddpt_and_retabsppcr() {
+        // Real word from iPhone19,4 iOS 27.3 cache+0x1ca40b4:
+        // MADDPT x9, x10, x11, x9 -> MADD x9, x10, x11, x9
+        assert_eq!(rewrite_word(0x9B6B_2549), (Some(0x9B0B_2549), Some("MADDPT")));
+        // MSUBPT x9, x10, x11, x9 -> MSUB x9, x10, x11, x9
+        assert_eq!(rewrite_word(0x9B6B_A549), (Some(0x9B0B_A549), Some("MSUBPT")));
+        // Real word from iPhone19,4 iOS 27.3 assetsubscriptiond cache+0x2212a4c:
+        assert_eq!(rewrite_word(0xD65F_0FF0), (Some(RET), Some("RETABSPPCR")));
+        // Real word from iPhone19,4 iOS 27.3 powerd/localizationswitcherd cache+0x14e4f3578:
+        assert_eq!(rewrite_word(0xDAC1_BFFE), (Some(NOP), Some("PACIBSPPCR")));
+    }
+
+    #[test]
+    fn rewrites_armv95_autiasppc_and_autibsppc() {
+        // Real word from iPhone19,4 iOS 27.3 dyld bootstrap+0xa784:
+        // AUTIBSPPC #label -> NOP
+        assert_eq!(rewrite_word(0xF3A0_00FF), (Some(NOP), Some("AUTIBSPPC")));
+        assert_eq!(rewrite_word(0xF3A0_001F), (Some(NOP), Some("AUTIBSPPC")));
+        // AUTIASPPC #label -> NOP
+        assert_eq!(rewrite_word(0xF380_001F), (Some(NOP), Some("AUTIASPPC")));
+        assert_eq!(rewrite_word(0xF380_123F), (Some(NOP), Some("AUTIASPPC")));
+        assert!(may_contain_pac(0xF3A0_00FF));
+    }
+
+    #[test]
+    fn rewrites_armv95_addpt_and_subpt() {
+        // Real word from iPhone19,4 iOS 27.3 dyld bootstrap+0x37dc:
+        // ADDPT x9, x10, x8 -> ADD x9, x10, x8, UXTX #0
+        assert_eq!(rewrite_word(0x9A08_2149), (Some(0x8B28_6149), Some("ADDPT")));
+        // ADDPT sp, sp, x1, LSL #3 -> ADD sp, sp, x1, UXTX #3
+        assert_eq!(rewrite_word(0x9A01_2FFF), (Some(0x8B21_6FFF), Some("ADDPT")));
+        // SUBPT x2, x3, x4, LSL #2 -> SUB x2, x3, x4, UXTX #2
+        assert_eq!(rewrite_word(0xDA04_2862), (Some(0xCB24_6862), Some("SUBPT")));
+        // Shift imm3 = 5..7 on non-SP registers lowers to shifted-register ADD/SUB.
+        assert_eq!(rewrite_word(0x9A0A_352B), (Some(0x8B0A_152B), Some("ADDPT")));
+        assert_eq!(rewrite_word(0x9A09_3915), (Some(0x8B09_1915), Some("ADDPT")));
+        assert_eq!(rewrite_word(0xDA08_3549), (Some(0xCB08_1549), Some("SUBPT")));
+        // Out-of-range shift imm3 > 4 with SP is reported, not rewritten.
+        assert_eq!(rewrite_word(0x9A08_355F), (None, Some("ADDPT")));
+        assert_eq!(rewrite_word(0xDA08_37E9), (None, Some("SUBPT")));
     }
 
     /// __TEXT with one `__text` instruction section and no LC_DATA_IN_CODE.

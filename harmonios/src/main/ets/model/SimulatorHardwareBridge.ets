@@ -285,6 +285,10 @@ class SimulatorHardwareBridgeImpl {
     this.refreshHostWifiScans();
   };
 
+  private readonly onHostWifiRssiChange = (_rssi: number): void => {
+    this.refreshHostWifiState();
+  };
+
   private readonly onHostLocationChange = (loc: geoLocationManager.Location): void => {
     this.handleHostLocation(loc);
   };
@@ -634,6 +638,11 @@ class SimulatorHardwareBridgeImpl {
       } catch (err) {
         hilog.warn(DOMAIN, TAG, 'wifiConnectionChange subscribe failed: %{public}s', String(err));
       }
+      try {
+        wifiManager.on('wifiRssiChange', this.onHostWifiRssiChange);
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'wifiRssiChange subscribe failed: %{public}s', String(err));
+      }
       this.wifiSubscribed = true;
     }
   }
@@ -647,6 +656,9 @@ class SimulatorHardwareBridgeImpl {
       } catch (_) {}
       try {
         wifiManager.off('wifiConnectionChange', this.onHostWifiConnChange);
+      } catch (_) {}
+      try {
+        wifiManager.off('wifiRssiChange', this.onHostWifiRssiChange);
       } catch (_) {}
       this.wifiSubscribed = false;
     }

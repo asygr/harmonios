@@ -12,9 +12,6 @@
 #[path = "wifi_control.rs"]
 pub mod control;
 
-#[path = "status_bar.rs"]
-pub mod status_bar;
-
 use std::ffi::c_int;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};

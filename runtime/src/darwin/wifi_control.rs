@@ -168,6 +168,29 @@ fn effective_report(st: &WifiControlState) -> WifiReport {
     r
 }
 
+/// Return the live host Wi-Fi report if HarmonyOS has delivered one.
+pub fn current_host_report() -> Option<WifiReport> {
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.has_report {
+        Some(effective_report(&st))
+    } else {
+        None
+    }
+}
+
+/// Convert Wi-Fi RSSI (dBm) to standard iOS status bar signal bars (`0..=3`).
+pub fn rssi_to_wifi_bars(rssi: i32) -> i32 {
+    if rssi >= -60 {
+        3
+    } else if rssi >= -75 {
+        2
+    } else if rssi >= -90 {
+        1
+    } else {
+        0
+    }
+}
+
 fn freq_to_channel(freq: u32) -> u32 {
     if freq == 2484 {
         return 14;
@@ -375,7 +398,10 @@ pub fn set_kev_filter(read_host_fd: i32, vendor: u32, kev_class: u32, kev_subcla
         let write_fd = sub.write_fd;
         let r = effective_report(&st);
         let up = r.powered && r.associated;
-        let wfd = if up && kev_class == KEV_CLASS_IEEE80211 {
+        let vendor_ok = vendor == 0 || vendor == KEV_VENDOR_APPLE;
+        let class_ok = kev_class == 0 || kev_class == KEV_CLASS_IEEE80211;
+        let subclass_ok = kev_subclass == 0 || kev_subclass == KEV_SUBCLASS_80211;
+        let wfd = if up && vendor_ok && class_ok && subclass_ok {
             Some(write_fd)
         } else {
             None
@@ -400,33 +426,38 @@ pub fn update_report(new_report: WifiReport) {
         st.has_report = true;
         let now = effective_report(&st);
         let mut events: Vec<(u32, u32, u32, Vec<u8>)> = Vec::new();
-        if !first {
-            let prev_assoc = prev.powered && prev.associated;
-            let now_assoc = now.powered && now.associated;
-            if prev.powered != now.powered {
-                events.push((KEV_CLASS_IEEE80211, KEV_SUBCLASS_80211, EVT_POWER_CHANGED, make_80211_payload(&[])));
+        let prev_assoc = !first && prev.powered && prev.associated;
+        let now_assoc = now.powered && now.associated;
+        if first || prev.powered != now.powered {
+            events.push((KEV_CLASS_IEEE80211, KEV_SUBCLASS_80211, EVT_POWER_CHANGED, make_80211_payload(&[])));
+        }
+        let rssi_changed = now_assoc
+            && (prev.rssi.abs_diff(now.rssi) >= 3
+                || rssi_to_wifi_bars(prev.rssi) != rssi_to_wifi_bars(now.rssi));
+        let link_changed = first
+            || prev_assoc != now_assoc
+            || prev.ssid != now.ssid
+            || prev.bssid != now.bssid
+            || prev.security != now.security;
+        if link_changed {
+            let lc = make_link_changed_data(&now);
+            events.push((KEV_CLASS_IEEE80211, KEV_SUBCLASS_80211, EVT_SSID_CHANGED, make_80211_payload(&[])));
+            events.push((KEV_CLASS_IEEE80211, KEV_SUBCLASS_80211, EVT_BSSID_CHANGED, make_80211_payload(&[])));
+            if now_assoc {
+                events.push((KEV_CLASS_IEEE80211, KEV_SUBCLASS_80211, EVT_ASSOC_DONE, make_assoc_done_payload(1)));
             }
-            let link_changed = prev_assoc != now_assoc
-                || prev.ssid != now.ssid
-                || prev.bssid != now.bssid
-                || prev.security != now.security;
-            if link_changed {
-                let lc = make_link_changed_data(&now);
-                events.push((KEV_CLASS_IEEE80211, KEV_SUBCLASS_80211, EVT_SSID_CHANGED, make_80211_payload(&[])));
-                events.push((KEV_CLASS_IEEE80211, KEV_SUBCLASS_80211, EVT_BSSID_CHANGED, make_80211_payload(&[])));
-                if now_assoc {
-                    events.push((KEV_CLASS_IEEE80211, KEV_SUBCLASS_80211, EVT_ASSOC_DONE, make_assoc_done_payload(1)));
-                }
-                events.push((KEV_CLASS_IEEE80211, KEV_SUBCLASS_80211, EVT_LINK_CHANGED, make_80211_payload(&lc)));
-            }
-            if prev_assoc != now_assoc {
-                events.push((
-                    KEV_CLASS_NETWORK,
-                    KEV_SUBCLASS_DL,
-                    if now_assoc { KEV_DL_LINK_ON } else { KEV_DL_LINK_OFF },
-                    make_dl_payload().to_vec(),
-                ));
-            }
+            events.push((KEV_CLASS_IEEE80211, KEV_SUBCLASS_80211, EVT_LINK_CHANGED, make_80211_payload(&lc)));
+        } else if rssi_changed {
+            let lc = make_link_changed_data(&now);
+            events.push((KEV_CLASS_IEEE80211, KEV_SUBCLASS_80211, EVT_LINK_CHANGED, make_80211_payload(&lc)));
+        }
+        if prev_assoc != now_assoc {
+            events.push((
+                KEV_CLASS_NETWORK,
+                KEV_SUBCLASS_DL,
+                if now_assoc { KEV_DL_LINK_ON } else { KEV_DL_LINK_OFF },
+                make_dl_payload().to_vec(),
+            ));
         }
         let subs: Vec<KevSub> = st.kev_subs.values().copied().collect();
         (events, subs)
@@ -989,11 +1020,30 @@ pub fn try_ioctl(process: &Process, frame: &mut TrapFrame, req: u32, arg: u64) -
             if &buf[..name_end] != b"en0" {
                 return Some(process.complete_bsd_errno(frame, Errno::Enxio));
             }
+            let a_type = u32::from_le_bytes(buf[16..20].try_into().unwrap());
             let res = if req == SIOCGA80211 {
                 handle_get_a80211(process, arg, &mut buf)
             } else {
                 handle_set_a80211(process, &buf)
             };
+            #[cfg(target_os = "linux")]
+            {
+                static A80211_LOG_COUNT: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if A80211_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                    extern "C" {
+                        fn hm_hw_log_str(msg: *const std::ffi::c_char);
+                    }
+                    let op = if req == SIOCGA80211 { "GET" } else { "SET" };
+                    let line = format!(
+                        "SimWifiIoctl: pid={} op={} type={} res={:?}",
+                        process.pid, op, a_type, res
+                    );
+                    if let Ok(cs) = std::ffi::CString::new(line) {
+                        unsafe { hm_hw_log_str(cs.as_ptr()); }
+                    }
+                }
+            }
             match res {
                 Ok(()) => Some(process.complete_bsd_ok(frame, 0)),
                 Err(e) => Some(process.complete_bsd_errno(frame, e)),
@@ -1026,6 +1076,24 @@ pub unsafe extern "C" fn hm_wifi_set_report(
     if !bssid_ptr.is_null() {
         let src = std::slice::from_raw_parts(bssid_ptr, 6);
         bssid.copy_from_slice(src);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        static WIFI_REP_LOG_COUNT: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        if WIFI_REP_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+            extern "C" {
+                fn hm_hw_log_str(msg: *const std::ffi::c_char);
+            }
+            let ssid_s = String::from_utf8_lossy(&ssid);
+            let line = format!(
+                "SimWifiReport: powered={} assoc={} rssi={} freq={} speed={} sec={} ssid={}",
+                powered, associated, rssi, frequency, link_speed, security, ssid_s
+            );
+            if let Ok(cs) = std::ffi::CString::new(line) {
+                unsafe { hm_hw_log_str(cs.as_ptr()); }
+            }
+        }
     }
     update_report(WifiReport {
         powered,

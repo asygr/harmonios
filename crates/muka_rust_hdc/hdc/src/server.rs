@@ -2725,7 +2725,7 @@ async fn handle_server_file_send(
             let data = concat_pack(&file_check);
             send_to_session(tcp_map, usb_map, session_id, &data).await?;
 
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
             loop {
                 match tokio::time::timeout_at(deadline, rx.recv()).await {
                     Ok(Some(task)) => {
@@ -2812,8 +2812,8 @@ async fn handle_server_file_send(
 
         // daemon 写完成后还需 fsync 大文件到存储，耗时与文件大小成正比
         // （实测 2GB 超过固定 30s），按大小自适应：60s 基础 + 每 GB 180s。
-        let finish_timeout_secs = 60u64.saturating_add((file_size / (1024 * 1024 * 1024)).saturating_mul(180));
-        let timeout = tokio::time::Duration::from_secs(finish_timeout_secs.max(60));
+        let finish_timeout_secs = 120u64.saturating_add((file_size / (1024 * 1024 * 1024)).saturating_mul(360));
+        let timeout = tokio::time::Duration::from_secs(finish_timeout_secs.max(120));
         let result = tokio::time::timeout(timeout, async {
             let mut host_finish_acked = file_size == 0;
             let mut last_error: Option<String> = None;
@@ -2949,7 +2949,7 @@ async fn handle_server_file_recv(
         // Step 2: Wait for FileCheck from daemon (master), skipping WakeupSlavetask.
         // Daemon sends: WakeupSlavetask → BeginTransfer(open remote RO) → FileCheck(with TransferConfig)
         let file_check_msg = loop {
-            match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
+            match tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv()).await {
                 Ok(Some(task)) => match task.command {
                     HdcCommand::KernelWakeupSlavetask => {
                         debug!("Received WakeupSlavetask from daemon, ignoring");
@@ -2998,7 +2998,7 @@ async fn handle_server_file_recv(
         let mut total_received: u64 = 0;
         let mut file_finish_sent = false;
         loop {
-            match tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv()).await {
+            match tokio::time::timeout(std::time::Duration::from_secs(120), rx.recv()).await {
                 Ok(Some(task)) => match task.command {
                     HdcCommand::FileData => {
                         if task.payload.len() < 64 {
@@ -3247,7 +3247,7 @@ async fn install_single_hap(
 
     // Wait for AppBegin, skipping WakeupSlavetask
     loop {
-        match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
+        match tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv()).await {
             Ok(Some(task)) => match task.command {
                 HdcCommand::KernelWakeupSlavetask => {
                     debug!("Received WakeupSlavetask from daemon, ignoring");
@@ -3298,7 +3298,7 @@ async fn install_single_hap(
 
     // Step 4: Wait for daemon install result (AppFinish).
     info!("App data sent, waiting for daemon install result...");
-    let timeout = tokio::time::Duration::from_secs(300);
+    let timeout = tokio::time::Duration::from_secs(600);
     let install_result = tokio::time::timeout(timeout, async {
         loop {
             match rx.recv().await {
@@ -3584,7 +3584,7 @@ async fn wait_flashd_finish(
     channel_id: u32,
     tcp_map: &TcpMap,
 ) -> io::Result<()> {
-    let timeout = tokio::time::Duration::from_secs(120);
+    let timeout = tokio::time::Duration::from_secs(240);
     let res = tokio::time::timeout(timeout, async {
         loop {
             match rx.recv().await {

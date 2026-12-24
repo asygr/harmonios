@@ -16,7 +16,7 @@ fn be(b: &[u8], p: usize) -> Result<u32> {
 pub fn inspect(b: &[u8]) -> Result<Value> {
     let m = harmonios_format::macho::parse(b)?;
     if m.file_type != 6
-        || m.cpu_subtype & 0xffffff != 2
+        || !super::macho::is_arm64e_subtype(m.cpu_subtype)
         || !matches!(m.platform, Some(2) | Some(4))
         || m.encrypted
         || m.segments.len() != 2

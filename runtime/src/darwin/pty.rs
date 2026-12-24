@@ -2615,10 +2615,14 @@ fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) {
             }
             let nx = sim_normalize_coord(x, w);
             let ny = sim_normalize_coord(y, h);
+            let (mut h0, mut t0) = (0u32, 0u32);
+            unsafe { super::iokit_sim::hm_iokit_hid_queue_state(&mut h0, &mut t0) };
             sim_send_touch(0, 0, nx, ny);
             std::thread::sleep(std::time::Duration::from_millis(50));
             sim_send_touch(0, 2, nx, ny);
-            (true, format!("tap ({nx:.3}, {ny:.3})\n"))
+            let (mut h1, mut t1) = (0u32, 0u32);
+            unsafe { super::iokit_sim::hm_iokit_hid_queue_state(&mut h1, &mut t1) };
+            (true, format!("tap ({nx:.3}, {ny:.3}) q=({h0},{t0})->({h1},{t1})\n"))
         }
         "doubletap" if args.len() >= 4 => {
             let x = args[2].parse::<f32>().unwrap_or(-1.0);
@@ -3296,8 +3300,8 @@ fn cmd_wm(args: &[String], st: &mut ShellState) -> (bool, String) {
                 dm.native_height,
                 dm.render_width,
                 dm.render_height,
-                dm.native_width / scale,
-                dm.native_height / scale,
+                dm.render_width / scale,
+                dm.render_height / scale,
                 scale
             ),
         ),

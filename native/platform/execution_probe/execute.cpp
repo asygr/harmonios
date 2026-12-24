@@ -14,8 +14,9 @@ public:
     explicit GuestRootSignalStack(bool managedRoot)
     {
         // Some Harmony builds supply a 28 KiB alternate stack. Guest syscall
-        // dispatch can exceed that when it enters host libc from a trap.
-        constexpr size_t capacity = 64 * 1024;
+        // dispatch and HiLog (IsRemoteDiagMode -> OpenWorkSpace) can exceed
+        // 64 KiB when entered from a trap.
+        constexpr size_t capacity = 256 * 1024;
         if (!managedRoot || sigaltstack(nullptr, &previous) != 0 ||
             (previous.ss_flags & (SS_DISABLE | SS_ONSTACK)) || previous.ss_size >= capacity) return;
         const long pageSize = sysconf(_SC_PAGESIZE);

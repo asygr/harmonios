@@ -1,7 +1,7 @@
 {
   "string": [
     { "name": "module_desc", "value": "果易通本机安装器" },
-    { "name": "InstallerAbility_desc", "value": "在设备上安装果易通运行环境与 iOS IPA 应用" },
+    { "name": "InstallerAbility_desc", "value": "在设备上安装果易通运行环境与 IPA 应用" },
     { "name": "InstallerAbility_label", "value": "果易通" },
 
     { "name": "common_cancel", "value": "取消" },
@@ -49,7 +49,7 @@
     { "name": "toast_sign_first", "value": "请先完成签名配置" },
     { "name": "toast_incoming_connect_first", "value": "已收到任务，请先连接本机无线调试" },
     { "name": "toast_incoming_sign_first", "value": "已收到任务，请先登录华为开发者账号" },
-    { "name": "toast_incoming_ipsw_first", "value": "已收到安装包，请先导入 iOS 固件安装完整运行环境" },
+    { "name": "toast_incoming_ipsw_first", "value": "已收到安装包，请先导入系统固件安装完整运行环境" },
     { "name": "toast_incoming_installing", "value": "已收到安装包，正在安装..." },
     { "name": "toast_job_busy", "value": "当前有任务正在执行，请稍后再试" },
     { "name": "toast_job_done", "value": "任务已完成" },
@@ -57,7 +57,7 @@
     { "name": "toast_cancel_failed", "value": "取消失败: %s" },
     { "name": "toast_hdc_addr_invalid", "value": "请输入完整的无线调试 IP:端口（如 127.0.0.1:37269）" },
     { "name": "toast_hdc_connected", "value": "连接成功: %s" },
-    { "name": "toast_ipsw_url_copied", "value": "已复制 iOS 27 IPSW 下载链接" },
+    { "name": "toast_ipsw_url_copied", "value": "已复制 IPSW 下载链接" },
     { "name": "toast_copy_failed", "value": "复制失败: %s" },
     { "name": "toast_open_browser_failed", "value": "无法打开浏览器: %s" },
     { "name": "toast_import_ipsw_started", "value": "正在一次性构建并安装运行环境、模拟器与全部系统应用..." },
@@ -103,7 +103,7 @@
 
     { "name": "log_desc_connected", "value": "果易通诊断日志（%1$d 行 · %2$s）" },
     { "name": "log_desc_local", "value": "安装器本地日志（未连无线调试 · %1$d 行 · %2$s）" },
-    { "name": "picker_filter_ios_pkg", "value": "iOS 安装包|.ipa,.tipa,.app,.deb" },
+    { "name": "picker_filter_ios_pkg", "value": "系统安装包|.ipa,.tipa,.app,.deb" },
     { "name": "picker_filter_sileo_deb", "value": "Sileo 安装包|.deb" },
 
     { "name": "queue_status_copying", "value": "正在读取安装包..." },
@@ -131,7 +131,7 @@
     { "name": "signing_summary_missing_files", "value": "签名凭证文件缺失，请重新生成或导入" },
 
     { "name": "rootfs_hint_applications", "value": "系统应用" },
-    { "name": "rootfs_hint_system", "value": "iOS 核心系统目录" },
+    { "name": "rootfs_hint_system", "value": "核心系统目录" },
     { "name": "rootfs_hint_system_library", "value": "系统库与资源" },
     { "name": "rootfs_hint_fonts", "value": "系统字体" },
     { "name": "rootfs_hint_core_services", "value": "核心服务与 SpringBoard" },
@@ -152,7 +152,7 @@
     { "name": "rootfs_hint_bin", "value": "基础系统命令" },
 
     { "name": "dialog_factory_reset_title", "value": "恢复出厂设置" },
-    { "name": "dialog_factory_reset_msg", "value": "将清空 iOS 用户数据、已安装的用户应用、系统偏好与缓存（保留已导入的系统固件与共享缓存）。下次打开果易通时将重新初始化 iOS 环境，确定继续吗？" },
+    { "name": "dialog_factory_reset_msg", "value": "将清空系统用户数据、已安装的用户应用、系统偏好与缓存（保留已导入的系统固件与共享缓存）。下次打开果易通时将重新初始化系统环境，确定继续吗？" },
     { "name": "dialog_sileo_title", "value": "启用 Sileo 与 Rootless 引导？" },
     { "name": "dialog_sileo_msg_existing", "value": "将重新启用已存在的 /var/jb Rootless 越狱环境并同步 LaunchDaemons（不会恢复此前已删除的软件包）。插件注入默认保持关闭，需单独开启。" },
     { "name": "dialog_sileo_msg_fresh", "value": "仅用于学习与研究。Sileo 与 Procursus Rootless 引导不包含在安装器内：开启后将从各自上游项目（apt.procurs.us 与 github.com/Sileo）下载约 23 MB 压缩包，经 SHA-256 校验后部署到 /var/jb，并编译签名 Sileo.app。\n\n仅安装可信软件源的包。关闭此开关时已安装的包与图标会保留在 /var/jb。" },
@@ -199,7 +199,7 @@
     { "name": "check_templates_missing", "value": "缺少部分组件" },
 
     { "name": "wizard_sign_title", "value": "登录开发者账号" },
-    { "name": "wizard_sign_desc", "value": "登录华为开发者账号以自动生成本机签名证书，用于统一签名运行环境与 iOS 应用。" },
+    { "name": "wizard_sign_desc", "value": "登录华为开发者账号以自动生成本机签名证书，用于统一签名运行环境与系统应用。" },
     { "name": "check_cert_title", "value": "签名证书" },
     { "name": "check_huawei_account_title", "value": "华为账号" },
     { "name": "huawei_account_verified", "value": "%s（已实名 · 180 天）" },
@@ -208,9 +208,9 @@
     { "name": "btn_sign_in_huawei", "value": "登录华为账号" },
 
     { "name": "wizard_firmware_title", "value": "安装完整运行环境" },
-    { "name": "wizard_firmware_desc", "value": "选择 iOS 27 固件 (.ipsw)，一次性完成系统缓存、模拟器与全部系统应用部署。" },
+    { "name": "wizard_firmware_desc", "value": "选择系统固件 (.ipsw)，一次性完成系统缓存、模拟器与全部系统应用部署。" },
     { "name": "cache_update_title", "value": "共享缓存需要更新" },
-    { "name": "cache_update_desc", "value": "检测到当前共享缓存为旧版，请选择 iOS 27 固件 (.ipsw) 快速重建共享缓存。" },
+    { "name": "cache_update_desc", "value": "检测到当前共享缓存为旧版，请选择系统固件 (.ipsw) 快速重建共享缓存。" },
     { "name": "cache_update_btn", "value": "选择 .ipsw 立即更新共享缓存 (ioscache)" },
 
     { "name": "update_banner_title", "value": "发现新版运行环境" },
@@ -267,7 +267,7 @@
     { "name": "comp_rootfs_desc", "value": "勾选需要重建的目录，跳过其余目录大幅提速" },
     { "name": "comp_rootfs_btn", "value": "选择目录树重建 RootFS…" },
 
-    { "name": "ipsw_section_title", "value": "iOS 系统固件 (.ipsw)" },
+    { "name": "ipsw_section_title", "value": "系统固件 (.ipsw)" },
     { "name": "ipsw_file_size_hint", "value": "%s · 约 11.2 GB" },
     { "name": "ipsw_btn_download", "value": "下载固件" },
     { "name": "ipsw_btn_copy_link", "value": "复制链接" },
@@ -292,7 +292,7 @@
     { "name": "settings_export_logs_busy", "value": "正在采集诊断日志..." },
     { "name": "settings_export_logs_btn", "value": "导出并分享最近诊断日志 (.log)" },
     { "name": "settings_section_danger", "value": "危险操作" },
-    { "name": "settings_danger_desc", "value": "清空 iOS 用户数据、已安装的用户应用、系统偏好与缓存（保留已导入的系统固件与共享缓存）。" },
+    { "name": "settings_danger_desc", "value": "清空系统用户数据、已安装的用户应用、系统偏好与缓存（保留已导入的系统固件与共享缓存）。" },
     { "name": "settings_factory_reset_btn", "value": "恢复出厂设置" },
 
     { "name": "features_section_title", "value": "性能与系统特性" },
