@@ -1641,18 +1641,99 @@ void HmDataPager::RecomputeSharedTextMappings() {
         }
         return;
     }
-    for (size_t i = 0; i < mappings_.size(); ++i) {
-        auto &m = mappings_[i];
-        uint64_t compactOff = 0;
-        if (IsPrivateDataOffset(m.start, &compactOff) &&
-            m.size <= privateDataSize_ &&
-            compactOff <= privateDataSize_ - m.size) {
-            m.isPrivateData = true;
-            m.runtimeBase = privateDataBase_ + compactOff;
-            privateMappingIndex_.emplace_back(reinterpret_cast<uintptr_t>(m.runtimeBase), i);
+
+    auto makeSubMapping = [&](const Mapping &m, uint64_t subStart, uint64_t subEnd,
+                              bool isPriv, uint8_t *rtBase) -> Mapping {
+        Mapping sub {};
+        const uint64_t delta = subStart - m.start;
+        const uint64_t subSize = subEnd - subStart;
+        sub.start = subStart;
+        sub.size = subSize;
+        sub.dataOffset = m.dataOffset + delta;
+        sub.maximum = m.maximum;
+        sub.slidePage = m.slidePage;
+        sub.valueAdd = m.valueAdd;
+        if (m.slidePage > 0) {
+            const uint64_t slideDelta = delta / m.slidePage;
+            sub.startsOffset = m.startsOffset + slideDelta * 2;
+            const uint64_t avail = (m.startsCount > slideDelta) ? (m.startsCount - slideDelta) : 0;
+            sub.startsCount = std::min<uint64_t>(avail, (subSize + m.slidePage - 1) / m.slidePage);
         } else {
-            m.isPrivateData = false;
-            m.runtimeBase = sharedTextBase_ + m.start;
+            sub.startsOffset = m.startsOffset;
+            sub.startsCount = 0;
+        }
+        sub.crcOffset = m.crcOffset + (delta / PAGE) * 4;
+        const size_t pStart = static_cast<size_t>(delta / PAGE);
+        const size_t pCount = static_cast<size_t>(subSize / PAGE);
+        if (pStart + pCount <= m.permissions.size()) {
+            sub.permissions.assign(m.permissions.begin() + pStart,
+                                   m.permissions.begin() + pStart + pCount);
+            if (isPriv && (m.maximum & PROT_WRITE) != 0) {
+                for (auto &perm : sub.permissions) perm |= PROT_WRITE;
+            }
+        } else {
+            sub.permissions.assign(pCount, static_cast<uint8_t>(m.maximum));
+        }
+        if (pStart + pCount <= m.loaded.size()) {
+            sub.loaded.assign(m.loaded.begin() + pStart,
+                              m.loaded.begin() + pStart + pCount);
+        } else {
+            sub.loaded.assign(pCount, 0);
+        }
+        sub.sparseMemfdMapped = m.sparseMemfdMapped;
+        sub.isPrivateData = isPriv;
+        sub.runtimeBase = rtBase;
+        return sub;
+    };
+
+    // Split each raw cache-data.pack mapping at privateDataRanges_ boundaries so
+    // mixed __DATA_CONST/__AUTH_CONST subcaches route every private 16 KiB page
+    // to its exact compacted offset in privateDataBase_ and every shareable page
+    // to sharedTextBase_ + cacheOffset.
+    std::vector<Mapping> split;
+    split.reserve(mappings_.size() + privateDataRanges_.size());
+    for (const auto &m : mappings_) {
+        const uint64_t mEnd = m.start + m.size;
+        uint64_t cursor = m.start;
+        auto it = std::lower_bound(privateDataRanges_.begin(), privateDataRanges_.end(), cursor,
+            [](const HmSharedTextRange &r, uint64_t val) { return r.end <= val; });
+        while (cursor < mEnd) {
+            if (it == privateDataRanges_.end() || it->start >= mEnd) {
+                split.push_back(makeSubMapping(m, cursor, mEnd, false, sharedTextBase_ + cursor));
+                break;
+            }
+            if (it->start > cursor) {
+                const uint64_t gapEnd = std::min(it->start, mEnd);
+                split.push_back(makeSubMapping(m, cursor, gapEnd, false, sharedTextBase_ + cursor));
+                cursor = gapEnd;
+                continue;
+            }
+            const uint64_t subEnd = std::min(it->end, mEnd);
+            uint64_t compactOff = 0;
+            if (it->hasCompactOffset) {
+                compactOff = it->compactOffset + (cursor - it->start);
+            } else if (cursor >= nominalDataOffset_) {
+                compactOff = cursor - nominalDataOffset_;
+            } else {
+                compactOff = cursor - it->start;
+            }
+            const uint64_t subSize = subEnd - cursor;
+            if (subSize <= privateDataSize_ && compactOff <= privateDataSize_ - subSize) {
+                split.push_back(makeSubMapping(m, cursor, subEnd, true, privateDataBase_ + compactOff));
+            } else {
+                split.push_back(makeSubMapping(m, cursor, subEnd, false, sharedTextBase_ + cursor));
+            }
+            cursor = subEnd;
+            if (cursor >= it->end) ++it;
+        }
+    }
+    mappings_ = std::move(split);
+    std::sort(mappings_.begin(), mappings_.end(),
+        [](const Mapping &a, const Mapping &b) { return a.start < b.start; });
+    for (size_t i = 0; i < mappings_.size(); ++i) {
+        if (mappings_[i].isPrivateData) {
+            privateMappingIndex_.emplace_back(
+                reinterpret_cast<uintptr_t>(mappings_[i].runtimeBase), i);
         }
     }
     std::sort(privateMappingIndex_.begin(), privateMappingIndex_.end(),
@@ -1855,12 +1936,15 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
         }
     } loadTimer {loadT0};
     const uint64_t totalPages = m.loaded.size();
-    const uint8_t targetPerm = m.permissions[index];
+    const bool isSharedTextPrivate = sharedTextMode_ && m.isPrivateData;
+    const uint8_t targetPerm =
+        (isSharedTextPrivate && (m.maximum & PROT_WRITE) != 0)
+            ? static_cast<uint8_t>(m.permissions[index] | PROT_WRITE)
+            : m.permissions[index];
     const int packFd = (index_ && index_->packFd >= 0) ? index_->packFd : fd_;
     const bool verifyCrc = VerifyDataPageCrcEnabled();
 
     uint8_t * const mRuntimeBase = MappingRuntimeBase(m);
-    const bool isSharedTextPrivate = sharedTextMode_ && m.isPrivateData;
 
     // Whole-mapping lazy load for zero-rebase pure read-only mappings:
     // Untouched mappings consume 0 VMAs; once touched, map the whole mapping in

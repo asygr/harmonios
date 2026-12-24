@@ -80,6 +80,7 @@ std::string hm_prepare_cache_dynamic_data(HmCacheImage &image);
 std::string hm_prepare_cache_data(HmCacheImage &image);
 bool hm_cache_exec_fault(const HmCacheImage *image, uint64_t address);
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address);
+bool hm_cache_translate_shared_text_private_addr(const HmCacheImage *image, uint64_t nominalAddr, uint64_t &compactAddr);
 uint64_t hm_cache_data_pages(const HmCacheImage *image = nullptr);
 const char *hm_cache_data_error(const HmCacheImage *image = nullptr);
 extern "C" uint32_t hm_guest_resolve_file_id(const void *context, uint64_t device,

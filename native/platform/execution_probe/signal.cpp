@@ -1057,6 +1057,322 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         }
         if (loaded) return;
     }
+#if defined(__aarch64__)
+    if ((number == SIGBUS || number == SIGSEGV) && activeProbe && activeGuest &&
+        activeGuest->sharedTextMode && info && context && !isInstrFetchFault) {
+        auto TryEmulateSharedTextNominalAccess = [](const HmCacheImage *guest,
+            uint64_t faultAddr, void *ctx) noexcept -> bool
+        {
+            if (!guest || !guest->sharedTextMode || !ctx) return false;
+            uint64_t compactAddr = 0;
+            if (!hm_cache_translate_shared_text_private_addr(guest, faultAddr, compactAddr)) {
+                return false;
+            }
+            auto &state = static_cast<ucontext_t *>(ctx)->uc_mcontext;
+    if ((state.pc & 3) != 0) return false;
+    // Fault in target page(s) in the process's privateDataSlot (handling 16-byte LDP/STP straddle).
+    (void)hm_cache_data_fault(guest, compactAddr);
+    if (((compactAddr & 0x3fffULL) + 15ULL) >= 0x4000ULL) {
+        (void)hm_cache_data_fault(guest, compactAddr + 15ULL);
+    }
+
+    const uint32_t insn = *reinterpret_cast<const uint32_t *>(state.pc);
+    auto readReg = [&](uint32_t r) -> uint64_t { return r < 31 ? state.regs[r] : 0ULL; };
+    auto writeReg = [&](uint32_t r, uint64_t v) { if (r < 31) state.regs[r] = v; };
+    auto readBase = [&](uint32_t r) -> uint64_t { return r < 31 ? state.regs[r] : state.sp; };
+    auto writeBase = [&](uint32_t r, uint64_t v) { if (r < 31) state.regs[r] = v; else state.sp = v; };
+    auto loadSized = [](uint64_t addr, uint32_t sizeCode, uint32_t opc) -> uint64_t {
+        switch (sizeCode) {
+            case 0: {
+                uint8_t v = *reinterpret_cast<const uint8_t *>(addr);
+                if (opc == 2) return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(v)));
+                if (opc == 3) return static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(v))));
+                return v;
+            }
+            case 1: {
+                uint16_t v = 0;
+                std::memcpy(&v, reinterpret_cast<const void *>(addr), 2);
+                if (opc == 2) return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(v)));
+                if (opc == 3) return static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v))));
+                return v;
+            }
+            case 2: {
+                uint32_t v = 0;
+                std::memcpy(&v, reinterpret_cast<const void *>(addr), 4);
+                if (opc == 2) return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v)));
+                return v;
+            }
+            default: {
+                uint64_t v = 0;
+                std::memcpy(&v, reinterpret_cast<const void *>(addr), 8);
+                return v;
+            }
+        }
+    };
+    auto storeSized = [](uint64_t addr, uint32_t sizeCode, uint64_t val) {
+        switch (sizeCode) {
+            case 0: { uint8_t v = static_cast<uint8_t>(val); *reinterpret_cast<uint8_t *>(addr) = v; break; }
+            case 1: { uint16_t v = static_cast<uint16_t>(val); std::memcpy(reinterpret_cast<void *>(addr), &v, 2); break; }
+            case 2: { uint32_t v = static_cast<uint32_t>(val); std::memcpy(reinterpret_cast<void *>(addr), &v, 4); break; }
+            default: { std::memcpy(reinterpret_cast<void *>(addr), &val, 8); break; }
+        }
+    };
+
+    bool handled = false;
+    const uint32_t rt = insn & 31U;
+    const uint32_t rn = (insn >> 5) & 31U;
+    const uint32_t sizeCode = (insn >> 30) & 3U;
+    const bool isSimd = ((insn >> 26) & 1U) != 0;
+
+    auto findFpsimd = [&]() -> struct fpsimd_context * {
+        auto *p = reinterpret_cast<uint8_t *>(state.__reserved);
+        const uint8_t *end = p + sizeof(state.__reserved);
+        while (p + sizeof(struct _aarch64_ctx) <= end) {
+            auto *hdr = reinterpret_cast<struct _aarch64_ctx *>(p);
+            if (hdr->magic == 0 || hdr->size == 0) break;
+            if (hdr->magic == FPSIMD_MAGIC && p + sizeof(struct fpsimd_context) <= end) {
+                return reinterpret_cast<struct fpsimd_context *>(p);
+            }
+            p += hdr->size;
+        }
+        return nullptr;
+    };
+
+    // 1. Integer & SIMD LDR/STR (unsigned offset, unscaled, pre-index, post-index, register offset)
+    const bool isUnsignedOff = (insn & 0x3b000000U) == 0x39000000U;
+    const bool isImm9Ls = (insn & 0x3b200000U) == 0x38000000U;
+    const bool isRegOffLs = (insn & 0x3b200c00U) == 0x38200800U;
+    if ((isUnsignedOff || isImm9Ls || isRegOffLs) && !isSimd) {
+        const uint32_t opc = (insn >> 22) & 3U;
+        if (opc == 0) {
+            storeSized(compactAddr, sizeCode, readReg(rt));
+            handled = true;
+        } else if (opc == 1 || opc == 2 || (opc == 3 && sizeCode < 2)) {
+            writeReg(rt, loadSized(compactAddr, sizeCode, opc));
+            handled = true;
+        }
+        if (handled && isImm9Ls) {
+            const uint32_t mode = (insn >> 10) & 3U;
+            if (mode == 1 || mode == 3) {
+                const int64_t imm9 = (static_cast<int32_t>((insn >> 12) & 0x1ffU) << 23) >> 23;
+                writeBase(rn, static_cast<uint64_t>(static_cast<int64_t>(readBase(rn)) + imm9));
+            }
+        }
+    } else if ((isUnsignedOff || isImm9Ls || isRegOffLs) && isSimd) {
+        if (auto *fp = findFpsimd()) {
+            const uint32_t opc = (insn >> 22) & 3U;
+            const bool isLoad = (opc & 1U) != 0;
+            const size_t nbytes = (opc >= 2U && sizeCode == 0U) ? 16U : (size_t(1) << sizeCode);
+            if (nbytes <= 16U) {
+                if (isLoad) {
+                    __uint128_t val = 0;
+                    std::memcpy(&val, reinterpret_cast<const void *>(compactAddr), nbytes);
+                    fp->vregs[rt] = val;
+                } else {
+                    __uint128_t val = fp->vregs[rt];
+                    std::memcpy(reinterpret_cast<void *>(compactAddr), &val, nbytes);
+                }
+                handled = true;
+                if (isImm9Ls) {
+                    const uint32_t mode = (insn >> 10) & 3U;
+                    if (mode == 1 || mode == 3) {
+                        const int64_t imm9 = (static_cast<int32_t>((insn >> 12) & 0x1ffU) << 23) >> 23;
+                        writeBase(rn, static_cast<uint64_t>(static_cast<int64_t>(readBase(rn)) + imm9));
+                    }
+                }
+            }
+        }
+    }
+    // 2. Integer & SIMD LDP/STP/LDPSW (signed offset, pre-index, post-index, non-temporal)
+    else if ((insn & 0x3a000000U) == 0x28000000U && !isSimd) {
+        const uint32_t opc = (insn >> 30) & 3U;
+        const uint32_t isLoad = (insn >> 22) & 1U;
+        const uint32_t rt2 = (insn >> 10) & 31U;
+        if (opc == 2) { // 64-bit
+            if (isLoad) {
+                writeReg(rt, loadSized(compactAddr, 3, 1));
+                writeReg(rt2, loadSized(compactAddr + 8, 3, 1));
+            } else {
+                storeSized(compactAddr, 3, readReg(rt));
+                storeSized(compactAddr + 8, 3, readReg(rt2));
+            }
+            handled = true;
+        } else if (opc == 0) { // 32-bit
+            if (isLoad) {
+                writeReg(rt, loadSized(compactAddr, 2, 1));
+                writeReg(rt2, loadSized(compactAddr + 4, 2, 1));
+            } else {
+                storeSized(compactAddr, 2, readReg(rt));
+                storeSized(compactAddr + 4, 2, readReg(rt2));
+            }
+            handled = true;
+        } else if (opc == 1 && isLoad) { // LDPSW
+            writeReg(rt, loadSized(compactAddr, 2, 2));
+            writeReg(rt2, loadSized(compactAddr + 4, 2, 2));
+            handled = true;
+        }
+        if (handled) {
+            const uint32_t mode = (insn >> 23) & 3U;
+            if (mode == 1 || mode == 3) {
+                const int64_t imm7 = (static_cast<int32_t>((insn >> 15) & 0x7fU) << 25) >> 25;
+                const int64_t scale = (opc == 2) ? 8 : 4;
+                writeBase(rn, static_cast<uint64_t>(static_cast<int64_t>(readBase(rn)) + imm7 * scale));
+            }
+        }
+    }
+    // 2b. SIMD LDP/STP (`S`/`D`/`Q`, signed offset, pre-index, post-index, non-temporal)
+    else if ((insn & 0x3a000000U) == 0x28000000U && isSimd) {
+        if (auto *fp = findFpsimd()) {
+            const uint32_t opc = (insn >> 30) & 3U;
+            const uint32_t isLoad = (insn >> 22) & 1U;
+            const uint32_t rt2 = (insn >> 10) & 31U;
+            const size_t nbytes = (opc == 0) ? 4U : (opc == 1) ? 8U : (opc == 2) ? 16U : 0U;
+            if (nbytes > 0) {
+                if (isLoad) {
+                    __uint128_t v1 = 0, v2 = 0;
+                    std::memcpy(&v1, reinterpret_cast<const void *>(compactAddr), nbytes);
+                    std::memcpy(&v2, reinterpret_cast<const void *>(compactAddr + nbytes), nbytes);
+                    fp->vregs[rt] = v1;
+                    fp->vregs[rt2] = v2;
+                } else {
+                    __uint128_t v1 = fp->vregs[rt], v2 = fp->vregs[rt2];
+                    std::memcpy(reinterpret_cast<void *>(compactAddr), &v1, nbytes);
+                    std::memcpy(reinterpret_cast<void *>(compactAddr + nbytes), &v2, nbytes);
+                }
+                handled = true;
+                const uint32_t mode = (insn >> 23) & 3U;
+                if (mode == 1 || mode == 3) {
+                    const int64_t imm7 = (static_cast<int32_t>((insn >> 15) & 0x7fU) << 25) >> 25;
+                    writeBase(rn, static_cast<uint64_t>(static_cast<int64_t>(readBase(rn)) + imm7 * static_cast<int64_t>(nbytes)));
+                }
+            }
+        }
+    }
+    // 2c. ARMv8.3 LDAPR / LDAPRB / LDAPRH (`(insn & 0x3ffffc00) == 0x38bfc000`)
+    else if ((insn & 0x3ffffc00U) == 0x38bfc000U) {
+        uint64_t v = 0;
+        switch (sizeCode) {
+            case 0: v = __atomic_load_n(reinterpret_cast<const uint8_t *>(compactAddr), __ATOMIC_ACQUIRE); break;
+            case 1: v = __atomic_load_n(reinterpret_cast<const uint16_t *>(compactAddr), __ATOMIC_ACQUIRE); break;
+            case 2: v = __atomic_load_n(reinterpret_cast<const uint32_t *>(compactAddr), __ATOMIC_ACQUIRE); break;
+            default: v = __atomic_load_n(reinterpret_cast<const uint64_t *>(compactAddr), __ATOMIC_ACQUIRE); break;
+        }
+        writeReg(rt, v);
+        handled = true;
+    }
+    // 2d. ARMv8.4 LDAPUR / STLUR (`(insn & 0x3f200c00) == 0x19000000`)
+    else if ((insn & 0x3f200c00U) == 0x19000000U) {
+        const uint32_t opc = (insn >> 22) & 3U;
+        if (opc == 0) {
+            const uint64_t v = readReg(rt);
+            switch (sizeCode) {
+                case 0: __atomic_store_n(reinterpret_cast<uint8_t *>(compactAddr), static_cast<uint8_t>(v), __ATOMIC_RELEASE); break;
+                case 1: __atomic_store_n(reinterpret_cast<uint16_t *>(compactAddr), static_cast<uint16_t>(v), __ATOMIC_RELEASE); break;
+                case 2: __atomic_store_n(reinterpret_cast<uint32_t *>(compactAddr), static_cast<uint32_t>(v), __ATOMIC_RELEASE); break;
+                default: __atomic_store_n(reinterpret_cast<uint64_t *>(compactAddr), v, __ATOMIC_RELEASE); break;
+            }
+            handled = true;
+        } else if (opc == 1 || opc == 2 || (opc == 3 && sizeCode < 2)) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            writeReg(rt, loadSized(compactAddr, sizeCode, opc));
+            handled = true;
+        }
+    }
+    // 3. LSE CAS (`CAS`, `CASA`, `CASL`, `CASAL`) — MUST precede LDAR/STLR/LDXR/STXR
+    // because both share top bits `(insn & 0x3f000000) == 0x08000000` (CAS has bit 21 = 1).
+    else if ((insn & 0x3fa07c00U) == 0x08a07c00U) {
+        const uint32_t rs = (insn >> 16) & 31U;
+        const uint64_t desired = readReg(rt);
+        switch (sizeCode) {
+            case 0: { uint8_t exp = static_cast<uint8_t>(readReg(rs)); __atomic_compare_exchange_n(reinterpret_cast<uint8_t *>(compactAddr), &exp, static_cast<uint8_t>(desired), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); writeReg(rs, exp); break; }
+            case 1: { uint16_t exp = static_cast<uint16_t>(readReg(rs)); __atomic_compare_exchange_n(reinterpret_cast<uint16_t *>(compactAddr), &exp, static_cast<uint16_t>(desired), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); writeReg(rs, exp); break; }
+            case 2: { uint32_t exp = static_cast<uint32_t>(readReg(rs)); __atomic_compare_exchange_n(reinterpret_cast<uint32_t *>(compactAddr), &exp, static_cast<uint32_t>(desired), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); writeReg(rs, exp); break; }
+            default: { uint64_t exp = readReg(rs); __atomic_compare_exchange_n(reinterpret_cast<uint64_t *>(compactAddr), &exp, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); writeReg(rs, exp); break; }
+        }
+        handled = true;
+    }
+    // 4. Load-Acquire / Store-Release / Exclusive (`LDAR`, `STLR`, `LDAXR`, `STLXR`, `LDXR`, `STXR`)
+    else if ((insn & 0x3f200000U) == 0x08000000U) {
+        const bool isLoad = ((insn >> 22) & 1U) != 0;
+        const bool isOrdered = ((insn >> 23) & 1U) != 0;
+        const uint32_t rs = (insn >> 16) & 31U;
+        if (isLoad) {
+            uint64_t v = 0;
+            switch (sizeCode) {
+                case 0: v = __atomic_load_n(reinterpret_cast<const uint8_t *>(compactAddr), __ATOMIC_ACQUIRE); break;
+                case 1: v = __atomic_load_n(reinterpret_cast<const uint16_t *>(compactAddr), __ATOMIC_ACQUIRE); break;
+                case 2: v = __atomic_load_n(reinterpret_cast<const uint32_t *>(compactAddr), __ATOMIC_ACQUIRE); break;
+                default: v = __atomic_load_n(reinterpret_cast<const uint64_t *>(compactAddr), __ATOMIC_ACQUIRE); break;
+            }
+            writeReg(rt, v);
+            handled = true;
+        } else {
+            const uint64_t v = readReg(rt);
+            switch (sizeCode) {
+                case 0: __atomic_store_n(reinterpret_cast<uint8_t *>(compactAddr), static_cast<uint8_t>(v), __ATOMIC_RELEASE); break;
+                case 1: __atomic_store_n(reinterpret_cast<uint16_t *>(compactAddr), static_cast<uint16_t>(v), __ATOMIC_RELEASE); break;
+                case 2: __atomic_store_n(reinterpret_cast<uint32_t *>(compactAddr), static_cast<uint32_t>(v), __ATOMIC_RELEASE); break;
+                default: __atomic_store_n(reinterpret_cast<uint64_t *>(compactAddr), v, __ATOMIC_RELEASE); break;
+            }
+            // STXR/STLXR (o2 == 0) writes status 0 (success) to Rs.
+            if (!isOrdered) {
+                writeReg(rs, 0ULL);
+            }
+            handled = true;
+        }
+    }
+    // 5. LSE Atomic RMW (`SWP`, `LDADD`, `LDCLR`, `LDEOR`, `LDSET`)
+    else if ((insn & 0x3b200c00U) == 0x38200000U) {
+        const uint32_t rs = (insn >> 16) & 31U;
+        const uint32_t op = (insn >> 12) & 0xfU;
+        const uint64_t arg = readReg(rs);
+        auto doRmw = [&](auto *ptr) -> uint64_t {
+            using T = std::remove_pointer_t<decltype(ptr)>;
+            const T a = static_cast<T>(arg);
+            switch (op) {
+                case 0x0: return __atomic_fetch_add(ptr, a, __ATOMIC_ACQ_REL);
+                case 0x1: return __atomic_fetch_and(ptr, static_cast<T>(~a), __ATOMIC_ACQ_REL);
+                case 0x2: return __atomic_fetch_xor(ptr, a, __ATOMIC_ACQ_REL);
+                case 0x3: return __atomic_fetch_or(ptr, a, __ATOMIC_ACQ_REL);
+                case 0x8: return __atomic_exchange_n(ptr, a, __ATOMIC_ACQ_REL);
+                default: return 0;
+            }
+        };
+        if (op <= 3U || op == 8U) {
+            uint64_t old = 0;
+            switch (sizeCode) {
+                case 0: old = doRmw(reinterpret_cast<uint8_t *>(compactAddr)); break;
+                case 1: old = doRmw(reinterpret_cast<uint16_t *>(compactAddr)); break;
+                case 2: old = doRmw(reinterpret_cast<uint32_t *>(compactAddr)); break;
+                default: old = doRmw(reinterpret_cast<uint64_t *>(compactAddr)); break;
+            }
+            writeReg(rt, old);
+            handled = true;
+        }
+    }
+
+    static std::atomic<uint64_t> sRedirectCount {0};
+    const uint64_t n = sRedirectCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!handled || n <= 5 || (n % 10000ULL) == 0ULL) {
+        OH_LOG_Print(LOG_APP, handled ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosPager",
+            "SharedTextNominalRedirect n=%{public}llu handled=%{public}d pc=0x%{public}llx insn=0x%{public}08x nominal=0x%{public}llx compact=0x%{public}llx",
+            static_cast<unsigned long long>(n), int(handled),
+            static_cast<unsigned long long>(state.pc), insn,
+            static_cast<unsigned long long>(faultAddr),
+            static_cast<unsigned long long>(compactAddr));
+    }
+            if (!handled) return false;
+            state.pc += 4;
+            return true;
+        };
+        const auto savedErrno = errno;
+        const bool emulated = TryEmulateSharedTextNominalAccess(
+            activeGuest, reinterpret_cast<uintptr_t>(info->si_addr), context);
+        errno = savedErrno;
+        if (emulated) return;
+    }
+#endif
+
     if (DispatchSwiftValueWitnessAddress(number, context)) return;
     if (AdaptSignedSwiftValueWitness(number, info, context)) return;
     if (AdaptUnsignedObjcPointer(number, context)) return;

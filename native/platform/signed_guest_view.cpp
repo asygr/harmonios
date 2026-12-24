@@ -660,8 +660,10 @@ std::string hm_map_shared_text_guest_view(const void *anchor, HmSignedGuestView 
     if (!err.empty() || !globalView) {
         return err.empty() ? "shared-text-global-view-missing" : err;
     }
+    const uint64_t runtimeNominalDataBase =
+        reinterpret_cast<uintptr_t>(globalView->entry) + nominalDataBase;
     HmSharedTextDataSlot slot {};
-    if (!hm_acquire_shared_text_data_slot(privateDataBytes, nominalDataBase, slot)) {
+    if (!hm_acquire_shared_text_data_slot(privateDataBytes, runtimeNominalDataBase, slot)) {
         return "shared-text-private-data-slot-exhausted";
     }
     alias.Clear();

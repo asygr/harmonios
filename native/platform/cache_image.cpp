@@ -1283,6 +1283,44 @@ bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address)
 #endif
 }
 
+bool hm_cache_translate_shared_text_private_addr(const HmCacheImage *image, uint64_t nominalAddr, uint64_t &compactAddr)
+{
+    compactAddr = 0;
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
+    if (!image || !image->sharedTextMode || !image->base || !image->privateDataBase ||
+        image->privateDataSize == 0 || !image->memory || !image->memory->sharedTextLayout) {
+        return false;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(image->base);
+    if (nominalAddr < base || nominalAddr - base >= image->span) {
+        return false;
+    }
+    const uint64_t cacheOff = nominalAddr - base;
+    const auto &ranges = image->memory->sharedTextLayout->privateDataRanges;
+    if (ranges.empty()) return false;
+    auto it = std::upper_bound(ranges.begin(), ranges.end(), cacheOff,
+        [](uint64_t value, const HmSharedTextRange &r) { return value < r.start; });
+    if (it == ranges.begin()) return false;
+    --it;
+    if (cacheOff < it->start || cacheOff >= it->end) return false;
+    uint64_t compactOff = 0;
+    if (it->hasCompactOffset) {
+        compactOff = it->compactOffset + (cacheOff - it->start);
+    } else if (cacheOff >= image->nominalDataOffset) {
+        compactOff = cacheOff - image->nominalDataOffset;
+    } else {
+        compactOff = cacheOff - it->start;
+    }
+    if (compactOff >= image->privateDataSize) return false;
+    compactAddr = reinterpret_cast<uintptr_t>(image->privateDataBase) + compactOff;
+    return true;
+#else
+    (void)image;
+    (void)nominalAddr;
+    return false;
+#endif
+}
+
 uint64_t hm_cache_data_pages(const HmCacheImage *image)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)

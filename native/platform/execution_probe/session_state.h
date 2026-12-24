@@ -374,6 +374,7 @@ struct GuestSessionState {
     // Cached ObjC runtime symbols for async-signal-safe stub recovery & formatters.
     std::atomic<uint64_t> cachedObjcMsgSend {0};
     std::atomic<int64_t> activeRootSyscall {0};
+    std::atomic<int64_t> lastRootSyscall {0};
     std::atomic<uint64_t> activeRootPc {0};
     std::atomic<uint64_t> activeRootLr {0};
     std::atomic<uint64_t> activeRootFp {0};

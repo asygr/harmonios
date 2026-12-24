@@ -1,3 +1,22 @@
+### 2026-12-25 PR #21 Shared-`__TEXT` 真机实测（`MRT-AL10` / iPhone Duo iOS 27.3 `24C69` / `v1001431`）：`launchd` 完整启动并拉起子进程（`VmSize 431GB → 67GB`、`PSS 58MB`），定位 `libobjc` / `libswiftCore` 指针同一性边界
+
+- **已完成并真机验证（`10.0.0.140:37269` `MRT-AL10`，`vCode 1001431`，Shared-`__TEXT` `hmc_9096.hsp`）**：
+  1. **AOT 打包与 HarmonyOS 16 KiB PHDR 上限适配（`2421e4e`、`cae94ad` + TPRO 修复）**：
+     - [shared_text_aot.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/shared_text_aot.rs) + [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)：不动点 `ShareableDataConst` 分类、VA 空隙复用、2048-insn 声音 CFG `x30` 活性证明 + 8B `BL`/`RET` 去重 stub（每 chunk 600B 30-reg helper 表）、`maxProgramHeaderBytes = 16384` + `stub_page_headroom = 80`。
+     - **TPRO 映射私有化修复**：识别 iOS 27.3 `dyld_shared_cache` 中 `flags & 0xc0` 的 TPRO 映射（`0x44` 0.17 MB + `0x85` 2.55 MB，含 `dyld` `sMemoryManagerInitialized` / `Allocator` 状态），将其归入进程私有 `PrivateData`，彻底修复所有子进程 `dyld[11]: Assertion failed: (!sMemoryManagerInitialized)`。
+     - 真机 `hmc_9096.hsp` 实测：`258` PHDRs（`14,512B <= 16,384B`）、`621,669,760` 指令扫描、`19,135,454` 处 `ADRP -> PrivateData` 重写（`0` 跳过）、`53.09 MiB` stub、`531 MiB` 私有槽。
+  2. **Runtime Shared-`__TEXT` 集成与 6 项真机排坑**（[guest_session_owner.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_session_owner.cpp)、[signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp)、[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)、[signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)、[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）：
+     - 修正 `dataDelta` 使用运行时滑动后的 `runtimeNominalDataBase = globalView->entry + nominalDataOffset`；Shared-`__TEXT` 模式下跳过 369 GB 旧版 `CacheVaArena` 预热。
+     - `HmDataPager::RecomputeSharedTextMappings()` 按 16 KiB `privateDataRanges_` 边界拆分混合 `__DATA_CONST`/`__AUTH_CONST` 映射；对可写私有页（含 TPRO `initProt=R, maxProt=RW`）直接映射 `PROT_READ|PROT_WRITE`（适配鸿蒙侧 NOP `SPRR_PERM`）。
+     - 新增 `hm_cache_translate_shared_text_private_addr` 与 `TryEmulateSharedTextNominalAccess`（支持整数/SIMD `LDR/STR`、`LDP/STP`、`LDAPR`、`LDAPUR/STLUR`、LSE `CAS`、`LDAR/STLR/LDXR/STXR`、LSE `SWP/LDADD*`，并修正 LSE `CAS` 被 `LDAR` 掩码遮蔽导致 `_os_unfair_lock_lock` 未写锁引发 `BrkB001` 死循环的 bug）。
+     - 在 `SYS_mprotect(..., PROT_READ)` 拦截中新增 `SharedTextGotTranslate`，将主程序 `__DATA_CONST.__got` / `__DATA` 中 `dyld` 绑定的名义缓存指针翻译为私有槽地址（修复 `launchd` `__xpc_type_dictionary` 指针同一性校验）。
+     - **真机指标**：`SharedTextGlobalView mapped once base=0x6100000000 span=6415MB lazyExec=188`；`VmSize` 从 **`431 GB → 67 GB`**（子进程增量 **+0 GB**）；`/sbin/launchd` (`pid=1`) 0 崩溃完整启动并在 `<0.8s` 内拉起 `keybagd`/`usermanagerd`/`xpcroleaccountd`/`launchd_cache_loader`，`procs=2` 时 `PSS=58MB`、`vmas=6,238`。
+- **当前明确阻塞点（ObjC / Swift 32-bit 相对指针同一性分裂）**：
+  - `__TEXT` 中只读的 32-bit `RelativeDirectPointer`（Swift `GenericCache`/`TypeMetadata`）与 `__OBJC_RO`（`objc_clsopt_t`/`objc_headeropt_rw_t`）产出**名义地址 `0x61...`**，而 `ADRP` stub 与 `HmDataPager` rebase 产出**私有槽地址 `0x62...`**；虽然 `TryEmulateSharedTextNominalAccess` 透明重定向了内存读写，但指针键哈希表/链表会因 `0x61... != 0x62...` 出现同一性分裂：
+    1. 不设 `OBJC_DISABLE_PREOPTIMIZATION=1` 时，`keybagd` 在 `libobjc` `cls->nextSiblingClass` 形成自环死循环（`0x61...` 与 `0x62...` 重复注册同一类）。
+    2. 注入 `OBJC_DISABLE_PREOPTIMIZATION=1` 后，4 个子进程均通过 `libobjc`/`CoreFoundation` 进入 `Foundation` -> `libswiftCore`，并在 `libswiftCore` `ConcurrentReadableHashMap::find`（`cache+0x1c6d888` / `0x181cc1cf4`）因键未命中（`x22=0x616e1574c8` 名义地址，`w27=22` 项）跳入 `mov x20, #0; ldapr x9, [x20]` 触发空指针 `SIGSEGV`。
+  - **下一步方向**：需在 `libobjc`（`objc_clsopt_t`）与 `libswiftCore`（`RelativeDirectPointer` / `GenericMetadataCache`）层面统一指针规范化（或评估在宿主虚拟地址空间采用按进程 `uffd`/别名页表方案避免双地址同一性分裂）。
+
 ### 2026-12-24 PR #21 Shared-`__TEXT` 接入 iOS 27 `dyld_shared_cache`（`v1001412` 全栈编过、单元测试全绿、老缓存无损兼容）
 
 - **架构与实测审计（基于真机 iOS 27.3 `24C69` `dyld_shared_cache`：`preferredBase=0x180000000`、`regionSize=6,626.92 MiB`、87 子缓存、4,822 镜像）**：

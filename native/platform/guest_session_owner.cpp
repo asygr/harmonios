@@ -135,11 +135,15 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
             // Shared-TEXT mode: keep the single global immutable __TEXT mapping
             // and acquire a fresh compact private __DATA slot for this process.
             cacheView.Clear();
+            const uint64_t nominalDataOffset =
+                (sharedTextLayout.nominalDataBase >= sharedTextLayout.globalTextBase)
+                    ? (sharedTextLayout.nominalDataBase - sharedTextLayout.globalTextBase)
+                    : sharedTextLayout.nominalDataBase;
             error = hm_map_shared_text_guest_view(
                 cacheAnchor,
                 cacheView,
                 static_cast<size_t>(sharedTextLayout.privateDataSpan),
-                sharedTextLayout.nominalDataBase,
+                nominalDataOffset,
                 0,
                 {8ULL << 30, 1024, true, foregroundPriority});
         } else if (cacheView.entry != nullptr && cacheView.originalEntry == cacheAnchor) {

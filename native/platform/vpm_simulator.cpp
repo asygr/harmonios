@@ -1440,8 +1440,10 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
         // In Shared-TEXT mode each process uses a compact pooled private __DATA
         // slot instead of an 8 GiB CacheVaArena alias; skip legacy 8 GiB prewarm
         // allocations so we don't waste 39-bit VA space.
-        if (hm_query_va_slot_capacity().sharedTextActive) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        HmSharedTextLayout stProbe {};
+        if (hm_query_va_slot_capacity().sharedTextActive ||
+            hm_try_load_shared_text_layout(iosRoot.c_str(), stProbe)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5000));
             continue;
         }
         PrewarmedFgSlot slot;
@@ -2982,15 +2984,21 @@ extern "C" int32_t OnVpmFullSpawn(
     job.envp = ParseJsonStringArray(envpJson);
     {
         bool hasHeartbeat = false;
+        bool hasObjcDisablePreopt = false;
         for (const auto &e : job.envp) {
-            if (e.rfind("CA_HEARTBEAT_RATE=", 0) == 0) {
-                hasHeartbeat = true;
-                break;
-            }
+            if (e.rfind("CA_HEARTBEAT_RATE=", 0) == 0) hasHeartbeat = true;
+            if (e.rfind("OBJC_DISABLE_PREOPTIMIZATION=", 0) == 0) hasObjcDisablePreopt = true;
         }
         if (!hasHeartbeat) {
             const uint32_t hz = sim.config.refreshHz ? sim.config.refreshHz : 120u;
             job.envp.push_back("CA_HEARTBEAT_RATE=" + std::to_string(hz));
+        }
+        if (!hasObjcDisablePreopt) {
+            HmSharedTextLayout stLayout {};
+            if (!sim.config.iosRoot.empty() && hm_try_load_shared_text_layout(sim.config.iosRoot.c_str(), stLayout) && stLayout.enabled) {
+                job.envp.push_back("OBJC_DISABLE_PREOPTIMIZATION=1");
+                job.envp.push_back("OBJC_DISABLE_PREATTACHED_CATEGORIES=1");
+            }
         }
     }
 
@@ -3336,6 +3344,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             "LOGNAME=root",
             "CA_HEARTBEAT_RATE=" + std::to_string(heartbeatHz),
         };
+        {
+            HmSharedTextLayout stLayout {};
+            if (!sim.config.iosRoot.empty() && hm_try_load_shared_text_layout(sim.config.iosRoot.c_str(), stLayout) && stLayout.enabled) {
+                launchdJob.envp.push_back("OBJC_DISABLE_PREOPTIMIZATION=1");
+                launchdJob.envp.push_back("OBJC_DISABLE_PREATTACHED_CATEGORIES=1");
+            }
+        }
         if (sileoBootEnabled) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
                 "Jailbreak rootless PATH enabled for /sbin/launchd (/var/jb)");
@@ -3549,11 +3564,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     auto &sess = oit->second->session;
                     const uint64_t base = sess.g_guestBegin;
                     const int64_t sys = sess.activeRootSyscall.load(std::memory_order_acquire);
+                    const int64_t lastSys = sess.lastRootSyscall.load(std::memory_order_relaxed);
                     const uint64_t pc = sess.activeRootPc.load(std::memory_order_relaxed);
                     const uint64_t lr = sess.activeRootLr.load(std::memory_order_relaxed);
                     const uint64_t fp0 = sess.activeRootFp.load(std::memory_order_relaxed);
                     const uint64_t a0 = sess.activeRootArg0.load(std::memory_order_relaxed);
                     const uint64_t a1 = sess.activeRootArg1.load(std::memory_order_relaxed);
+                    const uint64_t dfReq = sess.dataFaultRequests.load(std::memory_order_relaxed);
                     auto fmtOff = [base](uint64_t addr) -> std::string {
                         char buf[40];
                         if (base && addr >= base && addr - base < (1ULL << 34)) {
@@ -3582,8 +3599,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     const std::string bt = walkBt(fp0);
                     const uint64_t gateTid = sess.guestGateOwnerTid.load(std::memory_order_acquire);
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                        "SimRootState#%{public}d pid=%{public}u exe=%{public}s sys=%{public}lld pc=%{public}s lr=%{public}s a0=0x%{public}llx a1=0x%{public}llx gateTid=%{public}llu bt=[%{public}s]",
-                        round, pid, rec.executable.c_str(), (long long)sys,
+                        "SimRootState#%{public}d pid=%{public}u exe=%{public}s sys=%{public}lld lastSys=%{public}lld dfReq=%{public}llu pc=%{public}s lr=%{public}s a0=0x%{public}llx a1=0x%{public}llx gateTid=%{public}llu bt=[%{public}s]",
+                        round, pid, rec.executable.c_str(), (long long)sys, (long long)lastSys,
+                        (unsigned long long)dfReq,
                         fmtOff(pc).c_str(), fmtOff(lr).c_str(),
                         (unsigned long long)a0, (unsigned long long)a1,
                         (unsigned long long)gateTid, bt.c_str());
