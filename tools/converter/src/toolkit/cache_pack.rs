@@ -1157,9 +1157,10 @@ pub fn pack_with_shared_text(
         }
         let max_ranges = ((n - 64) / 56 - fixed_headers) as usize;
         // Reserve PHDR slots for fast_svc + FEAT_CSSC trampoline stub pages (and
-        // up to 512 Shared-TEXT ADRP stub chunks when Shared-TEXT AOT is enabled).
-        let stub_page_headroom: usize = if shared_text.is_some() { 540 } else { 48 };
-        let target_ranges = max_ranges.saturating_sub(stub_page_headroom).max(200);
+        // ~60-80 Shared-TEXT ADRP stub chunks while staying within HarmonyOS's
+        // strict 16 KiB ELF program-header table limit).
+        let stub_page_headroom: usize = if shared_text.is_some() { 80 } else { 48 };
+        let target_ranges = max_ranges.saturating_sub(stub_page_headroom).max(160);
         ranges = match coalesce(&c, ranges.clone(), target_ranges) {
             Ok(r) => r,
             Err(_) => coalesce(&c, ranges, max_ranges)?,
