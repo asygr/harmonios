@@ -4307,7 +4307,7 @@ impl OhosInstallerEngine {
     ) -> Result<(), String> {
         let remote_sysroot = Self::device_sysroot_path(target_root_rel);
         let mut small_files: Vec<(PathBuf, String)> = Vec::new();
-        for name in ["cache-data.pack.json", "cache-info.json"] {
+        for name in ["cache-data.pack.json", "cache-info.json", "package.json"] {
             let p = sysroot.join(name);
             if p.is_file() {
                 small_files.push((p, name.to_string()));

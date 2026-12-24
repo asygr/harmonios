@@ -235,6 +235,8 @@ bool NeedsDeepWorkerPool(const GuestSessionState *session) {
            exe.find("/wifid") != std::string::npos ||
            exe.find("/bluetoothd") != std::string::npos ||
            exe.find("/securityd") != std::string::npos ||
+           exe.find("/configd") != std::string::npos ||
+           exe.find("/containermanagerd") != std::string::npos ||
            exe.find("PosterBoard") != std::string::npos;
 }
 } // namespace
@@ -1130,6 +1132,8 @@ bool NeedsDeepWorkerPool(const GuestSessionState *session) {
            exe.find("/wifid") != std::string::npos ||
            exe.find("/bluetoothd") != std::string::npos ||
            exe.find("/securityd") != std::string::npos ||
+           exe.find("/configd") != std::string::npos ||
+           exe.find("/containermanagerd") != std::string::npos ||
            exe.find("PosterBoard") != std::string::npos;
 }
 } // namespace hm::probe

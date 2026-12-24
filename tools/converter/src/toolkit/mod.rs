@@ -745,6 +745,7 @@ fn build_ioscache_and_data_pack_from_primary_inner(
     let mut overrides: Value =
         serde_json::from_str(CACHE_DEMAND_OVERRIDES).unwrap_or_else(|_| serde_json::json!({}));
     overrides["primaryUUID"] = serde_json::json!(CACHE_DEMAND_OVERRIDES_UUID);
+    overrides["sharedText"] = serde_json::json!(true);
     let _manifest = cache_pack::build_standard_ioscache(primary, sysroot_dir, Some(&overrides))?;
 
     emit_progress(70, "Packing cache-data.pack...");

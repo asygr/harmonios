@@ -1,4 +1,5 @@
 #include "guest_session_owner.h"
+#include "data_pager.h"
 #include "guest_files.h"
 #include "execution_probe.h"
 #include "../graphics/harmony_surface_state.h"
@@ -126,9 +127,22 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
         if (wxCacheLoaded && anchor == cacheAnchor) continue;
         auto error=Pin(anchor);if(!error.empty())return error;
     }
+    HmSharedTextLayout sharedTextLayout {};
+    const bool useSharedText = hm_try_load_shared_text_layout(sysroot.c_str(), sharedTextLayout);
     std::string error;
     if (!wxCacheLoaded) {
-        if (cacheView.entry != nullptr && cacheView.originalEntry == cacheAnchor) {
+        if (useSharedText) {
+            // Shared-TEXT mode: keep the single global immutable __TEXT mapping
+            // and acquire a fresh compact private __DATA slot for this process.
+            cacheView.Clear();
+            error = hm_map_shared_text_guest_view(
+                cacheAnchor,
+                cacheView,
+                static_cast<size_t>(sharedTextLayout.privateDataSpan),
+                sharedTextLayout.nominalDataBase,
+                0,
+                {8ULL << 30, 1024, true, foregroundPriority});
+        } else if (cacheView.entry != nullptr && cacheView.originalEntry == cacheAnchor) {
             if (!cacheViewPrewarmed) {
                 error = hm_reset_signed_guest_view_writable_segments(cacheAnchor, cacheView, 0);
                 if (!error.empty()) {
@@ -229,8 +243,25 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
         objc.pools.push_back(pool);
     }
 #endif
-    cache=hm_prepare_cache_view(static_cast<uint8_t *>(cacheView.entry),bootstrap,&descriptor,&objc,
-        cacheView.lazyExecSegments.data(),cacheView.lazyExecSegments.size());
+    if (useSharedText) {
+        cache = hm_prepare_shared_text_cache_view(
+            static_cast<uint8_t *>(cacheView.entry),
+            cacheView.sharedTextDataSlot,
+            sharedTextLayout,
+            bootstrap,
+            &descriptor,
+            &objc,
+            cacheView.lazyExecSegments.data(),
+            cacheView.lazyExecSegments.size());
+    } else {
+        cache = hm_prepare_cache_view(
+            static_cast<uint8_t *>(cacheView.entry),
+            bootstrap,
+            &descriptor,
+            &objc,
+            cacheView.lazyExecSegments.data(),
+            cacheView.lazyExecSegments.size());
+    }
     if(!cache.error.empty())return cache.error;
     auto &host=hm::probe::LegacySession();
     session.g_safeTop=host.g_safeTop.load();session.g_safeLeft=host.g_safeLeft.load();
