@@ -3332,8 +3332,12 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                             }
                         }
 
-                        // Pass C: Proactive pressure reclaim (RSS >= 3400MB, VMAs >= 46000, or procs >= 52).
-                        const bool underPressure = (rssMb >= 3400 || vmas >= 46000 || s.liveProcs.size() >= 52);
+                        // Pass C: Proactive pressure reclaim (RSS >= 3400MB, VMAs >= 46000, or legacy VA slots >= 52).
+                        // When Shared-TEXT AOT private data slots are active, the 60-slot 39-bit VA
+                        // ceiling no longer applies and eviction is driven strictly by RSS/VMA pressure.
+                        const auto vaCap = hm_query_va_slot_capacity();
+                        const bool legacySlotPressure = !vaCap.sharedTextActive && s.liveProcs.size() >= 52;
+                        const bool underPressure = (rssMb >= 3400 || vmas >= 46000 || legacySlotPressure);
                         if (underPressure && victims.size() < 2) {
                             std::vector<std::tuple<int, uint64_t, uint32_t, const char *, std::string>> cands;
                             for (const auto &[pid, rec] : s.liveProcs) {

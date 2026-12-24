@@ -20,6 +20,7 @@ mod objc;
 mod pacstrip;
 mod reports;
 pub mod rootfs_pack;
+pub mod shared_text_aot;
 mod staging;
 use serde_json::Value;
 use std::{

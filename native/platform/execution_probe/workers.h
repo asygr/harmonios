@@ -40,6 +40,7 @@ struct GuestWorkers {
     std::condition_variable timerCondition;
     bool timerDone = false;
     std::thread timer;
+    uint64_t sharedTimerId = 0;
     static constexpr size_t Guard = 0x4000, Stack = 512 * 1024, Pthread = 0x8000;
     static constexpr size_t Allocation = 2 * Guard + Stack + Pthread;
 
