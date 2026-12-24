@@ -1,5 +1,6 @@
 pub mod analyzer;
 pub mod aot;
+pub mod cli;
 pub mod deb;
 pub mod device;
 pub mod ir;
