@@ -2630,7 +2630,7 @@ impl MachHub {
     /// (`bootstrap_check_in` / `xpc_connection_create_mach_service(..., LISTENER)`).
     /// Returns the newly allocated receive right in `process`'s port space.
     pub fn check_in_service(&self, process: &Process, name: &str) -> Result<u32, u32> {
-        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+        if crate::darwin::trace_ctl::bootstrap_enabled(process.pid, Some(name)) {
             eprintln!("[mach_hub] pid={} check_in_service({name})", process.pid);
         }
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2706,7 +2706,7 @@ impl MachHub {
     /// (`bootstrap_look_up`). Grants a send right in `process`'s port space
     /// bound to the owning daemon's `GlobalPortId`.
     pub fn lookup_service(&self, process: &Process, name: &str) -> Option<u32> {
-        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+        if crate::darwin::trace_ctl::bootstrap_enabled(process.pid, Some(name)) {
             eprintln!("[mach_hub] pid={} lookup_service({name})", process.pid);
         }
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3070,8 +3070,6 @@ impl MachHub {
             | "com.apple.email.maild"
             | "com.apple.wirelessperception.session"
             | "com.apple.mobilegestalt.xpc"
-            | "com.apple.containermanagerd"
-            | "com.apple.containermanagerd.system"
             | "com.apple.MobileInstallationHelperService"
             | "com.apple.security.octagon"
             | "com.apple.wifianalyticsd" => Some((
@@ -3631,7 +3629,7 @@ impl MachHub {
             return Some(MACH_SEND_INVALID_DEST);
         };
         if (pre_msg_id == 0x2d51 || pre_msg_id == 0x2d52)
-            && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+            && crate::darwin::trace_ctl::bootstrap_enabled(sender.pid, None)
         {
             eprintln!(
                 "[mach_hub] trace 0x{pre_msg_id:x} pid={} remote={remote_port:#x} local={pre_local_port:#x} complex={complex} parked={} gid={}",
@@ -3649,7 +3647,12 @@ impl MachHub {
             // launchd that hasn't spawned xpcproxy for them.
             let intercept_native_lookup =
                 sim_mode && target_pid == 1 && pre_parked_lookup.is_some();
-            if intercept_native_lookup && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+            if intercept_native_lookup
+                && crate::darwin::trace_ctl::bootstrap_enabled(
+                    sender.pid,
+                    pre_parked_lookup.as_ref().map(|(s, _)| s.as_str()),
+                )
+            {
                 if let Some((ref svc, ref kind)) = pre_parked_lookup {
                     eprintln!(
                         "[mach_hub] intercept_native_lookup from={} svc={svc} kind={kind:?}",
@@ -4217,12 +4220,25 @@ impl MachHub {
                         .as_deref()
                         .is_some_and(|s| s.contains("containermanagerd"));
                     if is_cm && reply_port != 0 {
-                        if let Some(payload) = Self::extract_xpc_payload(&bytes, complex) {
+                        let mut cm_handled = false;
+                        let inline_payload = Self::extract_xpc_payload(&bytes, complex);
+                        let ool_payload = if inline_payload.is_none() {
+                            pre_ool_payloads.iter().find(|buf| {
+                                buf.len() >= 4
+                                    && read_u32(buf, 0) == crate::xpc::XPC_MAGIC
+                            })
+                        } else {
+                            None
+                        };
+                        let payload_opt: Option<&[u8]> = inline_payload
+                            .or_else(|| ool_payload.map(|v| v.as_slice()));
+                        if let Some(payload) = payload_opt {
                             use crate::services::SystemService;
-                            let mut reply_buf = [0u8; 4096];
+                            let mut reply_buf = [0u8; 8192];
                             let handled = crate::services::ContainerManagerService::default()
                                 .handle_xpc(payload, reply_port, remote_port, sender, &mut reply_buf);
                             if let Some(len) = handled {
+                                cm_handled = true;
                                 if msg_id == 0x4000_0000 && len >= 24 {
                                     reply_buf[20..24].copy_from_slice(&0x2000_0000u32.to_le_bytes());
                                 }
@@ -4234,6 +4250,43 @@ impl MachHub {
                                 );
                             }
                         }
+                        if !cm_handled {
+                            eprintln!(
+                                "[containermanagerd] DROPPED pid={} id={msg_id:#x} cplx={} len={} ools={} rep={reply_port:#x}",
+                                sender.pid,
+                                u8::from(complex),
+                                bytes.len(),
+                                pre_ool_payloads.len(),
+                            );
+                            let _ = crate::darwin::xpc::enqueue_kernel_notification(
+                                sender,
+                                reply_port,
+                                71,
+                                None,
+                            );
+                        }
+                        crate::darwin::flight::record_parked_xpc(
+                            sender.pid,
+                            crate::darwin::flight::current_tid(sender),
+                            parked_svc_name.as_deref(),
+                            msg_id,
+                            complex,
+                            remote_port,
+                            reply_port,
+                            cm_handled,
+                            0,
+                        );
+                        if crate::darwin::trace_ctl::container_enabled(
+                            sender.pid,
+                            parked_svc_name.as_deref(),
+                        ) {
+                            eprintln!(
+                                "[mach_hub] parked containermanagerd pid={} svc={} id={msg_id:#x} cplx={} rem={remote_port:#x} rep={reply_port:#x} handled={cm_handled}",
+                                sender.pid,
+                                parked_svc_name.as_deref().unwrap_or("?"),
+                                u8::from(complex),
+                            );
+                        }
                         Self::dealloc_sender_ool(sender, &sender_deallocs);
                         return Some(0);
                     }
@@ -4243,6 +4296,7 @@ impl MachHub {
                     let is_mg = parked_svc_name
                         .as_deref()
                         .is_some_and(|s| s.contains("mobilegestalt"));
+                    let mut parked_handled = false;
                     if (is_wp || is_mg) && msg_id == 0x4000_0000 && reply_port != 0 {
                         let req_root = Self::extract_xpc_payload(&bytes, complex)
                             .and_then(crate::xpc::XpcDecoder::parse_root);
@@ -4258,7 +4312,10 @@ impl MachHub {
                             .and_then(|r| crate::xpc::XpcDecoder::dictionary_get(r, b"proxynum"))
                             .and_then(crate::xpc::XpcDecoder::uint64)
                             .unwrap_or(1);
-                        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                        if crate::darwin::trace_ctl::bootstrap_enabled(
+                            sender.pid,
+                            parked_svc_name.as_deref(),
+                        ) {
                             eprintln!(
                                 "[mach_hub] NSXPC reply svc={} f={req_f:#x}->0x22 proxy={proxy} seq={seq} reply_port={reply_port:#x}",
                                 parked_svc_name.as_deref().unwrap_or("?")
@@ -4344,6 +4401,7 @@ impl MachHub {
                             let _ = builder.put_uint64(b"sequence", seq);
                             let _ = builder.put_data(b"root", &bplist);
                             if let Some(len) = builder.finish() {
+                                parked_handled = true;
                                 Self::queue_parked_xpc_reply(
                                     sender,
                                     reply_port,
@@ -4359,6 +4417,7 @@ impl MachHub {
                         {
                             builder.set_message_id(0x2000_0000);
                             if let Some(len) = builder.finish() {
+                                parked_handled = true;
                                 Self::queue_parked_xpc_reply(
                                     sender,
                                     reply_port,
@@ -4368,6 +4427,17 @@ impl MachHub {
                             }
                         }
                     }
+                    crate::darwin::flight::record_parked_xpc(
+                        sender.pid,
+                        crate::darwin::flight::current_tid(sender),
+                        parked_svc_name.as_deref(),
+                        msg_id,
+                        complex,
+                        remote_port,
+                        reply_port,
+                        parked_handled,
+                        0,
+                    );
                 }
             }
             Self::dealloc_sender_ool(sender, &sender_deallocs);
@@ -4967,6 +5037,11 @@ impl MachHub {
                 &bytes,
             );
         }
+        let flight_svc = state
+            .port_lookup_names
+            .get(&remote_binding.global_id)
+            .or_else(|| state.pending_lookups.get(&remote_binding.global_id))
+            .map(String::as_str);
         let delivered = DeliveredMessage {
             dest_port: dest_local_port,
             bytes,
@@ -4977,8 +5052,43 @@ impl MachHub {
             sender_tid: sender.thread_id as u32,
         };
         if !receiver.vpm_inbox.push(delivered) {
+            crate::darwin::flight::record_mach_send(
+                sender.pid,
+                crate::darwin::flight::current_tid(sender),
+                flight_svc,
+                obs_msg_id,
+                complex,
+                remote_port,
+                orig_local_port,
+                false,
+                0x1000_0004,
+            );
             Self::rollback_translated_ports_locked(&mut state, receiver, &rollback_ports);
             return Some(0x1000_0004); // MACH_SEND_TIMED_OUT (queue full)
+        }
+        crate::darwin::flight::record_mach_send(
+            sender.pid,
+            crate::darwin::flight::current_tid(sender),
+            flight_svc,
+            obs_msg_id,
+            complex,
+            remote_port,
+            orig_local_port,
+            true,
+            0,
+        );
+        if crate::darwin::trace_ctl::enabled(
+            crate::darwin::trace_ctl::TRACE_MACH,
+            sender.pid,
+            flight_svc,
+        ) {
+            eprintln!(
+                "[mach_hub] send pid={}->{} svc={} id={obs_msg_id:#x} cplx={} rem={remote_port:#x} rep={orig_local_port:#x}",
+                sender.pid,
+                dest_pid,
+                flight_svc.unwrap_or("-"),
+                u8::from(complex),
+            );
         }
         receiver.workqueue.machport_message_arrived(&receiver.ports, dest_local_port);
         receiver.workqueue.dispatch_manager_message_arrived();

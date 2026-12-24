@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #endif
 
 extern "C" void hm_process_wait_dynamic_thread(const HmProcess *process, uint32_t timeout_ms);
@@ -19,10 +20,148 @@ extern "C" uint64_t hm_process_workqueue_epoch(const HmProcess *process);
 extern "C" void hm_process_wait_workqueue(const HmProcess *process, uint64_t observed_epoch, uint32_t timeout_ms);
 extern "C" void hm_process_wake_workqueue(const HmProcess *process);
 extern "C" uint64_t hm_vpm_presented_frame_count();
+extern "C" void hm_flight_dump_pid(uint32_t pid, size_t max_entries) __attribute__((weak));
+extern "C" size_t hm_flight_format_pid(
+    uint32_t pid, size_t max_entries, char *out, size_t out_cap) __attribute__((weak));
 
 namespace hm::probe {
 
 namespace {
+void EmitCrashTrapsAndFlightFile(
+    uint64_t pid,
+    const char *exe,
+    const char *kind,
+    uint64_t workerId,
+    int sig,
+    int64_t sys,
+    uint64_t pc,
+    uint64_t lr,
+    uint64_t addr,
+    uint64_t cacheBase,
+    const std::string &fullDiag)
+{
+    constexpr size_t kMaxDumpTraps = 64;
+    const size_t first = trapTraceCount < trapTraceCapacity ? 0 : trapTraceNext;
+
+    // Collect indices of the most recent non-(-1000) traps, up to 64.
+    size_t indices[kMaxDumpTraps] {};
+    size_t kept = 0;
+    size_t startIdx = trapTraceCount;
+    for (size_t i = trapTraceCount; i > 0 && kept < kMaxDumpTraps; --i) {
+        const size_t slot = (first + i - 1) % trapTraceCapacity;
+        if (trapTrace[slot].number == -1000) continue;
+        indices[kept++] = slot;
+        startIdx = i - 1;
+    }
+    (void)startIdx;
+    // Reverse so output is chronological (oldest -> newest).
+    std::reverse(indices, indices + kept);
+
+    std::ostringstream hilogTraps;
+    std::ostringstream fileTraps;
+    for (size_t i = 0; i < kept; ++i) {
+        const auto &r = trapTrace[indices[i]];
+        hilogTraps << "[#" << std::dec << r.sequence << " t=" << r.tsUs
+            << " n=" << r.number << " pc=0x" << std::hex << r.pc
+            << " r0=0x" << r.result[0];
+        if (r.number == -47 || r.number == -31) {
+            hilogTraps << " rem=0x" << r.remotePort
+                << " rep=0x" << r.replyPort
+                << " id=0x" << r.msgId;
+        }
+        hilogTraps << " a0=0x" << r.arguments[0]
+            << " a1=0x" << r.arguments[1]
+            << " a2=0x" << r.arguments[2]
+            << " a3=0x" << r.arguments[3] << "] ";
+
+        fileTraps << "#" << std::dec << r.sequence
+            << " ts_us=" << r.tsUs
+            << " num=" << r.number
+            << " disp=" << (r.dispatched ? 1 : 0)
+            << " pc=0x" << std::hex << r.pc
+            << " lr=0x" << r.caller
+            << " r0=0x" << r.result[0]
+            << " r1=0x" << r.result[1];
+        if (r.number == -47 || r.number == -31) {
+            fileTraps << " remote=0x" << r.remotePort
+                << " reply=0x" << r.replyPort
+                << " msg_id=0x" << r.msgId;
+        }
+        for (size_t a = 0; a < std::size(r.arguments); ++a) {
+            fileTraps << " a" << std::dec << a << "=0x" << std::hex << r.arguments[a];
+        }
+        fileTraps << "\n";
+    }
+
+    const std::string hilogStr = hilogTraps.str();
+    if (!hilogStr.empty()) {
+        constexpr size_t kChunk = 750;
+        const size_t totalChunks = (hilogStr.size() + kChunk - 1) / kChunk;
+        for (size_t ci = 0; ci < totalChunks; ++ci) {
+            const size_t off = ci * kChunk;
+            const std::string piece = hilogStr.substr(off, std::min(kChunk, hilogStr.size() - off));
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                "SimWorkqueue traps pid=%{public}llu exe=%{public}s worker=%{public}llu chunk=%{public}zu/%{public}zu: %{public}s",
+                (unsigned long long)pid, exe ? exe : "?", (unsigned long long)workerId,
+                ci + 1, totalChunks, piece.c_str());
+        }
+    }
+
+    if (hm_flight_dump_pid) {
+        hm_flight_dump_pid(static_cast<uint32_t>(pid), 64);
+    }
+
+    // Persist full crash summary + 64-entry thread trap trace + Rust flight log.
+    static constexpr const char *kCrashDir = "/data/storage/el2/base/files/crashes";
+#if defined(__linux__) || defined(__OHOS__)
+    mkdir(kCrashDir, 0755);
+#endif
+    struct timespec wallTs {};
+    clock_gettime(CLOCK_REALTIME, &wallTs);
+    const uint64_t tsSec = static_cast<uint64_t>(wallTs.tv_sec);
+    char crashPath[256] {};
+    std::snprintf(crashPath, sizeof(crashPath), "%s/pid_%llu_%llu.txt",
+        kCrashDir, (unsigned long long)pid, (unsigned long long)tsSec);
+    std::ofstream ofs(crashPath, std::ios::out | std::ios::trunc);
+    if (ofs.is_open()) {
+        ofs << "=== Harmonios Crash Flight Report ===\n"
+            << "pid=" << std::dec << pid
+            << " exe=" << (exe ? exe : "?")
+            << " kind=" << (kind ? kind : "?")
+            << " worker=" << workerId
+            << " signal=" << sig
+            << " syscall=" << sys << "\n"
+            << "pc=0x" << std::hex << pc
+            << " lr=0x" << lr
+            << " address=0x" << addr
+            << " cacheBase=0x" << cacheBase << "\n";
+        ofs << "frames(" << std::dec << faultFrameCount << "):";
+        for (size_t i = 0; i < faultFrameCount; ++i) {
+            ofs << " 0x" << std::hex << faultFrames[i];
+        }
+        ofs << "\n\n=== Thread Trap Trace (last " << std::dec << kept << " entries) ===\n"
+            << fileTraps.str();
+        if (hm_flight_format_pid) {
+            std::vector<char> flightBuf(32768, '\0');
+            const size_t n = hm_flight_format_pid(
+                static_cast<uint32_t>(pid), 64, flightBuf.data(), flightBuf.size());
+            if (n > 0) {
+                ofs << "\n=== Rust Flight Recorder (last 64 events) ===\n";
+                ofs.write(flightBuf.data(), static_cast<std::streamsize>(
+                    std::min(n, flightBuf.size() - 1)));
+                if (flightBuf[std::min(n, flightBuf.size() - 1) - 1] != '\n') ofs << "\n";
+            }
+        }
+        if (!fullDiag.empty()) {
+            ofs << "\n=== Full Fault Diagnostics ===\n" << fullDiag << "\n";
+        }
+        ofs.flush();
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+            "Crash flight report saved: %{public}s (traps=%{public}zu)",
+            crashPath, kept);
+    }
+}
+
 void SetGuestHostThreadName(char prefix, const GuestSessionState *session) {
 #if defined(__linux__) || defined(__OHOS__)
     if (!session) return;
@@ -555,15 +694,18 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                                 (unsigned long long)id, off, chunk.c_str());
                         }
                     }
-                    const size_t trapsPos = fullDiag.find(" traps ");
-                    if (trapsPos != std::string::npos) {
-                        const std::string trapsSnippet = fullDiag.substr(trapsPos, 900);
-                        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
-                            "SimWorkqueue traps pid=%{public}llu exe=%{public}s worker=%{public}llu:%{public}s",
-                            (unsigned long long)CurrentSession().logicalPid,
-                            CurrentSession().customArgv.empty() ? "?" : CurrentSession().customArgv[0].c_str(),
-                            (unsigned long long)id, trapsSnippet.c_str());
-                    }
+                    EmitCrashTrapsAndFlightFile(
+                        CurrentSession().logicalPid,
+                        CurrentSession().customArgv.empty() ? "?" : CurrentSession().customArgv[0].c_str(),
+                        "workqueue",
+                        id,
+                        worker.signal,
+                        worker.syscall,
+                        worker.pc,
+                        worker.lr,
+                        worker.address,
+                        cache ? reinterpret_cast<uintptr_t>(cache->base) : 0ULL,
+                        fullDiag);
                     if (worker.syscall == 1 && faultFrameCount > 0 && faultFrames[0] > 0x80) {
                         uint8_t code[128] {};
                         const uint64_t codeStart = faultFrames[0] - 0x60;
@@ -817,6 +959,18 @@ void GuestWorkers::RunDynamic() {
                 }
                 OH_LOG_Print(LOG_APP,LOG_ERROR,0x484d,"HarmoniosGuest",
                     "Dynamic worker details slot=%{public}u %{public}s",slot,faultDetails.str().c_str());
+                EmitCrashTrapsAndFlightFile(
+                    CurrentSession().logicalPid,
+                    CurrentSession().customArgv.empty() ? "?" : CurrentSession().customArgv[0].c_str(),
+                    "dynamic",
+                    slot,
+                    caughtSignal,
+                    lastSyscall,
+                    faultPc,
+                    faultLr,
+                    faultAddress,
+                    cache ? reinterpret_cast<uintptr_t>(cache->base) : 0ULL,
+                    faultDetails.str());
 
                 if (retireWorker) {
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",
@@ -848,11 +1002,14 @@ bool GuestWorkers::Start() {
         if (requestedWorkers > 0) {
             activeWorkerCount = std::min<size_t>(requestedWorkers, std::size(workers));
         } else if (NeedsDeepWorkerPool(session)) {
-            activeWorkerCount = vthreadPoolEnabled ? 8 : 16;
+            // Keep 16 workers for deep-fanout daemons (lsd, cfprefsd, securityd,
+            // dasd, wifid, chronod) until guest workqueue threads are multiplexed
+            // onto HmVThreadPool; cutting them to 8 starves lsd workloops on boot.
+            activeWorkerCount = 16;
         } else if (session && session->headless.load(std::memory_order_acquire)) {
             activeWorkerCount = IsInteractivePrioritySession(session) ? 8 : (vthreadPoolEnabled ? 4 : 6);
         } else {
-            activeWorkerCount = IsInteractivePrioritySession(session) ? 24 : (vthreadPoolEnabled ? 4 : 8);
+            activeWorkerCount = IsInteractivePrioritySession(session) ? 24 : (vthreadPoolEnabled ? 6 : 8);
         }
         // All mappings are registered before concurrent host threads exist.
         for (size_t i = 0; i < activeWorkerCount; ++i) {

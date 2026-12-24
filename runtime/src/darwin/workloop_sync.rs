@@ -30,24 +30,6 @@ impl State {
         self.0.try_lock().map(|g| g.len()).unwrap_or(0)
     }
 
-    /// Wake an already-registered sync waiter without creating a new entry.
-    /// Used when `NOTE_WL_SYNC_WAKE` hits `ESTALE` under `NOTE_WL_IGNORE_ESTALE`:
-    /// because our transport does not mirror XNU's `dq_state` owner graph,
-    /// skipping the wake outright can leave a waiter parked forever; waking an
-    /// existing waiter makes `libdispatch` safely re-check `dq_state`.
-    pub(super) fn wake_existing(&self, key: Key) {
-        let note = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned();
-        if let Some(note) = note {
-            note.status.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
-            note.condition.notify_all();
-        }
-    }
-
     pub(super) fn change(
         &self,
         key: Key,
@@ -126,6 +108,7 @@ pub(super) fn wait_with_deadline(
         eprintln!("[wl_sync] wait enter woken={}", status.woken);
     }
     if status.woken {
+        status.woken = false;
         return Ok(());
     }
     // Registration and the initial test happen before the guest gate is
@@ -139,6 +122,7 @@ pub(super) fn wait_with_deadline(
             break Err(4); // EINTR, never a successful handoff.
         }
         if status.woken {
+            status.woken = false;
             break Ok(());
         }
         if let Some(limit) = max_wait {
@@ -208,5 +192,26 @@ mod tests {
             state.change((0x4000, MAX_SYNC_WAITERS as u64 + 1), 9, 8, 1),
             Err(35)
         ));
+    }
+
+    #[test]
+    fn wait_consumes_woken_token_so_reuse_without_delete_blocks() {
+        let state = Arc::new(State::default());
+        let key = (0x4000, 0x1203);
+        state.change(key, 9, 8, 2).unwrap();
+        let note = state.change(key, 9, 4, 1).unwrap().unwrap();
+        assert_eq!(wait(&note, &AtomicBool::new(false), None, None), Ok(()));
+
+        // Second wait on the same (wl, ident) without EV_DELETE must block until woken again.
+        let note2 = state.change(key, 9, 4, 1).unwrap().unwrap();
+        let (send, recv) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            send.send(wait(&note2, &AtomicBool::new(false), None, None))
+                .unwrap();
+        });
+        assert!(recv.recv_timeout(Duration::from_millis(30)).is_err());
+        state.change(key, 9, 8, 2).unwrap();
+        assert_eq!(recv.recv_timeout(Duration::from_secs(1)).unwrap(), Ok(()));
+        worker.join().unwrap();
     }
 }

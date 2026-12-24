@@ -884,25 +884,27 @@ impl State {
             && (super::xpc::local_message_waiting(process, port)
                 || process.vpm_inbox.has_pending_for(&process.ports, port));
         if enabled && has_waiting {
-            if process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+            if super::trace_ctl::enabled(super::trace_ctl::TRACE_MACH, process.pid, None)
+                || (process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some())
+            {
                 eprintln!(
-                    "[kevent] pid=1 mp rearm wl={workloop:#x} port={port:#x} flags={:#x} cur={cur_flags:#x}",
-                    note.flags
+                    "[kevent] pid={} mp rearm wl={workloop:#x} port={port:#x} flags={:#x} cur={cur_flags:#x}",
+                    process.pid, note.flags
                 );
             }
             registration.ready.store(true, Ordering::Release);
             if workloop != Self::ANON_MACHPORT_WORKLOOP {
                 self.wake_workers();
             }
-        } else if process.pid == 1
-            && existing.is_some()
+        } else if existing.is_some()
             && note.flags & (EV_ENABLE | EV_DELETE | EV_ADD) != 0
-            && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+            && (super::trace_ctl::enabled(super::trace_ctl::TRACE_MACH, process.pid, None)
+                || (process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()))
         {
             if process.vpm_inbox.has_pending_for(&process.ports, port) {
                 eprintln!(
-                    "[kevent] pid=1 mp update-with-pending wl={workloop:#x} port={port:#x} flags={:#x} cur={cur_flags:#x} enabled={enabled} valid={port_valid}",
-                    note.flags
+                    "[kevent] pid={} mp update-with-pending wl={workloop:#x} port={port:#x} flags={:#x} cur={cur_flags:#x} enabled={enabled} valid={port_valid}",
+                    process.pid, note.flags
                 );
             }
         }
@@ -1073,9 +1075,20 @@ impl State {
                 continue;
             }
             let has_more = ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident);
-            if process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+            super::flight::record_machport_ev(
+                process.pid,
+                threads::id(process),
+                workloop,
+                u64::from(ident),
+                reg_flags,
+                0,
+            );
+            if super::trace_ctl::enabled(super::trace_ctl::TRACE_MACH, process.pid, None)
+                || (process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some())
+            {
                 eprintln!(
-                    "[kevent] pid=1 mp fire wl=mgr ident={ident:#x} reg_flags={reg_flags:#x} has_more={has_more}"
+                    "[kevent] pid={} mp fire wl={workloop:#x} ident={ident:#x} reg_flags={reg_flags:#x} has_more={has_more}",
+                    process.pid
                 );
             }
             if reg_flags & (u32::from(EV_DISPATCH) | u32::from(EV_ONESHOT)) != 0 {
@@ -1714,10 +1727,20 @@ fn dispatch_changes(
                 let res = process
                     .workqueue
                     .apply_machport(process, wl_id, note, &event);
-                if process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+                super::flight::record_machport_ev(
+                    process.pid,
+                    threads::id(process),
+                    wl_id,
+                    note.ident,
+                    note.fflags,
+                    res.err().map(|e| e as i32).unwrap_or(0),
+                );
+                if super::trace_ctl::enabled(super::trace_ctl::TRACE_MACH, process.pid, None)
+                    || (process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some())
+                {
                     eprintln!(
-                        "[kevent] pid=1 apply_machport wl={wl_id:#x} port={:#x} flags={:#x} res={res:?}",
-                        note.ident, note.flags
+                        "[kevent] pid={} apply_machport wl={wl_id:#x} port={:#x} flags={:#x} res={res:?}",
+                        process.pid, note.ident, note.flags
                     );
                 }
                 if let Err(err) = res {
@@ -1735,7 +1758,7 @@ fn dispatch_changes(
                 return process.workqueue.apply_timer(process, &event);
             }
             let command = note.fflags & NOTE_WL_COMMANDS_MASK;
-            if std::env::var_os("HM_TRACE_WL").is_some()
+            if super::trace_ctl::wl_enabled(process.pid)
                 && note.filter == EVFILT_WORKLOOP
                 && matches!(command, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE)
             {
@@ -1819,16 +1842,7 @@ fn dispatch_changes(
             };
             match error {
                 Some(70) if note.fflags & 0x100 != 0 => {
-                    if workloop
-                        && (note.fflags & NOTE_WL_COMMANDS_MASK) == NOTE_WL_SYNC_WAKE
-                        && frame.arguments[0] != note.ident
-                    {
-                        process
-                            .workqueue
-                            .sync
-                            .wake_existing((frame.arguments[0], note.ident));
-                    }
-                    if std::env::var_os("HM_TRACE_WL").is_some()
+                    if super::trace_ctl::wl_enabled(process.pid)
                         && (note.fflags & NOTE_WL_COMMANDS_MASK) == NOTE_WL_SYNC_WAKE
                     {
                         eprintln!(
@@ -1839,7 +1853,7 @@ fn dispatch_changes(
                     Ok(())
                 }
                 Some(error) => {
-                    if std::env::var_os("HM_TRACE_WL").is_some() {
+                    if super::trace_ctl::wl_enabled(process.pid) {
                         eprintln!(
                             "[kevent] wl-err={error} pid={} wl={:#x} ident={:#x} fflags={:#x}",
                             process.pid, frame.arguments[0], note.ident, note.fflags
@@ -1852,6 +1866,20 @@ fn dispatch_changes(
         } else {
             apply()
         };
+        if note.filter == EVFILT_WORKLOOP {
+            let wl_cmd = note.fflags & NOTE_WL_COMMANDS_MASK;
+            if matches!(wl_cmd, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE) {
+                super::flight::record_wl_sync(
+                    process.pid,
+                    threads::id(process),
+                    wl_cmd == NOTE_WL_SYNC_WAKE,
+                    if workloop { frame.arguments[0] } else { 0 },
+                    note.ident,
+                    note.fflags,
+                    result.err().map(|e| e as i32).unwrap_or(0),
+                );
+            }
+        }
         if let Err(error) = result {
             // ESTALE (70) on EVFILT_WORKLOOP is normal XNU debounce when userspace
             // changed dq_state concurrently; avoid spamming stderr[fatal].
@@ -2177,9 +2205,20 @@ impl State {
                 continue;
             }
             let has_more = ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident);
-            if process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+            super::flight::record_machport_ev(
+                process.pid,
+                threads::id(process),
+                Self::ANON_MACHPORT_WORKLOOP,
+                u64::from(ident),
+                reg_flags,
+                0,
+            );
+            if super::trace_ctl::enabled(super::trace_ctl::TRACE_MACH, process.pid, None)
+                || (process.pid == 1 && std::env::var_os("HM_TRACE_BOOTSTRAP").is_some())
+            {
                 eprintln!(
-                    "[kevent] pid=1 mp fire wl=mgr ident={ident:#x} reg_flags={reg_flags:#x} has_more={has_more}"
+                    "[kevent] pid={} mp fire wl=mgr ident={ident:#x} reg_flags={reg_flags:#x} has_more={has_more}",
+                    process.pid
                 );
             }
             if reg_flags & (u32::from(EV_DISPATCH) | u32::from(EV_ONESHOT)) != 0 {

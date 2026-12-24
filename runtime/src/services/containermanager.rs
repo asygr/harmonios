@@ -91,6 +91,7 @@ impl ContainerManagerService {
     }
 
     fn ensure_container_dirs(process: &Process, base_dir: &[u8], full_path: &[u8]) {
+        Self::mkdir_guest(process, b"/HarmoniosData");
         if !base_dir.is_empty() {
             Self::mkdir_guest(process, base_dir);
         }
@@ -118,7 +119,11 @@ impl ContainerManagerService {
         path_buf: &'a mut [u8; 224],
     ) -> (&'static [u8], &'a [u8]) {
         let (base_dir, prefix): (&'static [u8], &'static [u8]) = match class {
-            2 => (b"", b"/HarmoniosData"),
+            2 if safe_id == b"default" => (b"", b"/HarmoniosData"),
+            2 => (
+                b"/HarmoniosData/AppData",
+                b"/HarmoniosData/AppData/",
+            ),
             7 => (
                 b"/HarmoniosData/GroupContainers",
                 b"/HarmoniosData/GroupContainers/",
@@ -140,7 +145,7 @@ impl ContainerManagerService {
                 b"/HarmoniosData/Containers/",
             ),
         };
-        if class == 2 {
+        if class == 2 && safe_id == b"default" {
             path_buf[..prefix.len()].copy_from_slice(prefix);
             return (base_dir, &path_buf[..prefix.len()]);
         }
@@ -148,6 +153,54 @@ impl ContainerManagerService {
         path_buf[..prefix.len()].copy_from_slice(prefix);
         path_buf[prefix.len()..prefix.len() + copy_len].copy_from_slice(&safe_id[..copy_len]);
         (base_dir, &path_buf[..prefix.len() + copy_len])
+    }
+
+    fn extract_persona<'a>(root: crate::xpc::Value<'a>, class: u64) -> &'a [u8] {
+        if let Some(p) = Self::extract_persona_depth(root, 0) {
+            if !p.is_empty() && p != b"com.apple.containermanager.all-personas" {
+                return p;
+            }
+        }
+        // User/app container classes use the standard iOS personal persona UUID
+        // (`FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5`) when the caller omits it;
+        // system/daemon classes use an empty persona string.
+        if matches!(class, 1 | 2 | 4 | 7) {
+            b"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5"
+        } else {
+            b""
+        }
+    }
+
+    fn extract_persona_depth<'a>(root: crate::xpc::Value<'a>, depth: usize) -> Option<&'a [u8]> {
+        for key in [b"PersonaUniqueString".as_slice(), b"Persona".as_slice()] {
+            if let Some(val) = XpcDecoder::dictionary_get(root, key) {
+                if val.kind == XPC_TYPE_STRING {
+                    return Some(val.body.strip_suffix(b"\0").unwrap_or(val.body));
+                }
+            }
+        }
+        if let Some(arr) = XpcDecoder::dictionary_get(root, b"PersonaUniqueStrings") {
+            if arr.kind == XPC_TYPE_ARRAY && arr.count > 0 {
+                let mut cursor = 0;
+                let mut budget = 32;
+                if let Some(first) = XpcDecoder::parse_value(arr.body, &mut cursor, 0, &mut budget)
+                {
+                    if first.kind == XPC_TYPE_STRING {
+                        return Some(first.body.strip_suffix(b"\0").unwrap_or(first.body));
+                    }
+                }
+            }
+        }
+        if depth < 2 {
+            if let Some(query) = XpcDecoder::dictionary_get(root, b"Query") {
+                if query.kind == crate::xpc::XPC_TYPE_DICTIONARY {
+                    if let Some(nested) = Self::extract_persona_depth(query, depth + 1) {
+                        return Some(nested);
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn extract_identifier<'a>(root: crate::xpc::Value<'a>) -> &'a [u8] {
@@ -212,70 +265,228 @@ impl ContainerManagerService {
         request.get(payload_offset..)
     }
 
+    fn parse_uuid_str(s: &str) -> Option<[u8; 16]> {
+        let mut hex = [0u8; 32];
+        let mut n = 0usize;
+        for b in s.bytes() {
+            if b == b'-' {
+                continue;
+            }
+            if n >= 32 {
+                return None;
+            }
+            hex[n] = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return None,
+            };
+            n += 1;
+        }
+        if n != 32 {
+            return None;
+        }
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            out[i] = (hex[i * 2] << 4) | hex[i * 2 + 1];
+        }
+        Some(out)
+    }
+
+    fn scan_user_bundle_containers(
+        filter_id: &[u8],
+    ) -> Vec<(String, String, [u8; 16], String, String)> {
+        let ios_root = crate::darwin::vpm_proc::ios_root();
+        if ios_root.is_empty() {
+            return Vec::new();
+        }
+        let bundle_dir = std::path::Path::new(&ios_root)
+            .join("private/var/containers/Bundle/Application");
+        let Ok(entries) = std::fs::read_dir(&bundle_dir) else {
+            return Vec::new();
+        };
+        let wildcard = filter_id.is_empty() || filter_id == b"default";
+        let mut results = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(uuid_name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                continue;
+            };
+            let meta_path = path.join(".com.apple.mobile_container_manager.metadata.plist");
+            let mut bundle_id: Option<String> = None;
+            let mut persona = "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5".to_string();
+            if let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_file(&meta_path) {
+                if let Some(id) = dict
+                    .get("MCMMetadataIdentifier")
+                    .and_then(|v| v.as_string())
+                {
+                    bundle_id = Some(id.to_string());
+                }
+                if let Some(p) = dict
+                    .get("MCMMetadataUserIdentity")
+                    .and_then(|v| v.as_dictionary())
+                    .and_then(|d| d.get("personaUniqueString"))
+                    .and_then(|v| v.as_string())
+                {
+                    persona = p.to_string();
+                }
+            }
+            if bundle_id.is_none() {
+                if let Ok(sub) = std::fs::read_dir(&path) {
+                    for item in sub.flatten() {
+                        let p = item.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("app") {
+                            let info = p.join("Info.plist");
+                            if let Ok(plist::Value::Dictionary(d)) = plist::Value::from_file(&info)
+                            {
+                                if let Some(id) =
+                                    d.get("CFBundleIdentifier").and_then(|v| v.as_string())
+                                {
+                                    bundle_id = Some(id.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(id) = bundle_id else {
+                continue;
+            };
+            if !wildcard && id.as_bytes() != filter_id {
+                continue;
+            }
+            let uuid = Self::parse_uuid_str(&uuid_name)
+                .unwrap_or_else(|| Self::deterministic_uuid(1, id.as_bytes()));
+            let guest_path = format!("/private/var/containers/Bundle/Application/{uuid_name}");
+            results.push((id, persona, uuid, uuid_name, guest_path));
+        }
+        results
+    }
+
+    fn build_container_set_entries(
+        out: &mut [u8],
+        class: u64,
+        entries: &[(&[u8], &[u8], [u8; 16], &[u8], &[u8])],
+    ) -> Option<usize> {
+        // Binary `container_object_set_t` layout verified from iOS 27.3
+        // `libsystem_containermanager.dylib` and `MIMCMContainer`:
+        // - `0x00..0x18`: header (`count` at `0x08..0x0c`)
+        // - `0x18..`: `count` entries of `0x34` bytes, padded to 8 bytes -> `table_off`
+        //   - `entry[0x00..0x10]`: UUID
+        //   - `entry[0x10]`: flags (`0x40` = existed | class bits 0..5)
+        //   - `entry[0x11]`: null/deleted mask (`0x00` = all string slots present)
+        //   - `entry[0x18..0x20]`: ContainerClass
+        // - `table_off..table_off+0x18`: string table header (`flags=0` at +6,
+        //   `bit_width=64` at +7, `string_count = count * 6` at +8..+12)
+        // - `table_off+0x18..`: `count * 6` u64 LE offsets relative to `strings_data_off`
+        //   - slot 0: identifier
+        //   - slot 1: personaUniqueString
+        //   - slot 2: uniquePathComponent (UUID string)
+        //   - slot 3: path
+        //   - slots 4..5: empty string
+        // - `strings_data_off..`: NUL-terminated UTF-8 strings
+        const HDR_LEN: usize = 0x18;
+        const ENTRY_STRIDE: usize = 0x34;
+        const STRINGS_HDR: usize = 0x18;
+        const SLOTS_PER_ENTRY: usize = 6;
+
+        let count = entries.len();
+        let table_off = HDR_LEN + ((count * ENTRY_STRIDE + 7) & !7);
+        let num_slots = count * SLOTS_PER_ENTRY;
+        let strings_data_off = table_off + STRINGS_HDR + num_slots * 8;
+        if strings_data_off + 1 > out.len() {
+            return None;
+        }
+        out[..strings_data_off].fill(0);
+        out[0x08..0x0c].copy_from_slice(&(count as u32).to_le_bytes());
+
+        // Write string table header
+        out[table_off + 0x06] = 0; // uncompressed raw offsets
+        out[table_off + 0x07] = 64; // 64-bit offsets
+        out[table_off + 0x08..table_off + 0x0c]
+            .copy_from_slice(&(num_slots as u32).to_le_bytes());
+
+        // Reserve offset 0 as shared empty string `""`
+        let mut str_cursor = 1usize;
+        out[strings_data_off] = 0;
+
+        for (i, &(id, persona, uuid, uuid_str, path)) in entries.iter().enumerate() {
+            let eoff = HDR_LEN + i * ENTRY_STRIDE;
+            out[eoff..eoff + 16].copy_from_slice(&uuid);
+            out[eoff + 0x10] = (class as u8) & 0x3f; // bit 6 (0x40) is transient; keep clear for permanent containers
+            out[eoff + 0x11] = 0x00;
+            out[eoff + 0x18..eoff + 0x20].copy_from_slice(&class.to_le_bytes());
+
+            let append_str = |buf: &mut [u8], cursor: &mut usize, s: &[u8]| -> Option<usize> {
+                if s.is_empty() {
+                    return Some(0);
+                }
+                let start = *cursor;
+                let end = start + s.len() + 1;
+                if strings_data_off + end > buf.len() {
+                    return None;
+                }
+                buf[strings_data_off + start..strings_data_off + start + s.len()]
+                    .copy_from_slice(s);
+                buf[strings_data_off + start + s.len()] = 0;
+                *cursor = end;
+                Some(start)
+            };
+
+            let id_off = append_str(out, &mut str_cursor, id)?;
+            let persona_off = append_str(out, &mut str_cursor, persona)?;
+            let uuid_off = append_str(out, &mut str_cursor, uuid_str)?;
+            let path_off = append_str(out, &mut str_cursor, path)?;
+
+            let slot_offsets = [id_off, persona_off, uuid_off, path_off, 0, 0];
+            for (s, &off) in slot_offsets.iter().enumerate() {
+                let pos = table_off + STRINGS_HDR + (i * SLOTS_PER_ENTRY + s) * 8;
+                out[pos..pos + 8].copy_from_slice(&(off as u64).to_le_bytes());
+            }
+        }
+        Some(strings_data_off + str_cursor)
+    }
+
     fn build_container_set_data(
         out: &mut [u8],
         class: u64,
         identifier: &[u8],
+        persona: &[u8],
         path: &[u8],
         uuid: &[u8; 16],
         uuid_str: &[u8; 36],
     ) -> Option<usize> {
-        // Binary `container_object_set_t` layout verified from iOS 27.3
-        // `libsystem_containermanager.dylib` (`0x20a48da1c`, `0x20a491d8c`,
-        // `0x20a48d7a4`, `0x20a495764`):
-        // - `0x00..0x18`: header (`count = 1` at `0x08..0x0c`)
-        // - `0x18..0x4c`: 1 entry of 0x34 bytes (padded to 0x38 -> table at 0x50)
-        //   - `entry[0x00..0x10]`: UUID
-        //   - `entry[0x10]`: flags (`0x40` = existed)
-        //   - `entry[0x11]`: null/deleted mask (`0x00` = all string slots present)
-        //   - `entry[0x18..0x20]`: ContainerClass
-        // - `0x50..0x68`: string table header (`flags = 0` at +0x06,
-        //   `bit_width = 64` at +0x07, `string_count = 6` at +0x08..0x0c)
-        // - `0x68..0x98`: 6 * u64 LE offsets relative to `0x98`
-        //   - slot 0: identifier
-        //   - slot 1: path
-        //   - slot 2: unique path component (UUID string)
-        //   - slots 3..5: empty string
-        // - `0x98..`: NUL-terminated UTF-8 strings
-        const HDR_LEN: usize = 0x18;
-        const ENTRY_STRIDE: usize = 0x34;
-        const TABLE_OFF: usize = HDR_LEN + ((ENTRY_STRIDE + 7) & !7); // 0x50
-        const STRINGS_HDR: usize = 0x18;
-        const NUM_SLOTS: usize = 6;
-        const STRINGS_DATA_OFF: usize = TABLE_OFF + STRINGS_HDR + NUM_SLOTS * 8; // 0x98
-
-        let id_off = 0usize;
-        let path_off = id_off + identifier.len() + 1;
-        let uuid_off = path_off + path.len() + 1;
-        let empty_off = uuid_off + uuid_str.len() + 1;
-        let total_len = STRINGS_DATA_OFF + empty_off + 1;
-        if total_len > out.len() {
-            return None;
+        if class == 1 {
+            // User app bundle containers: enumerate real UUID bundles under
+            // `/private/var/containers/Bundle/Application` instead of fabricating
+            // empty `/HarmoniosData/Containers/<id>` dirs.
+            let found = Self::scan_user_bundle_containers(identifier);
+            let refs: Vec<(&[u8], &[u8], [u8; 16], &[u8], &[u8])> = found
+                .iter()
+                .map(|(id, p, u, ustr, gpath)| {
+                    (
+                        id.as_bytes(),
+                        p.as_bytes(),
+                        *u,
+                        ustr.as_bytes(),
+                        gpath.as_bytes(),
+                    )
+                })
+                .collect();
+            return Self::build_container_set_entries(out, class, &refs);
         }
-        out[..total_len].fill(0);
-        // Set header
-        out[0x08..0x0c].copy_from_slice(&1u32.to_le_bytes());
-        // Entry 0
-        out[HDR_LEN..HDR_LEN + 16].copy_from_slice(uuid);
-        out[HDR_LEN + 0x10] = 0x40 | ((class as u8) & 0x3f); // existed (bit 6) | class (bits 0..5)
-        out[HDR_LEN + 0x11] = 0x00; // no deleted/missing string slots
-        out[HDR_LEN + 0x18..HDR_LEN + 0x20].copy_from_slice(&class.to_le_bytes());
-        // String table header
-        out[TABLE_OFF + 0x06] = 0; // uncompressed raw offsets
-        out[TABLE_OFF + 0x07] = 64; // 64-bit offsets
-        out[TABLE_OFF + 0x08..TABLE_OFF + 0x0c].copy_from_slice(&(NUM_SLOTS as u32).to_le_bytes());
-        let offsets = [id_off, path_off, uuid_off, path_off, empty_off, empty_off];
-        for (i, &off) in offsets.iter().enumerate() {
-            let pos = TABLE_OFF + STRINGS_HDR + i * 8;
-            out[pos..pos + 8].copy_from_slice(&(off as u64).to_le_bytes());
+        if class == 14 {
+            return Self::build_container_set_entries(out, class, &[]);
         }
-        out[STRINGS_DATA_OFF + id_off..STRINGS_DATA_OFF + id_off + identifier.len()]
-            .copy_from_slice(identifier);
-        out[STRINGS_DATA_OFF + path_off..STRINGS_DATA_OFF + path_off + path.len()]
-            .copy_from_slice(path);
-        out[STRINGS_DATA_OFF + uuid_off..STRINGS_DATA_OFF + uuid_off + uuid_str.len()]
-            .copy_from_slice(uuid_str);
-        Some(total_len)
+        Self::build_container_set_entries(
+            out,
+            class,
+            &[(identifier, persona, *uuid, uuid_str.as_slice(), path)],
+        )
     }
 
     pub fn build_reply(
@@ -285,13 +496,14 @@ impl ContainerManagerService {
         cmd: u64,
         class: u64,
         identifier: &[u8],
+        persona: &[u8],
         path: &[u8],
     ) -> Option<usize> {
         let uuid = Self::deterministic_uuid(class, identifier);
         let mut uuid_str = [0u8; 36];
         Self::format_uuid_component(&uuid, &mut uuid_str);
 
-        let mut meta_dict_buf = [0u8; 384];
+        let mut meta_dict_buf = [0u8; 512];
         let mut mdict = XpcDictValueBuilder::new(&mut meta_dict_buf)?;
         mdict.put_string(b"ContainerMetadataPath", path)?;
         mdict.put_bool(b"ContainerMetadataExisted", true)?;
@@ -299,7 +511,7 @@ impl ContainerManagerService {
         mdict.put_string(b"ContainerMetadataSandboxToken", b"")?;
         let mdict_len = mdict.finish();
 
-        let mut container_dict_buf = [0u8; 896];
+        let mut container_dict_buf = [0u8; 1536];
         let mut cdict = XpcDictValueBuilder::new(&mut container_dict_buf)?;
         cdict.put_uint64(b"ContainerClass", class)?;
         cdict.put_string(b"ContainerIdentifier", identifier)?;
@@ -313,7 +525,7 @@ impl ContainerManagerService {
         cdict.put_raw_value(b"ContainerMetadata", &meta_dict_buf[..mdict_len])?;
         let cdict_len = cdict.finish();
 
-        let mut arr_buf = [0u8; 960];
+        let mut arr_buf = [0u8; 1600];
         let mut arr = XpcArrayValueBuilder::new(&mut arr_buf)?;
         arr.push_raw_value(&container_dict_buf[..cdict_len])?;
         let arr_len = arr.finish();
@@ -333,11 +545,12 @@ impl ContainerManagerService {
             // container_query_execute (Command 39) reads ReplyContainerSet as a
             // packed binary `xpc_data` (`container_object_set_t`), plus
             // ReplyFlags and ReplyGeneration.
-            let mut set_buf = [0u8; 512];
+            let mut set_buf = [0u8; 6144];
             let set_len = Self::build_container_set_data(
                 &mut set_buf,
                 class,
                 identifier,
+                persona,
                 path,
                 &uuid,
                 &uuid_str,
@@ -421,13 +634,16 @@ impl SystemService for ContainerManagerService {
             .and_then(XpcDecoder::integer)
             .unwrap_or(7);
         let raw_id = Self::extract_identifier(root);
+        let persona = Self::extract_persona(root, class);
         let mut safe_buf = [0u8; 128];
         let safe_len = Self::sanitize_identifier(raw_id, &mut safe_buf);
         let safe_id = &safe_buf[..safe_len];
 
         let mut path_buf = [0u8; 224];
         let (base_dir, full_path) = Self::container_path(class, safe_id, &mut path_buf);
-        Self::ensure_container_dirs(process, base_dir, full_path);
+        if !matches!(class, 1 | 14) {
+            Self::ensure_container_dirs(process, base_dir, full_path);
+        }
 
         console_line(
             process,
@@ -441,7 +657,7 @@ impl SystemService for ContainerManagerService {
         );
 
         let is_pipe = id == XPC_PIPE_REQUEST;
-        let len = Self::build_reply(reply_buf, reply_port, is_pipe, cmd, class, raw_id, full_path)?;
+        let len = Self::build_reply(reply_buf, reply_port, is_pipe, cmd, class, raw_id, persona, full_path)?;
         Some(MachServiceResult::Reply(len))
     }
 
@@ -485,13 +701,16 @@ impl SystemService for ContainerManagerService {
             .and_then(XpcDecoder::integer)
             .unwrap_or(7);
         let raw_id = Self::extract_identifier(root);
+        let persona = Self::extract_persona(root, class);
         let mut safe_buf = [0u8; 128];
         let safe_len = Self::sanitize_identifier(raw_id, &mut safe_buf);
         let safe_id = &safe_buf[..safe_len];
 
         let mut path_buf = [0u8; 224];
         let (base_dir, full_path) = Self::container_path(class, safe_id, &mut path_buf);
-        Self::ensure_container_dirs(process, base_dir, full_path);
+        if !matches!(class, 1 | 14) {
+            Self::ensure_container_dirs(process, base_dir, full_path);
+        }
 
         console_line(
             process,
@@ -504,7 +723,7 @@ impl SystemService for ContainerManagerService {
             ),
         );
 
-        Self::build_reply(reply_buf, reply_port, false, cmd, class, raw_id, full_path)
+        Self::build_reply(reply_buf, reply_port, false, cmd, class, raw_id, persona, full_path)
     }
 }
 
@@ -522,6 +741,7 @@ mod tests {
             0,
             7,
             b"group.com.apple.notes",
+            b"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5",
             b"/HarmoniosData/GroupContainers/group.com.apple.notes",
         )
         .expect("build_reply");
@@ -563,6 +783,7 @@ mod tests {
             39,
             13,
             b"systemgroup.com.apple.lsd.iconscache",
+            b"",
             b"/HarmoniosData/SystemGroupContainers/systemgroup.com.apple.lsd.iconscache",
         )
         .expect("build_reply cmd=39");
@@ -572,7 +793,7 @@ mod tests {
         let set = XpcDecoder::dictionary_get(root, b"ReplyContainerSet").expect("ReplyContainerSet");
         assert_eq!(set.kind, crate::xpc::XPC_TYPE_DATA);
         assert_eq!(word(set.body, 0x08), Some(1));
-        assert_eq!(set.body[0x18 + 0x10], 0x40 | 13);
+        assert_eq!(set.body[0x18 + 0x10], 13);
     }
 
     #[test]

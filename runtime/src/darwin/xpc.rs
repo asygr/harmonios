@@ -1967,6 +1967,15 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             if let Some(result) = receive_ready(process, frame, vector) {
                 return Some(result);
             }
+            // Deliver a real XNU MACH_NOTIFY_SEND_ONCE (msgh_id=71) instead of
+            // synthetic MACH_RCV_PORT_CHANGED (0x10004006): libdispatch's
+            // `_dispatch_mach_send_and_wait_for_reply` skips `LIST_REMOVE(dmr)`
+            // on 0x10004006 (assuming another thread already cancelled & unlinked
+            // it), leaking a dangling stack `dmr` onto `dmr_reply_list`.
+            let _ = enqueue_kernel_notification(process, port, 71, None);
+            if let Some(result) = receive_ready(process, frame, vector) {
+                return Some(result);
+            }
             return Some(0x1000_4006);
         }
         // Unconnected synchronous XPC waits (e.g. BiometricKitXPCClient ->
@@ -1977,9 +1986,9 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // `a6 = 0x4000`) while holding `@synchronized(self)`. That leaks 10-17
         // SpringBoard workers onto `objc_sync_enter` and eventually deadlocks
         // SpringBoard's main thread on the Apple logo. Unblock after 200ms with
-        // MACH_RCV_PORT_CHANGED (0x10004006) so libdispatch returns
-        // XPC_ERROR_CONNECTION_INTERRUPTED and BiometricKit releases its lock
-        // quickly (SpringBoard makes ~15-20 serialized BiometricKit calls at boot).
+        // real XNU MACH_NOTIFY_SEND_ONCE (msgh_id=71) so libdispatch cleanly
+        // unlinks its stack `dmr`, returns XPC_ERROR_CONNECTION_INTERRUPTED, and
+        // releases its lock without corrupting `dm_send_refs->dmr_reply_list`.
         if should_unblock_local_only_sync_reply_wait(
             process,
             port,
@@ -1990,6 +1999,10 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             vector,
             started.elapsed(),
         ) {
+            let _ = enqueue_kernel_notification(process, port, 71, None);
+            if let Some(result) = receive_ready(process, frame, vector) {
+                return Some(result);
+            }
             return Some(0x1000_4006);
         }
         if !logged_sim_wait
@@ -2553,7 +2566,7 @@ mod tests {
     fn unreplied_single_reply_port_returns_port_died() {
         unsafe extern "C" fn leave() {}
         unsafe extern "C" fn enter() {}
-        let mut memory = [0u8; 8192];
+        let mut memory = vec![0u8; 32768];
         let mut process = Process::new(42, 1, 99);
         process.host_context = memory.as_mut_ptr().cast();
         process.copy_out = Some(write);
@@ -2562,10 +2575,11 @@ mod tests {
         let reply_port = process.ports.construct(0x1000).unwrap();
         let frame = TrapFrame {
             number: -47,
-            arguments: [4096, 0x0700_420e, 0, 0, 0, u64::from(reply_port) << 32, 512, 0],
+            arguments: [4096, 0x4_0700_020e, 0, 0, 0, u64::from(reply_port) << 32, 0x4000, 0],
             ..Default::default()
         };
-        assert_eq!(receive(&process, &frame), Some(0x1000_4006));
+        assert_eq!(receive(&process, &frame), Some(0));
+        assert_eq!(word(&memory[4096..], 20), Some(71));
     }
 
     #[test]

@@ -1026,24 +1026,6 @@ pub fn try_ioctl(process: &Process, frame: &mut TrapFrame, req: u32, arg: u64) -
             } else {
                 handle_set_a80211(process, &buf)
             };
-            #[cfg(target_os = "linux")]
-            {
-                static A80211_LOG_COUNT: std::sync::atomic::AtomicU32 =
-                    std::sync::atomic::AtomicU32::new(0);
-                if A80211_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
-                    extern "C" {
-                        fn hm_hw_log_str(msg: *const std::ffi::c_char);
-                    }
-                    let op = if req == SIOCGA80211 { "GET" } else { "SET" };
-                    let line = format!(
-                        "SimWifiIoctl: pid={} op={} type={} res={:?}",
-                        process.pid, op, a_type, res
-                    );
-                    if let Ok(cs) = std::ffi::CString::new(line) {
-                        unsafe { hm_hw_log_str(cs.as_ptr()); }
-                    }
-                }
-            }
             match res {
                 Ok(()) => Some(process.complete_bsd_ok(frame, 0)),
                 Err(e) => Some(process.complete_bsd_errno(frame, e)),
@@ -1076,24 +1058,6 @@ pub unsafe extern "C" fn hm_wifi_set_report(
     if !bssid_ptr.is_null() {
         let src = std::slice::from_raw_parts(bssid_ptr, 6);
         bssid.copy_from_slice(src);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        static WIFI_REP_LOG_COUNT: std::sync::atomic::AtomicU32 =
-            std::sync::atomic::AtomicU32::new(0);
-        if WIFI_REP_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
-            extern "C" {
-                fn hm_hw_log_str(msg: *const std::ffi::c_char);
-            }
-            let ssid_s = String::from_utf8_lossy(&ssid);
-            let line = format!(
-                "SimWifiReport: powered={} assoc={} rssi={} freq={} speed={} sec={} ssid={}",
-                powered, associated, rssi, frequency, link_speed, security, ssid_s
-            );
-            if let Ok(cs) = std::ffi::CString::new(line) {
-                unsafe { hm_hw_log_str(cs.as_ptr()); }
-            }
-        }
     }
     update_report(WifiReport {
         powered,

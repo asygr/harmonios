@@ -40,6 +40,8 @@ for p in \
   $V/db/launchd.db \
   $V/db/com.apple.xpc.launchd \
   $V/db/lsd \
+  $F/ios-root/HarmoniosData \
+  $F/ios-root/private/preboot/DiagnosticsSupport \
   $F/guest-data \
   $F/guest-icons \
   $F/crash-logs \

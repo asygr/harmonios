@@ -1,3 +1,32 @@
+### 2026-12-24 主模拟器（`iPhone14,8` / iOS 27.3 `24C69`）**`v1001410` 恢复苹果原生 `containermanagerd` 彻底修复"主屏只有 3 个 App"回归（44+ 系统 App + Bad Piggies / Minecraft 全部回归，热启 `22.64s` / 滑屏 `98.7fps`）**
+
+- **已部署验证（`10.0.0.140:37269` `MRT-AL10`，`vCode 1001410`）**：
+  1. **根因定位（`223acb9` 回归）**：
+     - 实机 `probe po SpringBoard "[LSApplicationProxy applicationProxyForIdentifier:]"` 证实 `Calculator`、`Safari`、`AppStore` 等全部 42 个可卸载系统 App 被注册为 `file:///System/Library/AppPlaceholders/*.app <placeholder>`，而只有 15 个非沙盒不可卸载 App（含主屏可见的 `Photos`/`Camera`/`Settings`）注册为 `<installed>`。
+     - 追溯提交历史发现 `223acb9` 将 `com.apple.containermanagerd` 和 `com.apple.containermanagerd.system` 无条件加入 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 的 `NativeServiceKind::Parked`，导致即便苹果原生 `/usr/libexec/containermanagerd` 与 `containermanagerd_system` 已在运行，所有 XPC 请求仍被劫持进极简 Rust 假实现 [containermanager.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/containermanager.rs)（且该假实现将 `entry[0x10]` bit 6 `0x40`（`transient`）误当 `existed` 置位，导致 `installd` 将所有容器识别为 `temp-app` / `temp-appData` 并在 `dealloc` 尝试删除）。
+  2. **修复与实机验收**：
+     - 从 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) `NativeServiceKind::Parked` 移除 `com.apple.containermanagerd` 与 `com.apple.containermanagerd.system`，恢复苹果原生双守护进程接管；同时修正 [containermanager.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/containermanager.rs) 供单应用模式使用的 `slot 1`（`personaUniqueString`）、`entry[0x10]` 非 transient 标志、每 App 独立 `class=2` 路径及 `class=1` 用户包枚举。
+     - 清空旧 `HarmoniosData` / `LastBuildInfo.plist` / `references.sqlite3*` / `InternalDaemon` 缓存后实机验证：
+       - `references.sqlite3` 正常生成至 **`3.0 MB`**，`com.apple.LaunchServices-35651616-v2.csstore` 恢复至 **`11.27 MB`**（`SystemDataOnly` `11.06 MB`），0 崩溃。
+       - `LSApplicationProxy` 确认 `com.apple.calculator`、`com.apple.mobilesafari`、`com.rovio.BadPiggies`、`com.mojang.minecraftpe` 均为 `<installed>`。
+       - 主屏第 1 页（[main_v1001410_p1.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/main_v1001410_p1.jpeg)）与第 2 页（[main_v1001410_p2.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/main_v1001410_p2.jpeg)）全部系统 App 及 `Bad Piggies`、`Minecraft` 图标完整显示。
+       - **热重启性能（PR #21 完整环境）**：`BOOT_READY firstBoot=0 elapsedMs=22639`（**`22.64s`**），`Threads: 716`，`VmRSS: 2.77 GB`（`RssAnon: 786 MB`），主屏滑页 `SimFps1s`: **`anim=60/98.7fps`**（`dtUs p50=8505us`，`presentUs p50=631us`）。
+
+### 2026-12-24 主模拟器（`iPhone14,8` / iOS 27.3 `24C69`）**`v1001405` 彻底修复 `lsd` 冷启动崩栈、上线 4 大调试工具并完成 PR #21 实机性能验收（热启 `23.66s` / 首次冷启 `49.70s`）**
+
+- **已部署验证（`10.0.0.140:37269` `MRT-AL10`，`hmruntime payloadSha256=1879d3dc38cc5596`）**：
+  1. **主模拟器 `lsd` 冷启动崩栈根因修复**：
+     - 实机反汇编 `libdispatch.dylib` `_dispatch_mach_send_and_wait_for_reply`（`0x7520eed6ac`）证实：[xpc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/xpc.rs) 在 `is_orphaned_reply_port` 与 `should_unblock_local_only_sync_reply_wait` 中返回伪造的 `0x1000_4006`（`MACH_RCV_PORT_CHANGED`）时，`libdispatch` 走错误分支直接返回并跳过 `LIST_REMOVE(dmr)`，将栈上 `dmr` 悬空指针遗留在 `dm_send_refs->dmr_reply_list`，导致下一次同步 XPC `LIST_REMOVE(dmr2)` 覆写 `x29` 引发 `libsystem_containermanager.dylib + 0x5b04` 与 `libdispatch + 0x240a8` 连环 `SIGSEGV`。
+     - 改为投递真实 XNU `MACH_NOTIFY_SEND_ONCE`（`msgh_id=71`）；同时在 [workloop_sync.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/workloop_sync.rs) 消费 `status.woken = false` 避免同 `(wl, ident)` 二次等待早退，在 [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) `containermanagerd` `Parked` 路径支持 `pre_ool_payloads` 提取与未处理时投递 `msgh_id=71`，并在 [containermanager.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/containermanager.rs) 扩容 `build_reply` 缓冲、在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) 保留 `MIGlobalConfiguration deviceHasPersonas=NO` 保护，恢复 `workers.cpp` `NeedsDeepWorkerPool` `8 -> 16`。
+  2. **PR #21 合并后主模拟器实机性能基准（`iPhone14,8` / iOS 27.3 `24C69`）**：
+     - **首次冷启（无 `.csstore` 全量重建）**：`BOOT_READY firstBoot=1 elapsedMs=49704`（**`49.70s`**），`52` 个 guest 进程，宿主 `Threads: 711`（~13.7/proc，合入前 ~15.5/proc），`VmRSS: 2.35 GB`（`RssAnon: 745 MB`），主屏滑动 `SimFps1s`: `anim=33/58.6fps` / `43/60.9fps` / `69/119.9fps` / `90/116.6fps`（成功滑入 App 资源库）。
+     - **热重启（`.csstore` 已缓存）**：`BOOT_READY firstBoot=0 elapsedMs=23656`（**`23.66s`**），`53` 个 guest 进程，宿主 `Threads: 716`（~13.5/proc），`VmRSS: 2.48 GB`（`RssAnon: 706 MB`），`anim=88/117.4fps`（`dtUs p50=8304us`）。
+  3. **4 大真机调试基础设施全量上线并实测通过**：
+     - **模块 1（线程级 Flight Recorder）**：C++ `TrapRecord` 扩至 64 条（含 `-31`/`-47` Mach trap、时间戳、`remotePort`/`replyPort`/`msgId`、分片日志与 `/data/storage/el2/base/files/crashes/pid_<pid>_<ts>.txt` 落盘）；Rust 新增 [flight.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/flight.rs)（128 条每进程 Mach/XPC/Kevent 环形缓冲）与 `harmonios shell` `flight <pid> [-n 64]`（实测 `pid=44` 已记录 `30004` 条事件）。
+     - **模块 2（运行时动态 Trace 控制面）**：新增 [trace_ctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/trace_ctl.rs) 原子位图与 `pid`/`svc` 过滤，支持 `trace on/off/status` 热开关。
+     - **模块 3（PC 端自动符号化与反汇编）**：新增 [probe_tools.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/probe_tools.rs)，支持 `harmonios probe disas / sym / crash` 一键符号化崩溃栈与反汇编。
+     - **模块 4（软件内存写断点 Watchpoint）**：在 [signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp) 与 [probe_agent.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/probe_agent.cpp) 实现 `probe watch / unwatch / watches`（页写保护 + `SEGV_ACCERR` + ARM64 存储指令仿真）。
+
 ### 2026-12-24 iPhone Duo (`iPhone19,4` / iOS 27.3 `24C69`) **`v1001394`–`v1001396` 三大突破：冷启动减半（`88.5s → 40.5s`）、`BKHIDDirectTouchEventProcessor` 打通真机触控、真双分辨率热展开（`1398×2034 ↔ 1902×1338`）**
 
 - **已部署验证（`10.0.0.140:37269` `MRT-AL10`，`hmruntime payloadSha256=b8bf0fc896c25485`）**：

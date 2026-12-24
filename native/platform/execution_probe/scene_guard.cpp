@@ -1106,6 +1106,42 @@ void InstallSecureIndicatorLayerGuard(GuestSceneCalls &calls)
             static_cast<unsigned long long>(pid));
     }
 }
+
+using PointInsideImp = bool (*)(void *, void *, double, double, void *);
+static PointInsideImp gOrigAuxWindowPointInside = nullptr;
+
+static bool HookAuxWindowPointInside(void *self, void *cmd, double x, double y, void *event)
+{
+    (void)self;
+    (void)cmd;
+    (void)x;
+    (void)y;
+    (void)event;
+    // On iPhone Duo, SBWindowSceneAuxiliaryContentWindow covers the full
+    // window scene with alpha == 1.0 and returns `self.alpha > 0.0` from
+    // `-pointInside:withEvent:`, swallowing Home Screen swipes and icon taps.
+    return false;
+}
+
+void InstallAuxiliaryContentWindowTouchGuard(GuestSceneCalls &calls)
+{
+    void *cls = calls.getClass("SBWindowSceneAuxiliaryContentWindow");
+    if (!cls) return;
+    static uint64_t sLastAuxWindowPid = 0;
+    const uint64_t pid = CurrentSession().logicalPid;
+    if (pid == sLastAuxWindowPid && gOrigAuxWindowPointInside) return;
+    void *orig = hm::probe::kits::SwizzleInstanceMethod(
+        calls, cls, "pointInside:withEvent:",
+        reinterpret_cast<void *>(&HookAuxWindowPointInside));
+    if (orig) {
+        gOrigAuxWindowPointInside = reinterpret_cast<PointInsideImp>(orig);
+        sLastAuxWindowPid = pid;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "Installed SBWindowSceneAuxiliaryContentWindow touch guard on pid=%{public}llu",
+            static_cast<unsigned long long>(pid));
+    }
+}
+
 } // namespace
 #endif
 
@@ -1352,6 +1388,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     InstallSystemApertureDiag(ccCalls);
                     InstallAperturePreferenceGuard(ccCalls);
                     InstallSecureIndicatorLayerGuard(ccCalls);
+                    InstallAuxiliaryContentWindowTouchGuard(ccCalls);
                 }
                 }
             }

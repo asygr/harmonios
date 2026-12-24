@@ -2048,13 +2048,15 @@ fn post_process_registry(reg: &mut SimRegistry) {
                 let scale = u32::from(render_display_metrics().display_scale);
                 dict_set(d, "artwork-scale-factor", OsValue::data(scale.to_le_bytes().to_vec()));
                 if crate::darwin::sysctl::is_iphone_duo() {
-                    let corner_pt = if PANEL_WIDTH.load(Ordering::Acquire)
-                        <= PANEL_HEIGHT.load(Ordering::Acquire)
-                    {
-                        59u32
-                    } else {
-                        55u32
-                    };
+                    let is_outer = PANEL_WIDTH.load(Ordering::Acquire)
+                        <= PANEL_HEIGHT.load(Ordering::Acquire);
+                    let corner_pt = if is_outer { 59u32 } else { 55u32 };
+                    let subtype = if is_outer { 2034u32 } else { 2853u32 };
+                    dict_set(
+                        d,
+                        "artwork-device-subtype",
+                        OsValue::data(subtype.to_le_bytes().to_vec()),
+                    );
                     let mut v = (corner_pt * scale).to_le_bytes().to_vec();
                     v.extend_from_slice(&scale.to_le_bytes());
                     dict_set(d, "display-corner-radius", OsValue::data(v));
@@ -2306,13 +2308,15 @@ fn sync_display_timing(reg: &mut SimRegistry) {
                     }
                 }
                 if crate::darwin::sysctl::is_iphone_duo() {
-                    let corner_pt = if PANEL_WIDTH.load(Ordering::Acquire)
-                        <= PANEL_HEIGHT.load(Ordering::Acquire)
-                    {
-                        59u32
-                    } else {
-                        55u32
-                    };
+                    let is_outer = PANEL_WIDTH.load(Ordering::Acquire)
+                        <= PANEL_HEIGHT.load(Ordering::Acquire);
+                    let corner_pt = if is_outer { 59u32 } else { 55u32 };
+                    let subtype = if is_outer { 2034u32 } else { 2853u32 };
+                    dict_set(
+                        d,
+                        "artwork-device-subtype",
+                        OsValue::data(subtype.to_le_bytes().to_vec()),
+                    );
                     let mut v = (corner_pt * scale).to_le_bytes().to_vec();
                     v.extend_from_slice(&scale.to_le_bytes());
                     dict_set(d, "display-corner-radius", OsValue::data(v));
