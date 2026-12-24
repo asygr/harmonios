@@ -309,15 +309,26 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
             let mut overrides: Value = serde_json::from_str(CACHE_DEMAND_OVERRIDES)
                 .unwrap_or_else(|_| serde_json::json!({}));
             overrides["primaryUUID"] = serde_json::json!(CACHE_DEMAND_OVERRIDES_UUID);
+            if a.iter().any(|s| s == "--shared-text") {
+                overrides["sharedText"] = serde_json::json!(true);
+                overrides["maxProgramHeaderBytes"] = serde_json::json!(49152);
+            }
             let manifest = cache_pack::build_standard_ioscache(primary, out, Some(&overrides))?;
+            let mut out_json = serde_json::json!({
+                "library": manifest["library"],
+                "selectedBytes": manifest["selectedBytes"],
+                "ranges": manifest["ranges"].as_array().map(|v| v.len()).unwrap_or(0),
+            });
+            if let Some(st) = manifest.get("sharedTextLayout") {
+                out_json["sharedTextAudit"] = st["audit"].clone();
+                out_json["stubChunks"] = serde_json::json!(st["stubChunks"].as_array().map(|v| v.len()).unwrap_or(0));
+                out_json["privateDataSpanMB"] = serde_json::json!(st["privateDataSpan"].as_u64().unwrap_or(0) >> 20);
+                out_json["roConstMirrorRequired"] = st["roConstMirrorRequired"].clone();
+            }
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "library": manifest["library"],
-                    "selectedBytes": manifest["selectedBytes"],
-                    "ranges": manifest["ranges"].as_array().map(|v| v.len()).unwrap_or(0),
-                }))
-                .map_err(|e| e.to_string())?
+                serde_json::to_string_pretty(&out_json)
+                    .map_err(|e| e.to_string())?
             );
             Ok(())
         }
@@ -746,6 +757,7 @@ fn build_ioscache_and_data_pack_from_primary_inner(
         serde_json::from_str(CACHE_DEMAND_OVERRIDES).unwrap_or_else(|_| serde_json::json!({}));
     overrides["primaryUUID"] = serde_json::json!(CACHE_DEMAND_OVERRIDES_UUID);
     overrides["sharedText"] = serde_json::json!(true);
+    overrides["maxProgramHeaderBytes"] = serde_json::json!(49152);
     let _manifest = cache_pack::build_standard_ioscache(primary, sysroot_dir, Some(&overrides))?;
 
     emit_progress(70, "Packing cache-data.pack...");

@@ -1156,10 +1156,10 @@ pub fn pack_with_shared_text(
             return Err("invalid ELF program-header limit".into());
         }
         let max_ranges = ((n - 64) / 56 - fixed_headers) as usize;
-        // Reserve PHDR slots for fast_svc + FEAT_CSSC trampoline stub pages so
-        // coalesced RX subcache mappings cannot starve CSSC patching (e.g. CoreServicesStore).
-        const STUB_PAGE_HEADROOM: usize = 48;
-        let target_ranges = max_ranges.saturating_sub(STUB_PAGE_HEADROOM);
+        // Reserve PHDR slots for fast_svc + FEAT_CSSC trampoline stub pages (and
+        // up to 512 Shared-TEXT ADRP stub chunks when Shared-TEXT AOT is enabled).
+        let stub_page_headroom: usize = if shared_text.is_some() { 540 } else { 48 };
+        let target_ranges = max_ranges.saturating_sub(stub_page_headroom).max(200);
         ranges = match coalesce(&c, ranges.clone(), target_ranges) {
             Ok(r) => r,
             Err(_) => coalesce(&c, ranges, max_ranges)?,
@@ -1534,15 +1534,62 @@ pub fn pack_with_shared_text(
             }
         }
 
-        // Convert remaining cache-relative gaps to absolute VAs for SharedTextStubPool.
-        let va_gaps: Vec<(u64, u64)> = remaining_gaps_after_fast_svc
-            .iter()
-            .map(|&(s, e)| (c.preferred_base + s, c.preferred_base + e))
-            .collect();
-        let max_st_chunks = if limit.is_some() {
-            max_fast_svc_pages.saturating_sub(fast_svc_page_count)
+        // Compute available VA gaps in [PAGE, region_size - PAGE) for SharedTextStubPool.
+        // Unlike FastSvcStubPool (which avoids every raw subcache mapping in c.files),
+        // Shared-TEXT only maps selected `range_pieces`, `fast_svc` trampolines, and
+        // `__DATA_CONST`/`__AUTH_CONST` RO-mirror ranges in the global view; unselected
+        // `__TEXT` subcaches and private `__DATA` regions remain unmapped in the global
+        // view and provide ample +-128 MiB VA space for ADRP stub chunks.
+        let gap_limit = round(c.region_size).saturating_sub(PAGE);
+        let mut st_occupied: Vec<(u64, u64)> = Vec::new();
+        for (r, _) in &range_pieces {
+            st_occupied.push((r.offset & !(PAGE - 1), round(r.offset + r.size)));
+        }
+        for p in &fast_svc_pool.pages {
+            st_occupied.push((p.offset & !(PAGE - 1), round(p.offset + p.bytes.len() as u64)));
+        }
+        for &(s, e) in &domain_layout.all_data_const_va_ranges {
+            if s >= c.preferred_base && e > s {
+                st_occupied.push((
+                    (s - c.preferred_base) & !(PAGE - 1),
+                    round(e - c.preferred_base),
+                ));
+            }
+        }
+        st_occupied.sort();
+        let mut st_merged: Vec<(u64, u64)> = Vec::new();
+        for (s, e) in st_occupied {
+            if let Some(last) = st_merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            st_merged.push((s, e));
+        }
+        let mut va_gaps: Vec<(u64, u64)> = Vec::new();
+        let mut gap_cursor = PAGE;
+        for (s, e) in st_merged {
+            if s > gap_cursor && s <= gap_limit {
+                let gap_end = s.min(gap_limit);
+                if gap_end - gap_cursor >= PAGE {
+                    va_gaps.push((c.preferred_base + gap_cursor, c.preferred_base + gap_end));
+                }
+            }
+            if e > gap_cursor {
+                gap_cursor = e;
+            }
+        }
+        if gap_limit > gap_cursor && gap_limit - gap_cursor >= PAGE {
+            va_gaps.push((c.preferred_base + gap_cursor, c.preferred_base + gap_limit));
+        }
+        let _ = remaining_gaps_after_fast_svc;
+        let max_st_chunks = if let Some(lim) = limit {
+            ((lim.saturating_sub(64) / 56) as usize)
+                .saturating_sub(exec_range_count + fast_svc_page_count + 12)
+                .clamp(1, 512)
         } else {
-            128
+            512
         };
         let mut st_pool =
             SharedTextStubPool::new(va_gaps, st_opts.tls_source, st_opts.stub_mode, max_st_chunks)?;
@@ -1581,7 +1628,7 @@ pub fn pack_with_shared_text(
         st_audit.stub_bytes_total = st_pool.total_stub_bytes();
         let mut stub_chunks_meta = Vec::new();
         for (k, mut chunk) in st_pool.into_chunks().into_iter().enumerate() {
-            if chunk.next_offset == 0 {
+            if chunk.stub_count == 0 {
                 continue;
             }
             let used_aligned = round(chunk.next_offset as u64) as usize;

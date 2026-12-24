@@ -297,18 +297,39 @@ impl SharedTextDomainLayout {
         all_data_const_va_ranges = merge_va_ranges(all_data_const_va_ranges);
         mutable_data_va_ranges = merge_va_ranges(mutable_data_va_ranges);
 
-        // Index per-page non-shared rebase hits in __DATA_CONST / __AUTH_CONST.
-        // A page is private if ANY rebase on that page targets outside SharedText
-        // (e.g., mutable __DATA/__AUTH or another private __DATA_CONST page).
-        let mut page_has_private_target: BTreeMap<u64, bool> = BTreeMap::new();
+        // Fixed-point classification of __DATA_CONST / __AUTH_CONST pages.
+        // A page is private iff it has a rebase targeting mutable private data,
+        // an external address, or (transitively) another private __DATA_CONST
+        // page. Pages that only reference SharedText or other shareable
+        // __DATA_CONST pages (including mutual cycles of ObjC/Swift constant
+        // descriptors) remain globally shareable and require zero ADRP stubs.
+        let mut private_pages: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut worklist: Vec<u64> = Vec::new();
+        let mut rev_deps: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for &(loc_va, tgt_va) in data_const_rebases {
             if !range_contains(&all_data_const_va_ranges, loc_va) {
                 continue;
             }
-            let page_va = loc_va & !(page - 1);
-            let target_is_always_shared = range_contains(&shared_text_ranges, tgt_va);
-            if !target_is_always_shared {
-                page_has_private_target.insert(page_va, true);
+            let src_page = loc_va & !(page - 1);
+            if range_contains(&shared_text_ranges, tgt_va) {
+                continue;
+            }
+            if range_contains(&all_data_const_va_ranges, tgt_va) {
+                let tgt_page = tgt_va & !(page - 1);
+                if tgt_page != src_page {
+                    rev_deps.entry(tgt_page).or_default().push(src_page);
+                }
+            } else if private_pages.insert(src_page) {
+                worklist.push(src_page);
+            }
+        }
+        while let Some(priv_page) = worklist.pop() {
+            if let Some(dependents) = rev_deps.get(&priv_page) {
+                for &dep_page in dependents {
+                    if private_pages.insert(dep_page) {
+                        worklist.push(dep_page);
+                    }
+                }
             }
         }
 
@@ -321,10 +342,7 @@ impl SharedTextDomainLayout {
             while cursor < seg.end {
                 let next = (cursor + page).min(seg.end);
                 let page_va = cursor & !(page - 1);
-                let is_private = page_has_private_target
-                    .get(&page_va)
-                    .copied()
-                    .unwrap_or(false);
+                let is_private = private_pages.contains(&page_va);
                 let rel_s = cursor - global_text_base;
                 let rel_e = next - global_text_base;
                 if is_private {
@@ -725,6 +743,204 @@ pub fn encode_b(from_pc: u64, to_pc: u64) -> Option<u32> {
     Some(0x1400_0000 | imm26)
 }
 
+/// Encode an ARM64 branch-with-link `BL #to_pc` relative to `from_pc`.
+#[inline]
+pub fn encode_bl(from_pc: u64, to_pc: u64) -> Option<u32> {
+    let delta = (to_pc as i128) - (from_pc as i128);
+    if delta & 3 != 0 || !(-(128 * 1024 * 1024)..=(128 * 1024 * 1024 - 4)).contains(&delta) {
+        return None;
+    }
+    let imm26 = ((delta >> 2) as u32) & 0x03ff_ffff;
+    Some(0x9400_0000 | imm26)
+}
+
+/// Decode the signed instruction-index target of a PC-relative branch
+/// (`B`, `B.cond`, `CBZ`, `CBNZ`, `TBZ`, `TBNZ`).
+/// Returns `Some((is_conditional, target_insn_idx))`.
+#[inline]
+fn decode_local_branch(insn_idx: usize, w: u32) -> Option<(bool, isize)> {
+    // Unconditional B imm26: 000101 imm26
+    if (w & 0xfc00_0000) == 0x1400_0000 {
+        let imm26 = (((w & 0x03ff_ffff) as i32) << 6) >> 6;
+        return Some((false, insn_idx as isize + imm26 as isize));
+    }
+    // B.cond imm19: 01010100 imm19 0 cond
+    if (w & 0xff00_0010) == 0x5400_0000 {
+        let imm19 = ((((w >> 5) & 0x7ffff) as i32) << 13) >> 13;
+        return Some((true, insn_idx as isize + imm19 as isize));
+    }
+    // CBZ / CBNZ imm19: x011010x imm19 Rt
+    if (w & 0x7e00_0000) == 0x3400_0000 {
+        let imm19 = ((((w >> 5) & 0x7ffff) as i32) << 13) >> 13;
+        return Some((true, insn_idx as isize + imm19 as isize));
+    }
+    // TBZ / TBNZ imm14: x011011x b40 imm14 Rt
+    if (w & 0x7e00_0000) == 0x3600_0000 {
+        let imm14 = ((((w >> 5) & 0x3fff) as i32) << 18) >> 18;
+        return Some((true, insn_idx as isize + imm14 as isize));
+    }
+    None
+}
+
+/// Sound CFG forward liveness proof: returns `true` iff along EVERY execution
+/// path starting at `idx + 1` (within a local 2048-instruction window), `x30`
+/// (LR) is unconditionally overwritten (`BL`, `BLR Xn (n!=30)`, `LDP X29, X30`,
+/// or `LDR X30`) before any instruction that reads `x30`, returns (`RET*`),
+/// branches indirectly (`BR`), or exits the window.
+///
+/// Zero heuristics, zero heap allocation, 100% sound for leaf functions,
+/// shrink-wrapped functions, tail-calls, and early returns.
+fn is_x30_dead_after_adrp(text_bytes: &[u8], idx: usize) -> bool {
+    let insn_count = text_bytes.len() / 4;
+    if idx + 1 >= insn_count {
+        return false;
+    }
+    // Local window: [win_lo, win_hi) of up to 2048 instructions around `idx`.
+    let win_lo = idx.saturating_sub(256);
+    let win_hi = insn_count.min(win_lo + 2048);
+    let mut visited = [0u64; 32];
+    let mut stack = [0usize; 128];
+    let mut sp = 0usize;
+    let push = |p: usize,
+                visited: &mut [u64; 32],
+                stack: &mut [usize; 128],
+                sp: &mut usize|
+     -> bool {
+        if p < win_lo || p >= win_hi {
+            return false;
+        }
+        let rel = p - win_lo;
+        let word_i = rel >> 6;
+        let bit = 1u64 << (rel & 63);
+        if (visited[word_i] & bit) != 0 {
+            return true;
+        }
+        if *sp >= stack.len() {
+            return false;
+        }
+        visited[word_i] |= bit;
+        stack[*sp] = p;
+        *sp += 1;
+        true
+    };
+
+    if !push(idx + 1, &mut visited, &mut stack, &mut sp) {
+        return false;
+    }
+
+    let mut steps = 0usize;
+    while sp > 0 {
+        sp -= 1;
+        let mut p = stack[sp];
+        loop {
+            steps += 1;
+            if steps > 1024 {
+                return false;
+            }
+            let off = p * 4;
+            let w = u32::from_le_bytes([
+                text_bytes[off],
+                text_bytes[off + 1],
+                text_bytes[off + 2],
+                text_bytes[off + 3],
+            ]);
+            // NOP
+            if w == 0xd503_201f {
+                p += 1;
+                if p >= win_hi {
+                    return false;
+                }
+                let rel = p - win_lo;
+                if (visited[rel >> 6] & (1u64 << (rel & 63))) != 0 {
+                    break;
+                }
+                visited[rel >> 6] |= 1u64 << (rel & 63);
+                continue;
+            }
+            // Unconditional BL imm26: unconditionally overwrites x30 without reading it.
+            if (w & 0xfc00_0000) == 0x9400_0000 {
+                break;
+            }
+            // BLR Xn (n != 30): unconditionally overwrites x30 without reading it.
+            if (w & 0xffff_fc1f) == 0xd63f_0000 {
+                if ((w >> 5) & 0x1f) != 30 {
+                    break;
+                }
+                return false;
+            }
+            // LDP X29, X30, [SP/X29, #imm] (signed-offset or post-index): unconditionally overwrites x30.
+            if (w & 0xfe40_7fff) == 0xa840_7bfd || (w & 0xfe40_7fff) == 0xa840_7bbd {
+                break;
+            }
+            // LDR X30, [SP, #imm] (unsigned-offset or post-index): unconditionally overwrites x30.
+            if (w & 0xffc0_03ff) == 0xf940_03fe || (w & 0xffe0_0fff) == 0xf840_07fe {
+                break;
+            }
+            // Local PC-relative branch (`B`, `B.cond`, `CBZ`, `CBNZ`, `TBZ`, `TBNZ`).
+            if let Some((is_cond, target)) = decode_local_branch(p, w) {
+                if is_cond && (w & 0x7e00_0000) == 0x3400_0000 && (w & 0x1f) == 30 {
+                    return false;
+                }
+                if is_cond && (w & 0x7e00_0000) == 0x3600_0000 && (w & 0x1f) == 30 {
+                    return false;
+                }
+                if target < 0 || !push(target as usize, &mut visited, &mut stack, &mut sp) {
+                    return false;
+                }
+                if is_cond {
+                    if !push(p + 1, &mut visited, &mut stack, &mut sp) {
+                        return false;
+                    }
+                }
+                break;
+            }
+            // Any other branch, exception, or system instruction (RET, RETAB, BR, SVC, etc.):
+            // conservatively fail.
+            let op0 = (w >> 25) & 0xf;
+            if (op0 & 0xe) == 0xa {
+                return false;
+            }
+            // Check if this instruction may read or write x30.
+            // ADRP / ADR (op0 = 100x, bit 28 = 1, bits 27:24 = 0000): only Rd (bits 4:0) is a register.
+            let is_adr_adrp = (w & 0x1f00_0000) == 0x1000_0000;
+            // MOVZ / MOVN / MOVK: only Rd (bits 4:0) is a register.
+            let is_mov_wide = (w & 0x1f80_0000) == 0x1280_0000;
+            let rt = w & 0x1f;
+            if rt == 30 {
+                return false;
+            }
+            if !is_adr_adrp && !is_mov_wide {
+                let rn = (w >> 5) & 0x1f;
+                if rn == 30 {
+                    return false;
+                }
+                // Only check Rm (bits 20:16) for instructions that actually encode Rm:
+                // - Data Processing (Register): op0 = x101 (bits 27:25 = 101)
+                // - Load/Store register-offset / atomic: (w & 0x3b20_0000) == 0x3820_0000
+                let has_rm = (op0 & 0x7) == 0x5 || (w & 0x3b20_0000) == 0x3820_0000;
+                if has_rm && ((w >> 16) & 0x1f) == 30 {
+                    return false;
+                }
+                let is_pair = (w & 0x3a00_0000) == 0x2800_0000;
+                let is_dp3 = (w & 0x1f00_0000) == 0x1b00_0000;
+                if (is_pair || is_dp3) && ((w >> 10) & 0x1f) == 30 {
+                    return false;
+                }
+            }
+            p += 1;
+            if p >= win_hi {
+                return false;
+            }
+            let rel = p - win_lo;
+            if (visited[rel >> 6] & (1u64 << (rel & 63))) != 0 {
+                break;
+            }
+            visited[rel >> 6] |= 1u64 << (rel & 63);
+        }
+    }
+    true
+}
+
 fn validate_tls_source(tls_source: SharedTextTlsSource) -> Result<(u32, bool), String> {
     match tls_source {
         SharedTextTlsSource::X18Offset(off) => {
@@ -833,19 +1049,78 @@ pub struct SharedTextStubChunk {
     pub bytes: Vec<u8>,
     pub next_offset: usize,
     pub stub_count: usize,
+    pub bl_helper_vas: [u64; 30],
 }
 
 impl SharedTextStubChunk {
-    fn new(vmaddr: u64, size: usize) -> Self {
+    fn new(
+        vmaddr: u64,
+        size: usize,
+        tls_slot_imm: u32,
+        is_macos: bool,
+        stub_mode: SharedTextStubMode,
+    ) -> Self {
         let mut bytes = vec![0u8; size];
         for chunk in bytes.chunks_exact_mut(4) {
             chunk.copy_from_slice(&0xd503_201fu32.to_le_bytes());
         }
+        // Reserve the start of the chunk for 30 shared register-delta epilogue
+        // helpers (`x0..x29`), allowing every `BL`-deduplicated ADRP stub to be
+        // just 8 bytes (`ADRP X<rd>, target_page; B helper[rd]`) instead of 24B.
+        let mut helpers = [0u64; 30];
+        let mut cursor = 0usize;
+        let emit = |buf: &mut [u8], pos: &mut usize, insn: u32| {
+            buf[*pos..*pos + 4].copy_from_slice(&insn.to_le_bytes());
+            *pos += 4;
+        };
+        for rd in 0..30u32 {
+            helpers[rd as usize] = vmaddr + cursor as u64;
+            match stub_mode {
+                SharedTextStubMode::DedicatedReg(delta_reg) => {
+                    let add_xd_delta =
+                        0x8b00_0000 | ((delta_reg as u32) << 16) | (rd << 5) | rd;
+                    emit(&mut bytes, &mut cursor, add_xd_delta);
+                    emit(&mut bytes, &mut cursor, 0xd65f_03c0); // RET
+                }
+                SharedTextStubMode::SafeSpill | SharedTextStubMode::FastScratch => {
+                    let spill = stub_mode == SharedTextStubMode::SafeSpill;
+                    let tmp: u32 = if rd == 17 { 16 } else { 17 };
+                    if spill {
+                        emit(&mut bytes, &mut cursor, 0xf81f_0fe0 | tmp); // STR Xtmp, [SP, #-16]!
+                    }
+                    if is_macos {
+                        emit(&mut bytes, &mut cursor, 0xd53b_d060 | tmp);
+                        emit(&mut bytes, &mut cursor, 0x927d_f000 | (tmp << 5) | tmp);
+                        emit(
+                            &mut bytes,
+                            &mut cursor,
+                            0xf940_0000 | (tls_slot_imm << 10) | (tmp << 5) | tmp,
+                        );
+                    } else {
+                        emit(
+                            &mut bytes,
+                            &mut cursor,
+                            0xf940_0240 | (tls_slot_imm << 10) | tmp,
+                        ); // LDR Xtmp, [X18, #off]
+                    }
+                    emit(
+                        &mut bytes,
+                        &mut cursor,
+                        0x8b00_0000 | (tmp << 16) | (rd << 5) | rd,
+                    ); // ADD Xrd, Xrd, Xtmp
+                    if spill {
+                        emit(&mut bytes, &mut cursor, 0xf841_07e0 | tmp); // LDR Xtmp, [SP], #16
+                    }
+                    emit(&mut bytes, &mut cursor, 0xd65f_03c0); // RET
+                }
+            }
+        }
         Self {
             vmaddr,
             bytes,
-            next_offset: 0,
+            next_offset: cursor,
             stub_count: 0,
+            bl_helper_vas: helpers,
         }
     }
 }
@@ -857,6 +1132,10 @@ impl SharedTextStubChunk {
 pub struct SharedTextStubPool {
     free_gaps: Vec<(u64, u64)>,
     chunks: Vec<SharedTextStubChunk>,
+    /// Deduplication map `(rd, target_page) -> Vec<stub_pc>` for `BL`-callable
+    /// `RET`-terminated stubs used at sites where `x30` is proven dead.
+    bl_dedup: BTreeMap<(u8, u64), Vec<u64>>,
+    bl_dedup_hits: usize,
     tls_source: SharedTextTlsSource,
     stub_mode: SharedTextStubMode,
     tls_slot_imm: u32,
@@ -878,6 +1157,8 @@ impl SharedTextStubPool {
         Ok(Self {
             free_gaps,
             chunks: Vec::new(),
+            bl_dedup: BTreeMap::new(),
+            bl_dedup_hits: 0,
             tls_source,
             stub_mode,
             tls_slot_imm,
@@ -885,6 +1166,10 @@ impl SharedTextStubPool {
             max_branch_dist: DEFAULT_STUB_MAX_BRANCH_DIST,
             max_chunks,
         })
+    }
+
+    pub fn bl_dedup_hits(&self) -> usize {
+        self.bl_dedup_hits
     }
 
     pub fn with_max_branch_dist(mut self, max_branch_dist: u64) -> Self {
@@ -942,8 +1227,13 @@ impl SharedTextStubPool {
                 if chunk_va + sz < ge {
                     self.free_gaps.push((chunk_va + sz, ge));
                 }
-                self.chunks
-                    .push(SharedTextStubChunk::new(chunk_va, sz as usize));
+                self.chunks.push(SharedTextStubChunk::new(
+                    chunk_va,
+                    sz as usize,
+                    self.tls_slot_imm,
+                    self.is_macos,
+                    self.stub_mode,
+                ));
                 return Some(self.chunks.len() - 1);
             }
         }
@@ -972,13 +1262,34 @@ impl SharedTextStubPool {
         if chunk_idx.is_none() {
             chunk_idx = self.alloc_chunk_near(
                 site_pc,
-                &[0x10_0000, 0x4_0000, 0x1_0000, CACHE_PAGE_SIZE],
+                &[
+                    0x100_0000, // 16 MiB
+                    0x80_0000,  // 8 MiB
+                    0x40_0000,  // 4 MiB
+                    0x20_0000,  // 2 MiB
+                    0x10_0000,  // 1 MiB
+                    0x4_0000,   // 256 KiB
+                    0x1_0000,   // 64 KiB
+                    CACHE_PAGE_SIZE,
+                ],
             );
         }
         let idx = chunk_idx.ok_or_else(|| {
+            let total_gap_mb = self
+                .free_gaps
+                .iter()
+                .map(|&(s, e)| e.saturating_sub(s))
+                .sum::<u64>()
+                >> 20;
+            let used_stub_mb = self.total_stub_bytes() >> 20;
+            let total_stubs: usize = self.chunks.iter().map(|c| c.stub_count).sum();
             format!(
-                "shared_text_aot: no stub gap within +-{}MiB of {site_pc:#x}",
-                self.max_branch_dist / (1024 * 1024)
+                "shared_text_aot: no stub gap within +-{}MiB of {site_pc:#x} (chunks={}/{}, stubs={total_stubs}/{used_stub_mb}MB, blHits={}, gaps={}, gapMB={total_gap_mb})",
+                self.max_branch_dist / (1024 * 1024),
+                self.chunks.len(),
+                self.max_chunks,
+                self.bl_dedup_hits,
+                self.free_gaps.len(),
             )
         })?;
         let chunk = &mut self.chunks[idx];
@@ -1000,6 +1311,93 @@ impl SharedTextStubPool {
         chunk.next_offset += stub_sz;
         chunk.stub_count += 1;
         Ok((site_b, stub_pc))
+    }
+
+    /// Allocate or reuse a deduplicated `BL`-callable (`RET`-terminated) stub
+    /// within ±`max_branch_dist` of `site_pc` for `ADRP X<rd>, target_page`
+    /// where `x30` is proven dead.
+    pub fn alloc_adrp_bl_stub(
+        &mut self,
+        site_pc: u64,
+        rd: u8,
+        target_page: u64,
+    ) -> Result<(u32, u64), String> {
+        if let Some(existing) = self.bl_dedup.get(&(rd, target_page)) {
+            for &stub_pc in existing {
+                if stub_pc.abs_diff(site_pc) <= self.max_branch_dist {
+                    if let Some(site_bl) = encode_bl(site_pc, stub_pc) {
+                        self.bl_dedup_hits += 1;
+                        return Ok((site_bl, stub_pc));
+                    }
+                }
+            }
+        }
+        const BL_STUB_SZ: usize = 8;
+        let mut chunk_idx = self.chunks.iter().position(|c| {
+            if c.next_offset + BL_STUB_SZ > c.bytes.len() {
+                return false;
+            }
+            let stub_pc = c.vmaddr + c.next_offset as u64;
+            stub_pc.abs_diff(site_pc) <= self.max_branch_dist
+                && encode_bl(site_pc, stub_pc).is_some()
+        });
+        if chunk_idx.is_none() {
+            chunk_idx = self.alloc_chunk_near(
+                site_pc,
+                &[
+                    0x100_0000, // 16 MiB
+                    0x80_0000,  // 8 MiB
+                    0x40_0000,  // 4 MiB
+                    0x20_0000,  // 2 MiB
+                    0x10_0000,  // 1 MiB
+                    0x4_0000,   // 256 KiB
+                    0x1_0000,   // 64 KiB
+                    CACHE_PAGE_SIZE,
+                ],
+            );
+        }
+        let idx = chunk_idx.ok_or_else(|| {
+            let total_gap_mb = self
+                .free_gaps
+                .iter()
+                .map(|&(s, e)| e.saturating_sub(s))
+                .sum::<u64>()
+                >> 20;
+            let used_stub_mb = self.total_stub_bytes() >> 20;
+            let total_stubs: usize = self.chunks.iter().map(|c| c.stub_count).sum();
+            format!(
+                "shared_text_aot: no stub gap within +-{}MiB of {site_pc:#x} (chunks={}/{}, stubs={total_stubs}/{used_stub_mb}MB, blHits={}, gaps={}, gapMB={total_gap_mb})",
+                self.max_branch_dist / (1024 * 1024),
+                self.chunks.len(),
+                self.max_chunks,
+                self.bl_dedup_hits,
+                self.free_gaps.len(),
+            )
+        })?;
+        let chunk = &mut self.chunks[idx];
+        let stub_pc = chunk.vmaddr + chunk.next_offset as u64;
+        let site_bl = encode_bl(site_pc, stub_pc).ok_or_else(|| {
+            format!("shared_text_aot: BL stub at {stub_pc:#x} out of range from {site_pc:#x}")
+        })?;
+        let stub_adrp = encode_adrp(rd, stub_pc, target_page).ok_or_else(|| {
+            format!(
+                "shared_text_aot: target page {target_page:#x} out of +-4GiB range from BL stub {stub_pc:#x}"
+            )
+        })?;
+        let helper_va = chunk.bl_helper_vas[rd as usize];
+        let tail_b = encode_b(stub_pc + 4, helper_va).ok_or_else(|| {
+            format!(
+                "shared_text_aot: BL helper {helper_va:#x} out of range from {:#x}",
+                stub_pc + 4
+            )
+        })?;
+        let slot = chunk.next_offset;
+        chunk.bytes[slot..slot + 4].copy_from_slice(&stub_adrp.to_le_bytes());
+        chunk.bytes[slot + 4..slot + 8].copy_from_slice(&tail_b.to_le_bytes());
+        chunk.next_offset += BL_STUB_SZ;
+        chunk.stub_count += 1;
+        self.bl_dedup.entry((rd, target_page)).or_default().push(stub_pc);
+        Ok((site_bl, stub_pc))
     }
 }
 
@@ -1041,8 +1439,13 @@ pub fn rewrite_text_chunked(
                     let effective_target = layout
                         .remap_private_target(target_page)
                         .unwrap_or(target_page);
-                    let (site_b, _stub_pc) = pool.alloc_adrp_stub(pc, rd, effective_target)?;
-                    text_bytes[off..off + 4].copy_from_slice(&site_b.to_le_bytes());
+                    let (site_branch, _stub_pc) =
+                        if rd != 30 && is_x30_dead_after_adrp(text_bytes, idx) {
+                            pool.alloc_adrp_bl_stub(pc, rd, effective_target)?
+                        } else {
+                            pool.alloc_adrp_stub(pc, rd, effective_target)?
+                        };
+                    text_bytes[off..off + 4].copy_from_slice(&site_branch.to_le_bytes());
                     stats.rewritten_adrp_count += 1;
                 }
                 RelocationDomain::SharedText | RelocationDomain::External => {
@@ -1831,15 +2234,18 @@ mod tests {
         // Verify both branches land in their respective chunks within +-120 MiB
         let b0 = u32::from_le_bytes(sc0_code[0..4].try_into().unwrap());
         let b1 = u32::from_le_bytes(sc1_code[0..4].try_into().unwrap());
-        assert_eq!(decode_b_target(sc0_va, b0), Some(chunks[0].vmaddr));
-        assert_eq!(decode_b_target(sc1_va, b1), Some(chunks[1].vmaddr));
+        let stub0_va = decode_b_target(sc0_va, b0).unwrap();
+        let stub1_va = decode_b_target(sc1_va, b1).unwrap();
+        assert!(stub0_va >= chunks[0].vmaddr && stub0_va < chunks[0].vmaddr + chunks[0].next_offset as u64);
+        assert!(stub1_va >= chunks[1].vmaddr && stub1_va < chunks[1].vmaddr + chunks[1].next_offset as u64);
 
         // Verify stub in chunk 1 targets compacted nominal VA for auth_va + 0x4000
         let expected_compacted = layout.remap_private_target(auth_va + 0x4000).unwrap();
         assert_eq!(expected_compacted, layout.nominal_data_base + 0x1_4000);
-        let stub1_adrp = u32::from_le_bytes(chunks[1].bytes[4..8].try_into().unwrap());
+        let stub1_off = (stub1_va - chunks[1].vmaddr) as usize;
+        let stub1_adrp = u32::from_le_bytes(chunks[1].bytes[stub1_off + 4..stub1_off + 8].try_into().unwrap());
         assert_eq!(
-            decode_adrp(chunks[1].vmaddr + 4, stub1_adrp),
+            decode_adrp(stub1_va + 4, stub1_adrp),
             Some((9, expected_compacted))
         );
     }
