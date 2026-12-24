@@ -1,4 +1,5 @@
 #include "vthread_pool.h"
+#include "signed_guest_view.h"
 
 #include <pthread.h>
 #include <sys/mman.h>
@@ -45,6 +46,7 @@ struct HmVThreadFiber {
 namespace {
 
 std::atomic<int> gPoolEnabledFlag {-1};
+std::atomic<uint16_t> gX18DataDeltaOffset {kSharedTextDataDeltaOffset};
 
 pthread_key_t EnsureDataDeltaKey() {
     static pthread_key_t sKey = []() {
@@ -101,6 +103,14 @@ __attribute__((noinline)) static void BindHostThreadDataDelta(int64_t delta) {
     slots[key] = delta;
 #else
     pthread_setspecific(key, reinterpret_cast<void *>(static_cast<intptr_t>(delta)));
+#if defined(__aarch64__)
+    uint64_t x18 = 0;
+    asm volatile("mov %0, x18" : "=r"(x18));
+    const uint16_t off = gX18DataDeltaOffset.load(std::memory_order_relaxed);
+    if (x18 && (x18 & 7ULL) == 0 && off <= 32760 && (off & 7U) == 0) {
+        *reinterpret_cast<int64_t *>(static_cast<uintptr_t>(x18) + off) = delta;
+    }
+#endif
 #endif
 }
 

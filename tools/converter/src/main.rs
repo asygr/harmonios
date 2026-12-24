@@ -46,7 +46,7 @@ Advanced commands:
     harmonios cache-address <cache> <address> [--runtime-base <base>]
     harmonios cache-objc-class <cache> <classref_VM_address>
     harmonios cache-selector <cache> <stub_VM_address>
-    harmonios pack-cache <cache> <output_dir> --pages <config> [--clang <path>] [--soname <name>]
+    harmonios pack-cache <cache> <output_dir> --pages <config> [--clang <path>] [--soname <name>] [--shared-text] [--shared-text-mode safe|fast|reg:N] [--shared-text-x18-offset 0xff0]
     harmonios pack-cache <cache> --audit-full
     harmonios verify-relinked-cache <ELF> <package.json>
     harmonios pack-cache-data <cache> <output_file>

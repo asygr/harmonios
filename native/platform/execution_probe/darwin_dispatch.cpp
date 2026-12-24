@@ -53,7 +53,7 @@ void SyncCurrentGuestX18() noexcept
 {
     uint64_t tsd = (guestTsdCache.valid && guestTsdCache.process == activeProcess) ? guestTsdCache.base : 0;
     if (!tsd && activeProcess) tsd = GuestTsdBase(activeProcess);
-    if (tsd) hm_set_guest_x18(tsd);
+    hm_sync_guest_x18_with_data_delta(tsd, activeGuest);
 }
 
 void FlushGuestX18Audit(GuestSessionState &session)
@@ -105,6 +105,13 @@ bool TryFastGuestTlsBreakpoint(const siginfo_t *info, void *context) noexcept
     } else {
         if (guestTsdCache.session) RecordGuestX18Mismatch(*guestTsdCache.session, pc, state.regs[30], state.regs[18], expected);
         state.regs[18] = expected;
+    }
+    if (activeGuest && activeGuest->sharedTextMode) {
+        const uint64_t effectiveTsd = state.regs[18] ? state.regs[18] : hm_bootstrap_shared_text_tsd_page();
+        state.regs[18] = effectiveTsd;
+        const uint16_t off = activeGuest->tlsDeltaX18Offset
+            ? activeGuest->tlsDeltaX18Offset : kSharedTextDataDeltaOffset;
+        hm_write_guest_x18_data_delta(effectiveTsd, activeGuest->dataDelta, off);
     }
     if (reg != 31) state.regs[reg] = expected;
     state.pc = pc + 4;
@@ -265,6 +272,13 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
             RecordGuestX18Mismatch(tlsSession, pc, state.regs[30], state.regs[18], expectedTsd);
             state.regs[18] = expectedTsd;
         }
+    }
+    if (activeGuest && activeGuest->sharedTextMode) {
+        const uint64_t effectiveTsd = state.regs[18] ? state.regs[18] : hm_bootstrap_shared_text_tsd_page();
+        state.regs[18] = effectiveTsd;
+        const uint16_t off = activeGuest->tlsDeltaX18Offset
+            ? activeGuest->tlsDeltaX18Offset : kSharedTextDataDeltaOffset;
+        hm_write_guest_x18_data_delta(effectiveTsd, activeGuest->dataDelta, off);
     }
     if (reg != 31) state.regs[reg] = expectedTsd;
     if (!CurrentSession().appCodeExecuted.load(std::memory_order_relaxed))
@@ -1218,6 +1232,13 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     state.pstate = frame.nzcv;
     if (const uint64_t updatedTsd = GuestTsdBase(proc)) {
         state.regs[18] = updatedTsd;
+    }
+    if (activeGuest && activeGuest->sharedTextMode) {
+        const uint64_t effectiveTsd = state.regs[18] ? state.regs[18] : hm_bootstrap_shared_text_tsd_page();
+        state.regs[18] = effectiveTsd;
+        const uint16_t off = activeGuest->tlsDeltaX18Offset
+            ? activeGuest->tlsDeltaX18Offset : kSharedTextDataDeltaOffset;
+        hm_write_guest_x18_data_delta(effectiveTsd, activeGuest->dataDelta, off);
     }
     const auto resumePc = hm_process_resume_pc(proc, state.pc + 4);
     const bool idleMachReceive = hm_is_idle_mach_receive(frame.number, frame.arguments[1],

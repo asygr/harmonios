@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -308,7 +309,10 @@ void *ReserveAbovePageZero(size_t length) noexcept {
 } // namespace
 
 void HmSignedGuestView::Clear() noexcept {
-    if (arenaSlot >= 0) {
+    if (sharedTextGlobal) {
+        hm_release_shared_text_data_slot(sharedTextDataSlot);
+        sharedTextGlobal = false;
+    } else if (arenaSlot >= 0) {
         ReleaseArenaSlot(arenaSlot);
         arenaSlot = -1;
     } else if (smallPoolLen > 0 && base != MAP_FAILED) {
@@ -319,6 +323,8 @@ void HmSignedGuestView::Clear() noexcept {
     }
     base = MAP_FAILED; size = 0; entry = originalEntry = originalBase = nullptr;
     smallPoolLen = 0;
+    sharedTextGlobal = false;
+    sharedTextDataSlot = {};
     ranges.clear(); lazyExecSegments.clear();
 }
 HmSignedGuestView::~HmSignedGuestView() { Clear(); }
@@ -468,6 +474,8 @@ HmSignedGuestView::HmSignedGuestView(HmSignedGuestView &&other) noexcept
       size(other.size),
       arenaSlot(other.arenaSlot),
       smallPoolLen(other.smallPoolLen),
+      sharedTextGlobal(other.sharedTextGlobal),
+      sharedTextDataSlot(other.sharedTextDataSlot),
       entry(other.entry),
       originalEntry(other.originalEntry),
       ranges(std::move(other.ranges)),
@@ -477,6 +485,8 @@ HmSignedGuestView::HmSignedGuestView(HmSignedGuestView &&other) noexcept
     other.size = 0;
     other.arenaSlot = -1;
     other.smallPoolLen = 0;
+    other.sharedTextGlobal = false;
+    other.sharedTextDataSlot = {};
     other.entry = nullptr;
     other.originalEntry = nullptr;
     other.originalBase = nullptr;
@@ -489,6 +499,8 @@ HmSignedGuestView &HmSignedGuestView::operator=(HmSignedGuestView &&other) noexc
     size = other.size;
     arenaSlot = other.arenaSlot;
     smallPoolLen = other.smallPoolLen;
+    sharedTextGlobal = other.sharedTextGlobal;
+    sharedTextDataSlot = other.sharedTextDataSlot;
     entry = other.entry;
     originalEntry = other.originalEntry;
     ranges = std::move(other.ranges);
@@ -498,10 +510,173 @@ HmSignedGuestView &HmSignedGuestView::operator=(HmSignedGuestView &&other) noexc
     other.size = 0;
     other.arenaSlot = -1;
     other.smallPoolLen = 0;
+    other.sharedTextGlobal = false;
+    other.sharedTextDataSlot = {};
     other.entry = nullptr;
     other.originalEntry = nullptr;
     other.originalBase = nullptr;
     return *this;
+}
+
+std::string hm_acquire_shared_text_global_view(const void *anchor,
+    uint64_t anchorAddend, HmSignedGuestLimits limits,
+    const HmSharedTextGlobalView *&out) {
+    out = nullptr;
+#if defined(__APPLE__)
+    (void)anchor; (void)anchorAddend; (void)limits;
+    return "elf-signed-guest-view-unsupported-on-macos";
+#else
+    const auto error = [](const char *stage) { return std::string(stage); };
+    if (!limits.maxSpan || limits.maxSpan > (1ULL << 36)) return error("mapping-span-limit");
+    if (!anchor || anchorAddend > UINTPTR_MAX - reinterpret_cast<uintptr_t>(anchor)) return error("anchor-addend");
+    auto original = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(anchor) + anchorAddend);
+
+    static std::mutex sGlobalMutex;
+    static std::unordered_map<const void *, std::unique_ptr<HmSharedTextGlobalView>> sGlobalViews;
+    std::lock_guard<std::mutex> lock(sGlobalMutex);
+    if (auto it = sGlobalViews.find(original); it != sGlobalViews.end() && it->second) {
+        out = it->second.get();
+        return {};
+    }
+
+    Dl_info info {};
+    if (!original || !dladdr(original, &info) || !info.dli_fname || !info.dli_fbase)
+        return error("locate-guest-image");
+    const int fd = open(info.dli_fname, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return error("open-signed-guest-image");
+    struct Close { int fd; ~Close() { close(fd); } } closer {fd};
+    struct stat st {};
+    Elf64_Ehdr header {};
+    if (fstat(fd, &st) || pread(fd, &header, sizeof(header), 0) != sizeof(header) ||
+        std::memcmp(header.e_ident, ELFMAG, SELFMAG) || header.e_ident[EI_CLASS] != ELFCLASS64 ||
+        header.e_type != ET_DYN || header.e_machine != EM_AARCH64 ||
+        header.e_ident[EI_DATA] != ELFDATA2LSB || !S_ISREG(st.st_mode) ||
+        header.e_phentsize != sizeof(Elf64_Phdr) || header.e_phnum > limits.maxSegments || header.e_phnum == 0 ||
+        header.e_phoff > static_cast<uint64_t>(st.st_size) ||
+        header.e_phnum * sizeof(Elf64_Phdr) > st.st_size - header.e_phoff)
+        return error("validate-guest-image-elf");
+    std::vector<Elf64_Phdr> segments(header.e_phnum);
+    const auto bytes = segments.size() * sizeof(Elf64_Phdr);
+    if (pread(fd, segments.data(), bytes, header.e_phoff) != static_cast<ssize_t>(bytes))
+        return error("read-segments");
+    const uint64_t page = sysconf(_SC_PAGESIZE);
+    if (!page || (page & (page - 1))) return error("page-size");
+    const auto down = [page](uint64_t n) { return n & ~(page - 1); };
+    const auto up = [page](uint64_t n) { return (n + page - 1) & ~(page - 1); };
+    uint64_t span = 0, alignment = std::max<uint64_t>(page, 0x4000);
+    bool zeroBase = false;
+    for (const auto &segment : segments) {
+        if (segment.p_type != PT_LOAD) continue;
+        if (segment.p_vaddr > limits.maxSpan || segment.p_memsz > limits.maxSpan - segment.p_vaddr ||
+            segment.p_filesz > segment.p_memsz || segment.p_offset > static_cast<uint64_t>(st.st_size) ||
+            segment.p_filesz > st.st_size - segment.p_offset ||
+            segment.p_vaddr % page != segment.p_offset % page ||
+            ((segment.p_flags & (PF_W | PF_X)) == (PF_W | PF_X)))
+            return error("unsupported-segment");
+        if (segment.p_align > 1 && ((segment.p_align & (segment.p_align - 1)) || segment.p_align > (1ULL << 21)))
+            return error("segment-alignment");
+        alignment = std::max<uint64_t>(alignment, segment.p_align);
+        span = std::max(span, up(segment.p_vaddr + segment.p_memsz));
+        zeroBase |= down(segment.p_vaddr) == 0;
+    }
+    const auto offset = reinterpret_cast<uintptr_t>(original) - reinterpret_cast<uintptr_t>(info.dli_fbase);
+    if (!span || !zeroBase || offset >= span) return error("guest-image-span");
+    bool executable = false;
+    for (const auto &segment : segments)
+        if (segment.p_type == PT_LOAD && (segment.p_flags & PF_X) &&
+            offset >= segment.p_vaddr && offset + 4 <= segment.p_vaddr + segment.p_filesz) executable = true;
+    if (!executable) return error("symbol-not-executable");
+
+    void *reservation = ReserveAbovePageZero(span + alignment);
+    if (reservation == MAP_FAILED) return error("reserve-shared-text-global");
+    const auto raw = reinterpret_cast<uintptr_t>(reservation);
+    const auto aligned = (raw + alignment - 1) & ~(alignment - 1);
+    const auto prefix = aligned - raw;
+    const auto suffix = span + alignment - prefix - span;
+    if (prefix) munmap(reservation, prefix);
+    if (suffix) munmap(reinterpret_cast<void *>(aligned + span), suffix);
+
+    auto view = std::make_unique<HmSharedTextGlobalView>();
+    view->base = reinterpret_cast<void *>(aligned);
+    view->size = span;
+    const int sharedFd = limits.lazyExec ? AcquireSharedReadOnlyFd(info.dli_fname) : -1;
+    for (const auto &segment : segments) {
+        if (segment.p_type != PT_LOAD || !segment.p_memsz) continue;
+        // Global Shared-TEXT view maps immutable read-only & executable segments once.
+        // Writable segments remain PROT_NONE in the global view because each virtual
+        // process owns its own private __DATA slot in SharedTextPrivateDataArena.
+        if (segment.p_flags & PF_W) continue;
+        const int protection = ((segment.p_flags & PF_R) ? PROT_READ : 0) |
+            ((segment.p_flags & PF_X) ? PROT_EXEC : 0);
+        view->ranges.push_back({reinterpret_cast<uintptr_t>(view->base) + segment.p_vaddr,
+            reinterpret_cast<uintptr_t>(view->base) + segment.p_vaddr + segment.p_memsz, segment.p_flags});
+        const auto start = down(segment.p_vaddr);
+        const auto fileEnd = up(segment.p_vaddr + segment.p_filesz);
+        const auto memoryEnd = up(segment.p_vaddr + segment.p_memsz);
+        const bool pureFileExec =
+            (segment.p_flags & PF_X) != 0 &&
+            segment.p_filesz > 0 &&
+            memoryEnd == fileEnd;
+        const bool containsHeaderOrAnchor =
+            start < offset || (offset >= start && offset < fileEnd);
+        if (limits.lazyExec && sharedFd >= 0 && pureFileExec && !containsHeaderOrAnchor) {
+            view->lazyExecSegments.push_back({
+                start - offset,
+                fileEnd - start,
+                down(segment.p_offset),
+                sharedFd,
+            });
+            continue;
+        }
+        if (segment.p_filesz && mmap(static_cast<char *>(view->base) + start, fileEnd - start,
+            protection, MAP_PRIVATE | MAP_FIXED, fd, down(segment.p_offset)) == MAP_FAILED) {
+            munmap(view->base, view->size);
+            return error("map-shared-text-segment");
+        }
+        if (memoryEnd > fileEnd && mmap(static_cast<char *>(view->base) + fileEnd, memoryEnd - fileEnd,
+            protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            munmap(view->base, view->size);
+            return error("map-shared-text-bss");
+        }
+    }
+    view->entry = static_cast<char *>(view->base) + offset;
+    view->originalEntry = original;
+    view->originalBase = info.dli_fbase;
+
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+        "SharedTextGlobalView mapped once base=%{public}p span=%{public}zuMB lazyExec=%{public}zu",
+        view->base, view->size >> 20, view->lazyExecSegments.size());
+    out = view.get();
+    sGlobalViews.emplace(original, std::move(view));
+    return {};
+#endif
+}
+
+std::string hm_map_shared_text_guest_view(const void *anchor, HmSignedGuestView &alias,
+    size_t privateDataBytes, uint64_t nominalDataBase,
+    uint64_t anchorAddend, HmSignedGuestLimits limits) {
+    const HmSharedTextGlobalView *globalView = nullptr;
+    std::string err = hm_acquire_shared_text_global_view(anchor, anchorAddend, limits, globalView);
+    if (!err.empty() || !globalView) {
+        return err.empty() ? "shared-text-global-view-missing" : err;
+    }
+    HmSharedTextDataSlot slot {};
+    if (!hm_acquire_shared_text_data_slot(privateDataBytes, nominalDataBase, slot)) {
+        return "shared-text-private-data-slot-exhausted";
+    }
+    alias.Clear();
+    alias.base = globalView->base;
+    alias.size = globalView->size;
+    alias.arenaSlot = -1;
+    alias.smallPoolLen = 0;
+    alias.sharedTextGlobal = true;
+    alias.sharedTextDataSlot = slot;
+    alias.entry = globalView->entry;
+    alias.originalEntry = globalView->originalEntry;
+    alias.originalBase = globalView->originalBase;
+    alias.ranges = globalView->ranges;
+    alias.lazyExecSegments = globalView->lazyExecSegments;
+    return {};
 }
 
 std::string hm_reset_signed_guest_view_writable_segments(const void *anchor,
@@ -733,7 +908,9 @@ void hm_release_shared_text_data_slot(HmSharedTextDataSlot &slot) noexcept {
     std::lock_guard<std::mutex> lock(a.mutex);
     const auto idx = static_cast<size_t>(slot.slotId);
     if (idx < a.slots.size() && a.slots[idx].inUse) {
-        // Reclaim physical pages while keeping the VA reservation intact (0 VMA churn).
+        // Restore RW protection (in case DataPager parked/froze pages) and reclaim
+        // physical pages while keeping the VA reservation intact (0 VMA churn).
+        (void)mprotect(a.slots[idx].addr, a.slots[idx].stride, PROT_READ | PROT_WRITE);
         (void)madvise(a.slots[idx].addr, a.slots[idx].stride, MADV_DONTNEED);
         a.slots[idx].inUse = false;
         a.freeByStride[a.slots[idx].stride].push_back(slot.slotId);
@@ -753,6 +930,7 @@ void hm_release_shared_text_data_slots_batch(size_t count, HmSharedTextDataSlot 
         }
         const auto idx = static_cast<size_t>(slots[i].slotId);
         if (idx < a.slots.size() && a.slots[idx].inUse) {
+            (void)mprotect(a.slots[idx].addr, a.slots[idx].stride, PROT_READ | PROT_WRITE);
             (void)madvise(a.slots[idx].addr, a.slots[idx].stride, MADV_DONTNEED);
             a.slots[idx].inUse = false;
             a.freeByStride[a.slots[idx].stride].push_back(slots[i].slotId);
@@ -779,5 +957,7 @@ HmVaSlotCapacity hm_query_va_slot_capacity() noexcept {
         cap.sharedTextDataChunks = s.chunks.size();
         cap.sharedTextActive = s.everUsed;
     }
+    constexpr size_t kSharedTextMaxSlots = 512;
+    cap.maxSlots = cap.sharedTextActive ? kSharedTextMaxSlots : cap.legacyArenaSlots;
     return cap;
 }

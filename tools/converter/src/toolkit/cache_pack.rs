@@ -883,6 +883,74 @@ pub fn verify_relinked_cache(library: &Path, manifest: &Path, llvm_nm: &Path) ->
         "primaryUUID":plan["primaryUUID"],"library":library}),
     )
 }
+pub use super::shared_text_aot::{
+    SharedTextLayoutMetadata, SharedTextStubMode, SharedTextTlsSource,
+};
+
+/// Options controlling AOT Shared-`__TEXT` rewriting during `pack-cache`.
+#[derive(Debug, Clone)]
+pub struct SharedTextPackOptions {
+    pub tls_source: SharedTextTlsSource,
+    pub stub_mode: SharedTextStubMode,
+}
+
+impl Default for SharedTextPackOptions {
+    fn default() -> Self {
+        Self {
+            tls_source: SharedTextTlsSource::X18Offset(
+                super::shared_text_aot::DEFAULT_OHOS_X18_DATA_DELTA_OFFSET,
+            ),
+            stub_mode: SharedTextStubMode::SafeSpill,
+        }
+    }
+}
+
+/// Build the multi-segment Shared-TEXT vs Private-DATA domain layout for a
+/// `dyld_shared_cache` by classifying all subcache mappings and per-16 KiB
+/// `__DATA_CONST` / `__AUTH_CONST` slide-info rebase targets.
+pub fn build_shared_text_domain_layout(
+    c: &CacheSet,
+) -> Result<super::shared_text_aot::SharedTextDomainLayout> {
+    use super::shared_text_aot::{
+        CacheSegmentKind, CacheSegmentSpan, SharedTextDomainLayout,
+    };
+
+    let mut segments: Vec<CacheSegmentSpan> = Vec::new();
+    let mut data_const_rebases: Vec<(u64, u64)> = Vec::new();
+
+    for f in &c.files {
+        for m in &f.mappings {
+            if m.size == 0 {
+                continue;
+            }
+            let kind = CacheSegmentKind::from_mapping_flags(m.max_protection, m.flags);
+            segments.push(CacheSegmentSpan {
+                start: m.address,
+                end: m.address + m.size,
+                kind,
+            });
+            if kind.is_const_data() && m.slide_info_size > 0 {
+                let _ = slide::walk_selected(f, m, c.preferred_base, None, |r| {
+                    if r.target_offset < c.region_size {
+                        data_const_rebases.push((
+                            c.preferred_base + r.location_offset,
+                            c.preferred_base + r.target_offset,
+                        ));
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    Ok(SharedTextDomainLayout::build_from_segments(
+        c.preferred_base,
+        &segments,
+        &data_const_rebases,
+        PAGE,
+    ))
+}
+
 pub fn pack(
     primary: &Path,
     out: &Path,
@@ -891,6 +959,19 @@ pub fn pack(
     full: bool,
     pac_mode: pacstrip::PacMode,
     soname: &str,
+) -> Result<Value> {
+    pack_with_shared_text(primary, out, clang, config, full, pac_mode, soname, None)
+}
+
+pub fn pack_with_shared_text(
+    primary: &Path,
+    out: &Path,
+    clang: &Path,
+    config: Option<&Path>,
+    full: bool,
+    pac_mode: pacstrip::PacMode,
+    soname: &str,
+    shared_text: Option<&SharedTextPackOptions>,
 ) -> Result<Value> {
     if !valid_cache_soname(soname) {
         return Err("invalid cache library SONAME".into());
@@ -1397,11 +1478,165 @@ pub fn pack(
     // cache offset so ELF PT_LOAD segments stay in ascending vaddr order.
     let fast_svc_page_count = fast_svc_pool.pages.len();
     let fast_svc_rewritten = fast_svc_pool.rewritten_sites;
+    let remaining_gaps_after_fast_svc = fast_svc_pool.free_gaps.clone();
     eprintln!(
         "cache_pack stubs: execRanges={exec_range_count} maxPages={max_fast_svc_pages} usedPages={fast_svc_page_count} rewritten={fast_svc_rewritten} csscRewritten={cssc_rewritten} csscSkipped={cssc_skipped}"
     );
     let mut range_pieces: Vec<(Range, PathBuf)> =
         ranges.into_iter().zip(piece_paths).collect();
+
+    // Optional Shared-TEXT AOT pass: classify segments, audit ObjC __objc_methlist
+    // and Swift __swift5_* 32-bit relative pointers, rewrite ADRP instructions
+    // targeting PrivateData into per-subcache +-128 MiB stub chunks, and emit
+    // `sharedTextLayout` metadata in package.json.
+    let shared_text_layout_meta = if let Some(st_opts) = shared_text {
+        use super::shared_text_aot::{
+            audit_objc_methlist_section, audit_swift5_section, rewrite_text_chunked,
+            SharedTextFullAudit, SharedTextStubPool, StubChunkDescriptor,
+        };
+
+        let domain_layout = build_shared_text_domain_layout(&c)?;
+        let mut st_audit = SharedTextFullAudit::default();
+
+        // Audit ObjC __objc_methlist and Swift __swift5_* sections across all
+        // audited images in the selected executable ranges.
+        let mut audit_addrs: BTreeSet<u64> = BTreeSet::new();
+        for img in &c.images {
+            if audited.contains(&img.path) {
+                audit_addrs.insert(img.address);
+            }
+        }
+        for img_addr in audit_addrs {
+            let Ok(meta) = cache::image(&c, img_addr) else {
+                continue;
+            };
+            for s in &meta.sections {
+                if s.size == 0 || s.size > 32 * 1024 * 1024 {
+                    continue;
+                }
+                if s.name == "__objc_methlist" {
+                    if let Ok(sec_bytes) = cache::vm(&c, s.address, s.size as usize) {
+                        let rep = audit_objc_methlist_section(&sec_bytes, s.address, &domain_layout);
+                        st_audit.objc_methlist.merge_from(&rep);
+                    }
+                } else if s.name.starts_with("__swift5_") {
+                    if let Ok(sec_bytes) = cache::vm(&c, s.address, s.size as usize) {
+                        let rep = audit_swift5_section(
+                            &s.name,
+                            &sec_bytes,
+                            s.address,
+                            &domain_layout,
+                            |va, len| cache::vm(&c, va, len).ok(),
+                        );
+                        st_audit.swift_relative.merge_from(&rep);
+                    }
+                }
+            }
+        }
+
+        // Convert remaining cache-relative gaps to absolute VAs for SharedTextStubPool.
+        let va_gaps: Vec<(u64, u64)> = remaining_gaps_after_fast_svc
+            .iter()
+            .map(|&(s, e)| (c.preferred_base + s, c.preferred_base + e))
+            .collect();
+        let max_st_chunks = if limit.is_some() {
+            max_fast_svc_pages.saturating_sub(fast_svc_page_count)
+        } else {
+            128
+        };
+        let mut st_pool =
+            SharedTextStubPool::new(va_gaps, st_opts.tls_source, st_opts.stub_mode, max_st_chunks)?;
+
+        for (r, piece) in &mut range_pieces {
+            if r.protection & 4 == 0 || r.data_offset.is_some() {
+                continue;
+            }
+            let mut b = std::fs::read(&*piece).map_err(|e| e.to_string())?;
+            let mut modified = false;
+            for &(a, n, _) in &code {
+                let start = a.max(r.address);
+                let end = (a + n).min(r.address + r.size);
+                if end <= start {
+                    continue;
+                }
+                let lo = (start - r.address) as usize;
+                let hi = (end - r.address) as usize;
+                let stats = rewrite_text_chunked(&mut b[lo..hi], start, &domain_layout, &mut st_pool)?;
+                st_audit.total_instructions += stats.total_instructions;
+                st_audit.adrp_text_kept += stats.kept_text_adrp_count;
+                st_audit.adrp_data_rewritten += stats.rewritten_adrp_count;
+                st_audit.adrp_data_skipped += stats.skipped_adrp_count;
+                st_audit.adr_data_hits += stats.cross_segment_adr_count;
+                st_audit.ldr_literal_data_hits += stats.cross_segment_ldr_literal_count;
+                if stats.rewritten_adrp_count > 0 {
+                    modified = true;
+                }
+            }
+            if modified {
+                r.packed_sha256 = hash(&b);
+                write(piece, &b)?;
+            }
+        }
+
+        st_audit.stub_bytes_total = st_pool.total_stub_bytes();
+        let mut stub_chunks_meta = Vec::new();
+        for (k, mut chunk) in st_pool.into_chunks().into_iter().enumerate() {
+            if chunk.next_offset == 0 {
+                continue;
+            }
+            let used_aligned = round(chunk.next_offset as u64) as usize;
+            chunk.bytes.truncate(used_aligned);
+            let cache_offset = chunk.vmaddr - c.preferred_base;
+            let sha = hash(&chunk.bytes);
+            let piece = out.join(format!("pages-sharedtext-stub-{k:02}.bin"));
+            write(&piece, &chunk.bytes)?;
+            stub_chunks_meta.push(StubChunkDescriptor {
+                cache_offset,
+                size: chunk.bytes.len() as u64,
+                stub_count: chunk.stub_count,
+            });
+            range_pieces.push((
+                Range {
+                    address: chunk.vmaddr,
+                    offset: cache_offset,
+                    size: chunk.bytes.len() as u64,
+                    path: PathBuf::from("<shared-text-adrp-stub>"),
+                    file_offset: 0,
+                    protection: 5,
+                    initial_protection: 5,
+                    data_offset: None,
+                    original_sha256: sha.clone(),
+                    packed_sha256: sha,
+                },
+                piece,
+            ));
+        }
+
+        let tls_delta_x18_offset = match st_opts.tls_source {
+            SharedTextTlsSource::X18Offset(off) => off,
+            SharedTextTlsSource::AppleTpidrroSlot(slot) => slot,
+        };
+        let ro_const_mirror_required = st_audit.swift_relative.requires_ro_const_mirror
+            || !domain_layout.all_data_const_va_ranges.is_empty();
+
+        Some(SharedTextLayoutMetadata {
+            enabled: true,
+            version: 1,
+            global_text_base: domain_layout.global_text_base,
+            nominal_data_base: domain_layout.nominal_data_base,
+            private_data_span: domain_layout.private_data_span,
+            tls_delta_x18_offset,
+            stub_mode: st_opts.stub_mode.as_metadata_str(),
+            ro_const_mirror_required,
+            private_data_ranges: domain_layout.private_data_ranges,
+            shareable_data_const_ranges: domain_layout.shareable_data_const_ranges,
+            stub_chunks: stub_chunks_meta,
+            audit: st_audit,
+        })
+    } else {
+        None
+    };
+
     for (k, stub_page) in fast_svc_pool.pages.into_iter().enumerate() {
         let sha = hash(&stub_page.bytes);
         let piece = out.join(format!("pages-fastsvc-{k:02}.bin"));
@@ -1588,6 +1823,10 @@ pub fn pack(
     let mut manifest = manifest;
     manifest["pacTransformVersion"] = j!(pacstrip::TRANSFORM_VERSION);
     manifest["elfPacModeExport"] = j!(true);
+    if let Some(st_meta) = shared_text_layout_meta {
+        manifest["sharedTextLayout"] =
+            serde_json::to_value(&st_meta).map_err(|e| e.to_string())?;
+    }
     write_json(&out.join("package.json"), &manifest)?;
     Ok(manifest)
 }
@@ -2572,5 +2811,107 @@ mod tests {
         .expect("elf_verify must accept coalesced contiguous same-perm PT_LOADs");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_text_domain_layout_and_package_json_schema_match_ios27_contract() {
+        let base = 0x1_8000_0000u64;
+        let c = CacheSet {
+            architecture: "arm64e".into(),
+            platform: 2,
+            os_version: 27 << 16,
+            preferred_base: base,
+            region_size: 0x1_0000_0000,
+            dyld_header_address: base,
+            dyld_entry_address: base + 0x1000,
+            images: vec![],
+            files: vec![harmonios_format::cache::CacheFile {
+                path: PathBuf::from("cache"),
+                uuid: "3530c0a00a3e381199eee499e34f2e4c".into(),
+                size: 0x100000,
+                mappings: vec![
+                    harmonios_format::cache::Mapping {
+                        address: base,
+                        size: 0x07c0_0000, // 124 MiB __TEXT
+                        file_offset: 0,
+                        max_protection: 5,
+                        protection: 5,
+                        slide_info_offset: 0,
+                        slide_info_size: 0,
+                        flags: 0,
+                        slide_version: None,
+                    },
+                    harmonios_format::cache::Mapping {
+                        address: base + 0x6000_0000,
+                        size: 0x1_0000, // __DATA_CONST (flags=4, no slide info -> shareable)
+                        file_offset: 0,
+                        max_protection: 3,
+                        protection: 3,
+                        slide_info_offset: 0,
+                        slide_info_size: 0,
+                        flags: 4,
+                        slide_version: None,
+                    },
+                    harmonios_format::cache::Mapping {
+                        address: base + 0x6001_0000,
+                        size: 0x2_0000, // __DATA (flags=0 -> private)
+                        file_offset: 0,
+                        max_protection: 3,
+                        protection: 3,
+                        slide_info_offset: 0,
+                        slide_info_size: 0,
+                        flags: 0,
+                        slide_version: None,
+                    },
+                    harmonios_format::cache::Mapping {
+                        address: base + 0xe800_0000,
+                        size: 0x1_0000, // sparse Group 2 __AUTH (flags=1 -> private)
+                        file_offset: 0,
+                        max_protection: 3,
+                        protection: 3,
+                        slide_info_offset: 0,
+                        slide_info_size: 0,
+                        flags: 1,
+                        slide_version: None,
+                    },
+                ],
+            }],
+        };
+
+        let layout = build_shared_text_domain_layout(&c).unwrap();
+        assert_eq!(layout.global_text_base, base);
+        assert_eq!(layout.shareable_data_const_ranges.len(), 1);
+        assert_eq!(layout.shareable_data_const_ranges[0].start, 0x6000_0000);
+        assert_eq!(layout.shareable_data_const_ranges[0].end, 0x6001_0000);
+        assert_eq!(layout.private_data_ranges.len(), 2);
+        assert_eq!(layout.private_data_ranges[0].compact_offset, 0);
+        assert_eq!(layout.private_data_ranges[1].compact_offset, 0x2_0000);
+        assert_eq!(layout.private_data_span, 0x3_0000);
+
+        let opts = SharedTextPackOptions::default();
+        let meta = SharedTextLayoutMetadata {
+            enabled: true,
+            version: 1,
+            global_text_base: layout.global_text_base,
+            nominal_data_base: layout.nominal_data_base,
+            private_data_span: layout.private_data_span,
+            tls_delta_x18_offset: super::super::shared_text_aot::DEFAULT_OHOS_X18_DATA_DELTA_OFFSET,
+            stub_mode: opts.stub_mode.as_metadata_str(),
+            ro_const_mirror_required: true,
+            private_data_ranges: layout.private_data_ranges,
+            shareable_data_const_ranges: layout.shareable_data_const_ranges,
+            stub_chunks: vec![],
+            audit: Default::default(),
+        };
+        let v = serde_json::to_value(&meta).unwrap();
+        assert_eq!(v["globalTextBase"], base);
+        assert_eq!(v["nominalDataBase"], base + 0x6001_0000);
+        assert_eq!(v["privateDataSpan"], 0x3_0000);
+        assert_eq!(v["tlsDeltaX18Offset"], 0x0ff0);
+        assert_eq!(v["stubMode"], "safe_spill");
+        assert_eq!(v["roConstMirrorRequired"], true);
+        assert_eq!(v["privateDataRanges"][1]["start"], 0xe800_0000u64);
+        assert_eq!(v["privateDataRanges"][1]["compactOffset"], 0x2_0000u64);
+        assert_eq!(v["shareableDataConstRanges"][0]["kind"], "data_const");
     }
 }

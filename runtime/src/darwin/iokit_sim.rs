@@ -809,18 +809,37 @@ pub fn is_throttlable_background_daemon(exe_name: &str) -> bool {
 }
 
 /// Lock-free check for the VPM scheduler / kevent loop: returns `true` when the
-/// daemon `exe_name` (running as `pid`) should be throttled/deprioritized because
-/// a fullscreen foreground game is active.
+/// daemon `exe_name` (running as `pid`) should be throttled/deprioritized.
+///
+/// - When Shared-TEXT mode is active (`vpm_proc::is_shared_text_active()`), background
+///   daemon throttling is uncapped (`false`) to allow full 100–250+ process concurrency.
+/// - On legacy 55-slot caches, non-critical background daemons are throttled while a
+///   fullscreen foreground game is active or when the legacy VA arena is under slot
+///   pressure (`>= 52 / 55` slots).
 #[inline]
 pub fn should_throttle_background_daemon(exe_name: &str, pid: u32) -> bool {
-    if !is_game_mode_active() || pid == 0 {
+    if pid == 0 {
+        return false;
+    }
+    if super::vpm_proc::is_shared_text_active() {
+        return false;
+    }
+    let game_mode = is_game_mode_active();
+    let legacy_slot_pressure = super::vpm_proc::is_under_legacy_va_slot_pressure();
+    if !game_mode && !legacy_slot_pressure {
         return false;
     }
     let fg = foreground_game_pid();
-    if fg == 0 || pid == fg {
+    if fg != 0 && pid == fg {
         return false;
     }
     is_throttlable_background_daemon(exe_name)
+}
+
+/// Snapshot of active VPM VA-slot capacity for diagnostics and scheduler policy.
+#[inline]
+pub fn va_slot_capacity_report() -> super::vpm_proc::VaSlotCapacity {
+    super::vpm_proc::va_slot_capacity()
 }
 
 /// Returns the suggested scheduler yield/throttle interval in milliseconds (`0` if unthrottled).
@@ -7720,6 +7739,27 @@ pub unsafe extern "C" fn hm_game_mode_daemon_throttle_delay_ms(
     background_daemon_throttle_delay_ms(name, pid)
 }
 
+/// # Safety
+/// Output pointers may be null; non-null pointers must be valid and writable.
+#[no_mangle]
+pub unsafe extern "C" fn hm_iokit_va_slot_capacity(
+    out_shared_text: *mut bool,
+    out_used: *mut u32,
+    out_max: *mut u32,
+) -> bool {
+    let cap = va_slot_capacity_report();
+    if !out_shared_text.is_null() {
+        *out_shared_text = cap.shared_text_active;
+    }
+    if !out_used.is_null() {
+        *out_used = cap.used_slots;
+    }
+    if !out_max.is_null() {
+        *out_max = cap.max_slots;
+    }
+    cap.shared_text_active
+}
+
 #[no_mangle]
 pub extern "C" fn hm_iokit_front_surface_id() -> u32 {
     front_surface_id()
@@ -8279,10 +8319,16 @@ mod tests {
         RENDER_SCALE_BITS.store(prev_scale, Ordering::SeqCst);
     }
 
+    static SCHED_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn game_mode_throttles_only_non_critical_background_daemons() {
-        static GM_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = GM_LOCK.lock().unwrap();
+        let _guard = SCHED_TEST_LOCK.lock().unwrap();
+        super::super::vpm_proc::set_va_slot_capacity(
+            false,
+            0,
+            super::super::vpm_proc::LEGACY_VA_SLOT_CAP,
+        );
 
         set_foreground_game_pid(0);
         assert!(!is_game_mode_active());
@@ -8315,6 +8361,57 @@ mod tests {
 
         set_foreground_game_pid(0);
         assert!(!is_game_mode_active());
+    }
+
+    #[test]
+    fn shared_text_mode_uncaps_background_daemon_throttling_and_preserves_legacy_55_slot_guard() {
+        let _guard = SCHED_TEST_LOCK.lock().unwrap();
+
+        // 1. Legacy 55-slot cache under slot pressure (53/55) throttles non-critical daemons
+        //    even outside Game Mode, while keeping critical daemons unthrottled.
+        set_foreground_game_pid(0);
+        super::super::vpm_proc::set_va_slot_capacity(
+            false,
+            53,
+            super::super::vpm_proc::LEGACY_VA_SLOT_CAP,
+        );
+        let legacy_cap = va_slot_capacity_report();
+        assert!(!legacy_cap.shared_text_active);
+        assert_eq!(legacy_cap.used_slots, 53);
+        assert_eq!(legacy_cap.max_slots, 55);
+        assert!(should_throttle_background_daemon("/usr/libexec/chronod", 45));
+        assert!(should_throttle_background_daemon("dasd", 46));
+        assert!(background_daemon_throttle_delay_ms("dasd", 46) > 0);
+        assert!(!should_throttle_background_daemon("SpringBoard", 11));
+        assert!(!should_throttle_background_daemon("/usr/libexec/backboardd", 10));
+
+        // 2. Shared-TEXT mode active with 180 concurrent processes (180/512):
+        //    uncaps background daemon throttling completely (even if Game Mode is active).
+        set_foreground_game_pid(120);
+        super::super::vpm_proc::set_va_slot_capacity(
+            true,
+            180,
+            super::super::vpm_proc::SHARED_TEXT_VA_SLOT_CAP,
+        );
+        let mut st = false;
+        let mut used = 0u32;
+        let mut max = 0u32;
+        let active = unsafe { hm_iokit_va_slot_capacity(&mut st, &mut used, &mut max) };
+        assert!(active && st);
+        assert_eq!(used, 180);
+        assert_eq!(max, 512);
+        assert!(!should_throttle_background_daemon("/usr/libexec/PerfPowerServices", 30));
+        assert!(!should_throttle_background_daemon("/usr/libexec/chronod", 31));
+        assert!(!should_throttle_background_daemon("dasd", 180));
+        assert_eq!(background_daemon_throttle_delay_ms("chronod", 31), 0);
+
+        // Restore legacy clean state
+        set_foreground_game_pid(0);
+        super::super::vpm_proc::set_va_slot_capacity(
+            false,
+            0,
+            super::super::vpm_proc::LEGACY_VA_SLOT_CAP,
+        );
     }
 
     #[test]

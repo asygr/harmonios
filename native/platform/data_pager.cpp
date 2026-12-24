@@ -947,7 +947,7 @@ size_t HmDataPager::ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, 
                     if (m.loaded[i] == 2) anyLoaded = true;
                 }
                 if (allRoZeroRebase && anyLoaded) {
-                    runs.push_back({base_ + m.start, static_cast<size_t>(m.size), true});
+                    runs.push_back({MappingRuntimeBase(m), static_cast<size_t>(m.size), true});
                     continue;
                 }
             }
@@ -960,7 +960,7 @@ size_t HmDataPager::ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, 
                 const size_t runStart = i;
                 while (i < total && m.loaded[i] == 2) ++i;
                 const size_t runBytes = (i - runStart) * PAGE;
-                runs.push_back({base_ + m.start + runStart * PAGE, runBytes, false});
+                runs.push_back({MappingRuntimeBase(m) + runStart * PAGE, runBytes, false});
                 plannedBytes += runBytes;
             }
             if (plannedBytes >= maxBytes) {
@@ -1337,8 +1337,17 @@ void HmDataPager::Reset() {
     }
     WaitReclaimIdle();
     for (const auto &mapping : mappings_) {
+        uint8_t * const mBase = MappingRuntimeBase(mapping);
+        if (!mBase) continue;
+        if (sharedTextMode_ && mapping.isPrivateData) {
+            // Preserve the coalesced SharedTextPrivateDataArena VMA chunk: restore RW
+            // and drop physical pages without MAP_FIXED replacement.
+            (void)mprotect(mBase, static_cast<size_t>(mapping.size), PROT_READ | PROT_WRITE);
+            (void)madvise(mBase, static_cast<size_t>(mapping.size), MADV_DONTNEED);
+            continue;
+        }
         if (mapping.sparseMemfdMapped) {
-            mmap(base_ + mapping.start, static_cast<size_t>(mapping.size),
+            mmap(mBase, static_cast<size_t>(mapping.size),
                  PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             continue;
         }
@@ -1349,12 +1358,20 @@ void HmDataPager::Reset() {
             if (i >= total) break;
             const size_t runStart = i;
             while (i < total && mapping.loaded[i] == 2) ++i;
-            mmap(base_ + mapping.start + runStart * PAGE, (i - runStart) * PAGE,
+            mmap(mBase + runStart * PAGE, (i - runStart) * PAGE,
                  PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         }
     }
     mappings_.clear();
+    privateMappingIndex_.clear();
     execRanges_.clear();
+    sharedTextMode_ = false;
+    sharedTextBase_ = nullptr;
+    privateDataBase_ = nullptr;
+    privateDataSize_ = 0;
+    nominalDataOffset_ = 0;
+    privateDataRanges_.clear();
+    shareableDataConstRanges_.clear();
     lastExecTrimSec_.store(0, std::memory_order_relaxed);
     if (fd_ >= 0) close(fd_);
     if (backingFd_ >= 0) close(backingFd_);
@@ -1585,7 +1602,121 @@ bool HmDataPager::Open(const char *path, uint8_t *base, uint64_t span, const uin
     return false;
 }
 
+bool HmDataPager::IsPrivateDataOffset(uint64_t cacheOffset, uint64_t *outCompactOffset) const noexcept {
+    if (!sharedTextMode_ || privateDataRanges_.empty()) return false;
+    auto it = std::upper_bound(privateDataRanges_.begin(), privateDataRanges_.end(), cacheOffset,
+        [](uint64_t value, const HmSharedTextRange &r) { return value < r.start; });
+    if (it == privateDataRanges_.begin()) return false;
+    const auto &r = *--it;
+    if (cacheOffset < r.start || cacheOffset >= r.end) return false;
+    if (outCompactOffset) {
+        if (r.hasCompactOffset) {
+            *outCompactOffset = r.compactOffset + (cacheOffset - r.start);
+        } else if (cacheOffset >= nominalDataOffset_) {
+            *outCompactOffset = cacheOffset - nominalDataOffset_;
+        } else {
+            *outCompactOffset = cacheOffset - r.start;
+        }
+    }
+    return true;
+}
+
+uint64_t HmDataPager::ResolveRebaseTarget(uint64_t targetCacheOffset) const noexcept {
+    if (!sharedTextMode_) {
+        return reinterpret_cast<uintptr_t>(base_) + targetCacheOffset;
+    }
+    uint64_t compactOff = 0;
+    if (IsPrivateDataOffset(targetCacheOffset, &compactOff) && compactOff < privateDataSize_) {
+        return reinterpret_cast<uintptr_t>(privateDataBase_) + compactOff;
+    }
+    return reinterpret_cast<uintptr_t>(sharedTextBase_) + targetCacheOffset;
+}
+
+void HmDataPager::RecomputeSharedTextMappings() {
+    privateMappingIndex_.clear();
+    if (!sharedTextMode_) {
+        for (auto &m : mappings_) {
+            m.isPrivateData = false;
+            m.runtimeBase = base_ ? (base_ + m.start) : nullptr;
+        }
+        return;
+    }
+    for (size_t i = 0; i < mappings_.size(); ++i) {
+        auto &m = mappings_[i];
+        uint64_t compactOff = 0;
+        if (IsPrivateDataOffset(m.start, &compactOff) &&
+            m.size <= privateDataSize_ &&
+            compactOff <= privateDataSize_ - m.size) {
+            m.isPrivateData = true;
+            m.runtimeBase = privateDataBase_ + compactOff;
+            privateMappingIndex_.emplace_back(reinterpret_cast<uintptr_t>(m.runtimeBase), i);
+        } else {
+            m.isPrivateData = false;
+            m.runtimeBase = sharedTextBase_ + m.start;
+        }
+    }
+    std::sort(privateMappingIndex_.begin(), privateMappingIndex_.end(),
+        [](const auto &a, const auto &b) { return a.first < b.first; });
+}
+
+bool HmDataPager::ConfigureSharedText(const HmSharedTextDomainConfig &cfg) {
+    if (!cfg.sharedTextBase || !cfg.privateDataBase || cfg.privateDataSize == 0) {
+        return false;
+    }
+    while (lock_.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+    struct Unlock {
+        std::atomic_flag &flag;
+        ~Unlock() { flag.clear(std::memory_order_release); }
+    } unlock {lock_};
+
+    sharedTextBase_ = cfg.sharedTextBase;
+    privateDataBase_ = cfg.privateDataBase;
+    privateDataSize_ = cfg.privateDataSize;
+    nominalDataOffset_ = cfg.nominalDataOffset;
+    privateDataRanges_ = cfg.privateDataRanges;
+    shareableDataConstRanges_ = cfg.shareableDataConstRanges;
+    std::sort(privateDataRanges_.begin(), privateDataRanges_.end(),
+        [](const HmSharedTextRange &a, const HmSharedTextRange &b) { return a.start < b.start; });
+    std::sort(shareableDataConstRanges_.begin(), shareableDataConstRanges_.end(),
+        [](const HmSharedTextRange &a, const HmSharedTextRange &b) { return a.start < b.start; });
+    sharedTextMode_ = true;
+    RecomputeSharedTextMappings();
+    return true;
+}
+
 HmDataPager::Mapping *HmDataPager::Find(uint64_t address, uint64_t size) {
+    if (sharedTextMode_) {
+        const uintptr_t privBase = reinterpret_cast<uintptr_t>(privateDataBase_);
+        if (privateDataBase_ && address >= privBase && address - privBase < privateDataSize_ &&
+            !privateMappingIndex_.empty()) {
+            auto it = std::upper_bound(privateMappingIndex_.begin(), privateMappingIndex_.end(),
+                static_cast<uintptr_t>(address),
+                [](uintptr_t value, const std::pair<uintptr_t, size_t> &entry) {
+                    return value < entry.first;
+                });
+            if (it != privateMappingIndex_.begin()) {
+                auto &m = mappings_[(--it)->second];
+                const uintptr_t mBase = reinterpret_cast<uintptr_t>(m.runtimeBase);
+                if (address >= mBase && size <= m.size && address - mBase <= m.size - size) {
+                    return &m;
+                }
+            }
+            return nullptr;
+        }
+        const uintptr_t textBase = reinterpret_cast<uintptr_t>(sharedTextBase_);
+        if (!sharedTextBase_ || address < textBase) return nullptr;
+        const auto offset = address - textBase;
+        auto found = std::upper_bound(mappings_.begin(), mappings_.end(), offset,
+            [](uint64_t value, const Mapping &mapping) { return value < mapping.start; });
+        if (found == mappings_.begin()) return nullptr;
+        auto &m = *--found;
+        if (!m.isPrivateData && size <= m.size && offset - m.start <= m.size - size) return &m;
+        return nullptr;
+    }
     if (!base_ || address < reinterpret_cast<uintptr_t>(base_)) return nullptr;
     const auto offset = address - reinterpret_cast<uintptr_t>(base_);
     auto found = std::upper_bound(mappings_.begin(), mappings_.end(), offset,
@@ -1602,9 +1733,10 @@ bool HmDataPager::Contains(uint64_t address, uint64_t size) const {
     while (size) {
         auto *m = self->Find(address, 1);
         if (!m) return false;
-        const auto offset = address - reinterpret_cast<uintptr_t>(base_);
-        if (m->loaded[(offset - m->start) / PAGE] == 3) return false;
-        const auto step = std::min(size, PAGE - offset % PAGE);
+        const auto mBase = reinterpret_cast<uintptr_t>(MappingRuntimeBase(*m));
+        const auto rel = address - mBase;
+        if (m->loaded[rel / PAGE] == 3) return false;
+        const auto step = std::min(size, PAGE - rel % PAGE);
         address += step; size -= step;
     }
     return true;
@@ -1643,8 +1775,13 @@ bool HmDataPager::ReserveUnloaded(bool legacy) {
     // (~500 VMAs per process = 27,000 VMAs at 54 procs) for regions that most
     // daemons never touch. Instead, let `Load()` demand-map only touched clean
     // clusters from `packFd` via Level-0 `MAP_PRIVATE | MAP_FIXED`.
-    if (legacy) {
+    if (sharedTextMode_) {
+        // In Shared-TEXT mode, private data mappings live inside a coalesced RW
+        // SharedTextPrivateDataArena chunk. Park unloaded private pages with
+        // mprotect(PROT_NONE) so real CPU loads fault into HmDataPager::Fault()
+        // without MAP_FIXED replacement splitting the backing arena.
         for (const auto &m : mappings_) {
+            if (!m.isPrivateData || !m.runtimeBase) continue;
             const size_t totalPages = m.loaded.size();
             size_t i = 0;
             while (i < totalPages) {
@@ -1653,7 +1790,26 @@ bool HmDataPager::ReserveUnloaded(bool legacy) {
                 const size_t runStart = i;
                 while (i < totalPages && m.loaded[i] == 0) ++i;
                 const size_t runBytes = (i - runStart) * PAGE;
-                auto *runAddr = base_ + m.start + runStart * PAGE;
+                ++runs;
+                if (mprotect(m.runtimeBase + runStart * PAGE, runBytes, PROT_NONE) != 0) {
+                    error_ = "cache-data-reserve-failed";
+                    return false;
+                }
+            }
+        }
+    }
+    if (legacy) {
+        for (const auto &m : mappings_) {
+            if (sharedTextMode_ && m.isPrivateData) continue;
+            const size_t totalPages = m.loaded.size();
+            size_t i = 0;
+            while (i < totalPages) {
+                while (i < totalPages && m.loaded[i] != 0) ++i;
+                if (i >= totalPages) break;
+                const size_t runStart = i;
+                while (i < totalPages && m.loaded[i] == 0) ++i;
+                const size_t runBytes = (i - runStart) * PAGE;
+                auto *runAddr = MappingRuntimeBase(m) + runStart * PAGE;
                 ++runs;
                 if (mmap(runAddr, runBytes, PROT_NONE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
@@ -1703,10 +1859,13 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     const int packFd = (index_ && index_->packFd >= 0) ? index_->packFd : fd_;
     const bool verifyCrc = VerifyDataPageCrcEnabled();
 
+    uint8_t * const mRuntimeBase = MappingRuntimeBase(m);
+    const bool isSharedTextPrivate = sharedTextMode_ && m.isPrivateData;
+
     // Whole-mapping lazy load for zero-rebase pure read-only mappings:
     // Untouched mappings consume 0 VMAs; once touched, map the whole mapping in
     // ONE single `packFd` VMA with 0 disk writes and 4 KiB hardware demand paging.
-    if (m.slidePage == 0 && targetPerm == PROT_READ && packFd >= 0 && !verifyCrc) {
+    if (!isSharedTextPrivate && m.slidePage == 0 && targetPerm == PROT_READ && packFd >= 0 && !verifyCrc) {
         bool allUnloadedRo = true;
         for (size_t i = 0; i < totalPages; ++i) {
             if (m.loaded[i] != 0 || m.permissions[i] != PROT_READ) {
@@ -1715,7 +1874,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
             }
         }
         if (allUnloadedRo) {
-            void *mappedAddr = mmap(base_ + m.start, static_cast<size_t>(m.size),
+            void *mappedAddr = mmap(mRuntimeBase, static_cast<size_t>(m.size),
                 PROT_READ, MAP_PRIVATE | MAP_FIXED, packFd, static_cast<off_t>(m.dataOffset));
             if (mappedAddr != MAP_FAILED) {
                 std::fill(m.loaded.begin(), m.loaded.end(), 2);
@@ -1757,7 +1916,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     }
     const uint64_t clusterCount = clusterEnd - clusterStart;
     const uint64_t clusterBytes = clusterCount * PAGE;
-    auto *clusterAddr = base_ + m.start + clusterStart * PAGE;
+    auto *clusterAddr = mRuntimeBase + clusterStart * PAGE;
 
     const uint8_t *mapped = index_ ? index_->mapped : nullptr;
 
@@ -1791,7 +1950,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
 
     // Level 0: Direct file-backed MAP_PRIVATE | MAP_FIXED mapping for clean clusters.
     bool mappedSharedClean = false;
-    if (!anyRebased && !m.sparseMemfdMapped && packFd >= 0 && !verifyCrc) {
+    if (!isSharedTextPrivate && !anyRebased && !m.sparseMemfdMapped && packFd >= 0 && !verifyCrc) {
         const off_t packOff = static_cast<off_t>(m.dataOffset + clusterStart * PAGE);
         void *mappedAddr = mmap(clusterAddr, static_cast<size_t>(clusterBytes),
             targetPerm, MAP_PRIVATE | MAP_FIXED, packFd, packOff);
@@ -1838,7 +1997,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
             for (uint64_t k = 0; k < chunkPages; ++k) {
                 const uint64_t pIdx = chunkStartPage + k;
                 auto *staging = stagingBase + k * PAGE;
-                auto *page = base_ + m.start + pIdx * PAGE;
+                auto *page = mRuntimeBase + pIdx * PAGE;
                 if (verifyCrc && Crc(staging, PAGE) != W(crcBuf + k * 4)) {
                     error_ = "cache-data-page-crc-mismatch";
                     return false;
@@ -1871,7 +2030,8 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                                 error_ = "cache-data-rebase-invalid";
                                 return false;
                             }
-                            uint64_t value = reinterpret_cast<uintptr_t>(base_) + m.valueAdd + target - preferred_;
+                            const uint64_t targetCacheOffset = m.valueAdd + target - preferred_;
+                            uint64_t value = ResolveRebaseTarget(targetCacheOffset);
                             if (auth) {
                                 if (!signer_) {
                                     error_ = "cache-data-pac-signer-missing";
@@ -1898,7 +2058,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
         // Level 1: Publish entire cluster atomically via sparse TempFile (or memfd)
         // + single mmap(MAP_SHARED | MAP_FIXED). Chunked pwrite keeps staging RAM
         // bounded at 256 KiB even for 1–4 MiB clusters.
-        if (backingFd_ >= 0) {
+        if (!isSharedTextPrivate && backingFd_ >= 0) {
             uint64_t fileOff = 0;
             bool prepOk = true;
             if (backingSparse_) {
@@ -2107,10 +2267,11 @@ bool HmDataPager::Fault(uint64_t address) {
     } guard(lock_);
     auto *m = Find(address, 1);
     if (!m) return false;
-    const auto index = (address - reinterpret_cast<uintptr_t>(base_) - m->start) / PAGE;
+    const auto mBase = reinterpret_cast<uintptr_t>(MappingRuntimeBase(*m));
+    const auto index = (address - mBase) / PAGE;
     if (!m->permissions[index]) return false;
     static thread_local uint64_t lastConcurrentRetryPage = 0;
-    const uint64_t pageAddr = reinterpret_cast<uintptr_t>(base_) + m->start + index * PAGE;
+    const uint64_t pageAddr = mBase + index * PAGE;
     if (m->loaded[index]) {
         if (lastConcurrentRetryPage != pageAddr) {
             lastConcurrentRetryPage = pageAddr;
@@ -2136,9 +2297,11 @@ bool HmDataPager::Access(uint64_t address, uint64_t size, uint8_t protection) {
     if (!Contains(address, size)) return false;
     while (size) {
         auto *m = Find(address, 1);
-        const auto index = (address - reinterpret_cast<uintptr_t>(base_) - m->start) / PAGE;
+        const auto mBase = reinterpret_cast<uintptr_t>(MappingRuntimeBase(*m));
+        const auto rel = address - mBase;
+        const auto index = rel / PAGE;
         if ((m->permissions[index] & protection) != protection || !Load(*m, index)) return false;
-        const auto step = std::min(size, PAGE - (address - reinterpret_cast<uintptr_t>(base_)) % PAGE);
+        const auto step = std::min(size, PAGE - rel % PAGE);
         address += step; size -= step;
     }
     return true;
@@ -2158,7 +2321,8 @@ uint32_t HmDataPager::Protect(uint64_t address, uint64_t size, uint32_t protecti
     for (auto at = address; at < address + size; at += PAGE) if (protection & ~Find(at, 1)->maximum) return 2;
     for (auto at = address; at < address + size; ) {
         auto *m = Find(at, 1);
-        const auto index = (at - reinterpret_cast<uintptr_t>(base_) - m->start) / PAGE;
+        const auto mBase = reinterpret_cast<uintptr_t>(MappingRuntimeBase(*m));
+        const auto index = (at - mBase) / PAGE;
         if (!m->loaded[index]) {
             m->permissions[index] = protection;
             at += PAGE;
@@ -2167,7 +2331,8 @@ uint32_t HmDataPager::Protect(uint64_t address, uint64_t size, uint32_t protecti
         uint64_t runEnd = at + PAGE;
         while (runEnd < address + size) {
             auto *nm = Find(runEnd, 1);
-            const auto nidx = (runEnd - reinterpret_cast<uintptr_t>(base_) - nm->start) / PAGE;
+            const auto nmBase = reinterpret_cast<uintptr_t>(MappingRuntimeBase(*nm));
+            const auto nidx = (runEnd - nmBase) / PAGE;
             if (!nm->loaded[nidx]) break;
             runEnd += PAGE;
         }
@@ -2185,10 +2350,180 @@ uint32_t HmDataPager::Protect(uint64_t address, uint64_t size, uint32_t protecti
         }
         for (auto p = at; p < runEnd; p += PAGE) {
             auto *pm = Find(p, 1);
-            const auto pidx = (p - reinterpret_cast<uintptr_t>(base_) - pm->start) / PAGE;
+            const auto pmBase = reinterpret_cast<uintptr_t>(MappingRuntimeBase(*pm));
+            const auto pidx = (p - pmBase) / PAGE;
             pm->permissions[pidx] = protection;
         }
         at = runEnd;
     }
     return 0;
+}
+
+namespace {
+void SkipJsonWs(const std::string &s, size_t &pos) {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+        ++pos;
+    }
+}
+
+bool FindMatchingBracket(const std::string &s, size_t openPos, char openCh, char closeCh, size_t &closePos) {
+    if (openPos >= s.size() || s[openPos] != openCh) return false;
+    int depth = 0;
+    bool inStr = false;
+    for (size_t i = openPos; i < s.size(); ++i) {
+        const char c = s[i];
+        if (inStr) {
+            if (c == '\\' && i + 1 < s.size()) { ++i; continue; }
+            if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') { inStr = true; continue; }
+        if (c == openCh) ++depth;
+        else if (c == closeCh) {
+            --depth;
+            if (depth == 0) {
+                closePos = i;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool ExtractJsonU64(const std::string &obj, const char *key, uint64_t &out) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t pos = obj.find(pat);
+    if (pos == std::string::npos) return false;
+    pos = obj.find(':', pos + pat.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    SkipJsonWs(obj, pos);
+    if (pos >= obj.size()) return false;
+    if (obj[pos] == '"') {
+        ++pos;
+        char *endPtr = nullptr;
+        out = std::strtoull(obj.c_str() + pos, &endPtr, 0);
+        return endPtr != obj.c_str() + pos;
+    }
+    char *endPtr = nullptr;
+    out = std::strtoull(obj.c_str() + pos, &endPtr, 0);
+    return endPtr != obj.c_str() + pos;
+}
+
+bool ExtractJsonBool(const std::string &obj, const char *key, bool &out) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t pos = obj.find(pat);
+    if (pos == std::string::npos) return false;
+    pos = obj.find(':', pos + pat.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    SkipJsonWs(obj, pos);
+    if (obj.compare(pos, 4, "true") == 0) { out = true; return true; }
+    if (obj.compare(pos, 5, "false") == 0) { out = false; return true; }
+    return false;
+}
+
+bool ExtractJsonString(const std::string &obj, const char *key, std::string &out) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t pos = obj.find(pat);
+    if (pos == std::string::npos) return false;
+    pos = obj.find(':', pos + pat.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    SkipJsonWs(obj, pos);
+    if (pos >= obj.size() || obj[pos] != '"') return false;
+    ++pos;
+    size_t end = pos;
+    while (end < obj.size() && obj[end] != '"') {
+        if (obj[end] == '\\' && end + 1 < obj.size()) { end += 2; continue; }
+        ++end;
+    }
+    if (end >= obj.size()) return false;
+    out = obj.substr(pos, end - pos);
+    return true;
+}
+
+void ParseRangeArray(const std::string &obj, const char *key, std::vector<HmSharedTextRange> &out) {
+    out.clear();
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t pos = obj.find(pat);
+    if (pos == std::string::npos) return;
+    pos = obj.find('[', pos + pat.size());
+    if (pos == std::string::npos) return;
+    size_t arrEnd = 0;
+    if (!FindMatchingBracket(obj, pos, '[', ']', arrEnd)) return;
+    size_t cursor = pos + 1;
+    while (cursor < arrEnd) {
+        size_t elemStart = obj.find('{', cursor);
+        if (elemStart == std::string::npos || elemStart >= arrEnd) break;
+        size_t elemEnd = 0;
+        if (!FindMatchingBracket(obj, elemStart, '{', '}', elemEnd) || elemEnd > arrEnd) break;
+        const std::string elem = obj.substr(elemStart, elemEnd - elemStart + 1);
+        HmSharedTextRange r {};
+        uint64_t start = 0, end = 0, cacheOff = 0, sz = 0;
+        bool ok = false;
+        if (ExtractJsonU64(elem, "start", start) && ExtractJsonU64(elem, "end", end) && end > start) {
+            r.start = start;
+            r.end = end;
+            ok = true;
+        } else if (ExtractJsonU64(elem, "cacheOffset", cacheOff) && ExtractJsonU64(elem, "size", sz) && sz > 0) {
+            r.start = cacheOff;
+            r.end = cacheOff + sz;
+            ok = true;
+        }
+        if (ok) {
+            uint64_t compactOff = 0;
+            if (ExtractJsonU64(elem, "compactOffset", compactOff)) {
+                r.compactOffset = compactOff;
+                r.hasCompactOffset = true;
+            }
+            out.push_back(r);
+        }
+        cursor = elemEnd + 1;
+    }
+}
+} // namespace
+
+bool hm_load_shared_text_layout_json(const std::string &packageJsonPath,
+    HmSharedTextLayout &out) {
+    out = {};
+    if (packageJsonPath.empty()) return false;
+    std::ifstream ifs(packageJsonPath);
+    if (!ifs.is_open()) return false;
+    std::string content((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+    const std::string key = "\"sharedTextLayout\"";
+    size_t pos = content.find(key);
+    if (pos == std::string::npos) return false;
+    pos = content.find(':', pos + key.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    SkipJsonWs(content, pos);
+    if (pos >= content.size() || content[pos] != '{') return false;
+    size_t objEnd = 0;
+    if (!FindMatchingBracket(content, pos, '{', '}', objEnd)) return false;
+    const std::string obj = content.substr(pos, objEnd - pos + 1);
+
+    (void)ExtractJsonU64(obj, "globalTextBase", out.globalTextBase);
+    (void)ExtractJsonU64(obj, "nominalDataBase", out.nominalDataBase);
+    if (!ExtractJsonU64(obj, "privateDataSpan", out.privateDataSpan)) {
+        (void)ExtractJsonU64(obj, "compactedPrivateDataSize", out.privateDataSpan);
+    }
+    uint64_t tlsOff = 0;
+    if (ExtractJsonU64(obj, "tlsDeltaX18Offset", tlsOff) && tlsOff <= 32760 && (tlsOff & 7) == 0) {
+        out.tlsDeltaX18Offset = static_cast<uint16_t>(tlsOff);
+    } else {
+        out.tlsDeltaX18Offset = 0x0ff0;
+    }
+    (void)ExtractJsonBool(obj, "roConstMirrorRequired", out.roConstMirrorRequired);
+    (void)ExtractJsonString(obj, "stubMode", out.stubMode);
+    ParseRangeArray(obj, "privateDataRanges", out.privateDataRanges);
+    ParseRangeArray(obj, "shareableDataConstRanges", out.shareableDataConstRanges);
+
+    if (out.privateDataSpan == 0 || out.privateDataRanges.empty()) {
+        out = {};
+        return false;
+    }
+    out.enabled = true;
+    return true;
 }

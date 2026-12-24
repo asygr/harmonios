@@ -191,7 +191,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
         // The App's entry is never called directly: original Apple dyld owns linking.
         int value;
 #if defined(__aarch64__)
-        hm_set_guest_x18(hm_process_tsd_base(process));
+        hm_sync_guest_x18_with_data_delta(hm_process_tsd_base(process), cache);
         value = cache ? hm_enter_apple_dyld(entry, guestStack) :
             guestStack ? hm_enter_guest_stack(entry, guestStack, appHeader) : reinterpret_cast<int (*)()>(entry)();
 #else

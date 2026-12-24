@@ -1,3 +1,18 @@
+### 2026-12-24 PR #21 Shared-`__TEXT` 接入 iOS 27 `dyld_shared_cache`（`v1001412` 全栈编过、单元测试全绿、老缓存无损兼容）
+
+- **架构与实测审计（基于真机 iOS 27.3 `24C69` `dyld_shared_cache`：`preferredBase=0x180000000`、`regionSize=6,626.92 MiB`、87 子缓存、4,822 镜像）**：
+  1. **AOT Shared-`__TEXT` 重写与 `pack-cache --shared-text`**（[shared_text_aot.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/shared_text_aot.rs)、[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)）：
+     - 支持 ±128 MiB 分片 stub 池（适配 iOS 27.3 的 37 个 `124–125.27 MiB` `__TEXT` 子缓存与 33 个 `2.7–3.9 MiB` 空隙）、4 组稀疏 `.dylddata` 压缩为连续 `~554–606 MiB` 私有槽、16 KiB 粒度 `__DATA_CONST`/`__AUTH_CONST` 可共享页判定。
+     - 完成 ObjC 相对方法表（`__objc_methlist` 100% 落在共享 `__TEXT`/`__OBJC_RO`）与 Swift `__swift5_*` 32-bit `RelativeIndirectablePointer` / GOT 审计（`94.9%` `conformance.proto_ref` 指向 `__AUTH_CONST`，自动输出 `roConstMirrorRequired=true`），并写入 `package.json` `sharedTextLayout` 元数据。
+  2. **Native 共享 `__TEXT` 加载器、双域 `DataPager` 与 `x18` TLS `data_delta`**（[signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp)、[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)、[workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp)、[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)、[execute.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/execute.cpp)、[vthread_pool.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vthread_pool.cpp)）：
+     - 新增宿主全局唯一共享 `__TEXT` 映射 + 每进程紧凑私有 `__DATA` 槽（`kSharedTextDataDeltaOffset = 0x0ff0` / TSD slot 510），双域 rebase（`SharedText` → `sharedTextBase`，`PrivateData` → `privateDataBase + compactOffset`，支持 PAC 地址多样性）。无 `sharedTextLayout` 的老 `ioscache` 自动走原 `CacheVaArena` 路径。
+  3. **VPM 100+ 进程调度解限**（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)）：
+     - `sharedTextActive=true` 时解除 55/62 槽 VA 上限、`fgReserve` 阻塞、62 槽 Jetsam 驱逐与后台守护进程限流（保留真实 `/proc/meminfo` `MemAvailable` 防 OOM 保护），通过 C FFI 同步至 Rust。
+- **验证证据**：
+  - `tools/converter`：`shared_text_aot` 7/7 通过、`cache_pack` 9/9 通过；`runtime`：`darwin::iokit_sim` 18/18 通过；`tests/native_vthread_pool` 5/5 通过（含 512 并发私有数据槽 8 chunks、160 并发私有槽双域 PAC/非 PAC rebase、2,000 纤程 6.6 ms）。
+  - HarmonyOS NDK 全量交叉编译 `hmruntime.hsp` + `harmonios-ohos-installer` + 签名部署至 `MRT-AL10`（`vCode 1001412`，`91b594f7b4df`）0 错误。
+  - **待真机验证**：使用 `pack-cache --shared-text` 重建一份带 `sharedTextLayout` 的 iOS 27.3 `ioscache` 在真机实测 `sharedTextActive=true` 下 100+ 进程并发启动。
+
 ### 2026-12-24 主模拟器（`iPhone14,8` / iOS 27.3 `24C69`）**`v1001410` 恢复苹果原生 `containermanagerd` 彻底修复"主屏只有 3 个 App"回归（44+ 系统 App + Bad Piggies / Minecraft 全部回归，热启 `22.64s` / 滑屏 `98.7fps`）**
 
 - **已部署验证（`10.0.0.140:37269` `MRT-AL10`，`vCode 1001410`）**：

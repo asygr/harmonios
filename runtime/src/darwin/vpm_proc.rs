@@ -364,6 +364,107 @@ pub fn find_pid_by_exe_suffix(suffix: &str) -> Option<u32> {
         .map(|(&pid, _)| pid)
 }
 
+/// Default legacy 39-bit ARM64 VA slot capacity (55 usable slots after foreground reserve).
+pub const LEGACY_VA_SLOT_CAP: u32 = 55;
+/// Shared-TEXT mode VA slot capacity (compact private `__DATA` slots, 100–512+ processes).
+pub const SHARED_TEXT_VA_SLOT_CAP: u32 = 512;
+
+static VA_SHARED_TEXT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VA_SLOTS_USED: AtomicU32 = AtomicU32::new(0);
+static VA_SLOTS_MAX: AtomicU32 = AtomicU32::new(LEGACY_VA_SLOT_CAP);
+
+/// Snapshot of live VPM virtual-address slot capacity synchronized from native
+/// `hm_query_va_slot_capacity()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaSlotCapacity {
+    pub shared_text_active: bool,
+    pub used_slots: u32,
+    pub max_slots: u32,
+}
+
+/// Update live VA slot capacity state from C++ (`vpm_simulator.cpp`).
+/// Lock-free and safe to call on every process prepare, exit, or monitor tick.
+pub fn set_va_slot_capacity(shared_text_active: bool, used_slots: u32, max_slots: u32) {
+    let effective_max = if max_slots > 0 {
+        max_slots
+    } else if shared_text_active {
+        SHARED_TEXT_VA_SLOT_CAP
+    } else {
+        LEGACY_VA_SLOT_CAP
+    };
+    VA_SLOTS_USED.store(used_slots, Ordering::Release);
+    VA_SLOTS_MAX.store(effective_max, Ordering::Release);
+    VA_SHARED_TEXT_ACTIVE.store(shared_text_active, Ordering::Release);
+}
+
+/// Query whether Shared-TEXT AOT mode is active (lifting the legacy 55/62-slot VA cap).
+#[inline]
+pub fn is_shared_text_active() -> bool {
+    VA_SHARED_TEXT_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Lock-free snapshot of the active VA slot capacity.
+#[inline]
+pub fn va_slot_capacity() -> VaSlotCapacity {
+    let shared_text_active = VA_SHARED_TEXT_ACTIVE.load(Ordering::Acquire);
+    let used_slots = VA_SLOTS_USED.load(Ordering::Acquire);
+    let raw_max = VA_SLOTS_MAX.load(Ordering::Acquire);
+    let max_slots = if raw_max > 0 {
+        raw_max
+    } else if shared_text_active {
+        SHARED_TEXT_VA_SLOT_CAP
+    } else {
+        LEGACY_VA_SLOT_CAP
+    };
+    VaSlotCapacity {
+        shared_text_active,
+        used_slots,
+        max_slots,
+    }
+}
+
+/// Effective maximum concurrent guest processes supported by the active VA arena.
+#[inline]
+pub fn effective_max_process_slots() -> u32 {
+    va_slot_capacity().max_slots
+}
+
+/// Returns `true` when the legacy 55-slot VA arena is near exhaustion and non-critical
+/// background daemons should be throttled/deferred to protect foreground apps.
+/// Always returns `false` when Shared-TEXT mode is active.
+#[inline]
+pub fn is_under_legacy_va_slot_pressure() -> bool {
+    let cap = va_slot_capacity();
+    if cap.shared_text_active {
+        return false;
+    }
+    let pressure_threshold = cap.max_slots.saturating_sub(3);
+    cap.max_slots > 0 && cap.used_slots >= pressure_threshold
+}
+
+/// Returns `true` when a background daemon spawn is permitted at `live_count` active
+/// guest processes.
+/// - In Shared-TEXT mode: uncapped up to `effective_max_process_slots()` (100–512+ procs).
+/// - In legacy mode: enforces the 55-slot ceiling to preserve foreground reserve slots.
+#[inline]
+pub fn can_spawn_background_daemon(live_count: u32) -> bool {
+    let cap = va_slot_capacity();
+    if cap.shared_text_active {
+        live_count < cap.max_slots
+    } else {
+        live_count < cap.max_slots.min(LEGACY_VA_SLOT_CAP)
+    }
+}
+
+/// Number of currently live (non-exited) guest processes registered in `VpmKernel`.
+pub fn live_process_count() -> u32 {
+    let table = kernel()
+        .proc_table
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    table.procs.values().filter(|p| !p.exited).count() as u32
+}
+
 pub(crate) fn snapshot_processes() -> Vec<VpmProcEntry> {
     let table = kernel()
         .proc_table
@@ -3869,6 +3970,30 @@ pub extern "C" fn hm_vpm_set_c_kill_handler(cb: Option<HmCKillCallback>) {
     *slot = cb;
 }
 
+#[no_mangle]
+pub extern "C" fn hm_vpm_set_va_slot_capacity(
+    shared_text_active: bool,
+    used_slots: u32,
+    max_slots: u32,
+) {
+    set_va_slot_capacity(shared_text_active, used_slots, max_slots);
+}
+
+#[no_mangle]
+pub extern "C" fn hm_vpm_is_shared_text_active() -> bool {
+    is_shared_text_active()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_vpm_va_slots_used() -> u32 {
+    va_slot_capacity().used_slots
+}
+
+#[no_mangle]
+pub extern "C" fn hm_vpm_va_slots_max() -> u32 {
+    va_slot_capacity().max_slots
+}
+
 fn notify_c_kill(pid: u32, sig: i32) {
     let cb = {
         let slot = C_KILL_FN.lock().unwrap_or_else(|e| e.into_inner());
@@ -4800,5 +4925,44 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn va_slot_capacity_legacy_55_slot_cap_and_shared_text_100_plus_uncapping() {
+        static CAP_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CAP_LOCK.lock().unwrap();
+
+        // 1. Legacy 55-slot cache mode
+        hm_vpm_set_va_slot_capacity(false, 40, LEGACY_VA_SLOT_CAP);
+        assert!(!hm_vpm_is_shared_text_active());
+        assert_eq!(hm_vpm_va_slots_used(), 40);
+        assert_eq!(hm_vpm_va_slots_max(), 55);
+        assert!(!is_under_legacy_va_slot_pressure());
+        assert!(can_spawn_background_daemon(54));
+        assert!(!can_spawn_background_daemon(55));
+        assert!(!can_spawn_background_daemon(100));
+
+        // Legacy pressure kicks in at >= 52 / 55 slots
+        hm_vpm_set_va_slot_capacity(false, 52, LEGACY_VA_SLOT_CAP);
+        assert!(is_under_legacy_va_slot_pressure());
+
+        // 2. Shared-TEXT mode active: lifts legacy 55-slot cap to 512 slots (100-250+ procs)
+        hm_vpm_set_va_slot_capacity(true, 160, SHARED_TEXT_VA_SLOT_CAP);
+        assert!(hm_vpm_is_shared_text_active());
+        assert_eq!(hm_vpm_va_slots_used(), 160);
+        assert_eq!(hm_vpm_va_slots_max(), 512);
+        assert!(!is_under_legacy_va_slot_pressure());
+        assert!(can_spawn_background_daemon(55));
+        assert!(can_spawn_background_daemon(150));
+        assert!(can_spawn_background_daemon(250));
+        assert!(!can_spawn_background_daemon(512));
+
+        // Zero max_slots defaults safely based on shared_text_active
+        hm_vpm_set_va_slot_capacity(true, 120, 0);
+        assert_eq!(effective_max_process_slots(), SHARED_TEXT_VA_SLOT_CAP);
+        assert!(can_spawn_background_daemon(200));
+
+        // Restore legacy default for other tests
+        hm_vpm_set_va_slot_capacity(false, 0, LEGACY_VA_SLOT_CAP);
     }
 }

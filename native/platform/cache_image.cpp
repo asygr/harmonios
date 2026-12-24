@@ -213,6 +213,7 @@ void hm_set_shared_cache_overlay_library(const char *path)
 
 struct HmCacheMemory {
     bool legacy = false;
+    std::shared_ptr<const HmSharedTextLayout> sharedTextLayout;
     std::vector<Range> ranges, bootstrapRanges, targetRanges;
     std::unique_ptr<HmDataPager> dataPager = std::make_unique<HmDataPager>();
     struct LazyExecEntry {
@@ -474,7 +475,9 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     [[maybe_unused]] uint8_t *bootstrap, [[maybe_unused]] const HmTargetDescriptor *target,
     [[maybe_unused]] const HmObjcAotMapping *objc, [[maybe_unused]] bool legacy,
     [[maybe_unused]] const HmLazyExecSegment *lazyExec = nullptr,
-    [[maybe_unused]] size_t lazyExecCount = 0)
+    [[maybe_unused]] size_t lazyExecCount = 0,
+    [[maybe_unused]] const HmSharedTextDataSlot *sharedTextSlot = nullptr,
+    [[maybe_unused]] const HmSharedTextLayout *sharedTextLayout = nullptr)
 {
     HmCacheImage image;
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
@@ -488,6 +491,36 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     if (!base) { image.error = "cache-base-missing"; return image; }
     image.memory = std::make_shared<HmCacheMemory>();
     image.memory->legacy = legacy;
+    const bool useSharedText = !legacy && sharedTextSlot && sharedTextSlot->base &&
+        sharedTextSlot->size > 0 && sharedTextLayout && sharedTextLayout->enabled;
+    if (useSharedText) {
+        image.sharedTextMode = true;
+        image.privateDataBase = static_cast<uint8_t *>(sharedTextSlot->base);
+        image.privateDataSize = sharedTextSlot->size;
+        image.nominalDataOffset = (sharedTextLayout->nominalDataBase >= sharedTextLayout->globalTextBase)
+            ? (sharedTextLayout->nominalDataBase - sharedTextLayout->globalTextBase)
+            : sharedTextLayout->nominalDataBase;
+        image.dataDelta = sharedTextSlot->dataDelta;
+        image.tlsDeltaX18Offset = sharedTextLayout->tlsDeltaX18Offset
+            ? sharedTextLayout->tlsDeltaX18Offset : kSharedTextDataDeltaOffset;
+        image.memory->sharedTextLayout = std::make_shared<HmSharedTextLayout>(*sharedTextLayout);
+    }
+    auto resolveSharedTextPrivateOffset = [&](uint64_t cacheOff, uint64_t &compactOff) -> bool {
+        if (!useSharedText) return false;
+        for (const auto &pr : sharedTextLayout->privateDataRanges) {
+            if (cacheOff >= pr.start && cacheOff < pr.end) {
+                if (pr.hasCompactOffset) {
+                    compactOff = pr.compactOffset + (cacheOff - pr.start);
+                } else if (cacheOff >= image.nominalDataOffset) {
+                    compactOff = cacheOff - image.nominalDataOffset;
+                } else {
+                    compactOff = cacheOff - pr.start;
+                }
+                return compactOff < image.privateDataSize;
+            }
+        }
+        return false;
+    };
     auto &ranges = image.memory->ranges;
     auto &targetRanges = image.memory->targetRanges;
     if (target) {
@@ -569,6 +602,17 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     }
     for (auto &r : ranges) {
         if (r.original) {
+            uint64_t privCompactOff = 0;
+            if (useSharedText && resolveSharedTextPrivateOffset(r.start, privCompactOff) &&
+                r.size <= image.privateDataSize - privCompactOff) {
+                uint8_t *dst = image.privateDataBase + privCompactOff;
+                std::memcpy(dst, r.original, r.size);
+                if (mprotect(dst, r.size, r.protection)) {
+                    image.error = "cache-data-final-protection-failed"; return image;
+                }
+                std::fill(r.pageProtection.begin(), r.pageProtection.end(), r.protection);
+                continue;
+            }
             if (mmap(base + r.start, r.size, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
                 image.error = "cache-data-reset-protection-failed"; return image;
@@ -894,8 +938,14 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         }
     }
     for (const auto &relocation : cacheTemplate->relocations) {
-        const auto storage = reinterpret_cast<uintptr_t>(base) + relocation.storage;
-        uint64_t value = reinterpret_cast<uintptr_t>(base) + relocation.target;
+        uint64_t storageCompact = 0;
+        const auto storage = (useSharedText && resolveSharedTextPrivateOffset(relocation.storage, storageCompact))
+            ? (reinterpret_cast<uintptr_t>(image.privateDataBase) + storageCompact)
+            : (reinterpret_cast<uintptr_t>(base) + relocation.storage);
+        uint64_t targetCompact = 0;
+        uint64_t value = (useSharedText && resolveSharedTextPrivateOffset(relocation.target, targetCompact))
+            ? (reinterpret_cast<uintptr_t>(image.privateDataBase) + targetCompact)
+            : (reinterpret_cast<uintptr_t>(base) + relocation.target);
         if (relocation.flags & 1) {
             const uint64_t modifier = (relocation.flags & 2) ?
                 ((storage & 0x0000ffffffffffffULL) | (uint64_t(relocation.diversity) << 48)) :
@@ -987,6 +1037,37 @@ HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase, c
     const HmObjcAotMapping *objc, const HmLazyExecSegment *lazyExec, size_t lazyExecCount)
 {
     return PrepareCacheView(cacheBase, bootstrapBase, target, objc, false, lazyExec, lazyExecCount);
+}
+
+bool hm_try_load_shared_text_layout(const char *sysroot, HmSharedTextLayout &out)
+{
+    out = {};
+    if (const char *envPath = std::getenv("HM_SHARED_TEXT_PACKAGE_JSON"); envPath && envPath[0]) {
+        if (hm_load_shared_text_layout_json(envPath, out)) return true;
+    }
+    if (sysroot && sysroot[0]) {
+        const std::string direct = std::string(sysroot) + "/package.json";
+        if (hm_load_shared_text_layout_json(direct, out)) return true;
+    }
+    const char *envCacheMod = std::getenv("HM_IOSCACHE_MODULE");
+    if (envCacheMod && envCacheMod[0] && std::string(envCacheMod) != "ioscache") {
+        const std::string modPkg = std::string("/data/storage/el2/base/files/sysroot-") + envCacheMod + "/package.json";
+        if (hm_load_shared_text_layout_json(modPkg, out)) return true;
+    }
+    return hm_load_shared_text_layout_json("/data/storage/el2/base/files/sysroot/package.json", out);
+}
+
+HmCacheImage hm_prepare_shared_text_cache_view(uint8_t *sharedTextBase,
+    const HmSharedTextDataSlot &privateDataSlot,
+    const HmSharedTextLayout &layout,
+    uint8_t *bootstrapBase,
+    const HmTargetDescriptor *target,
+    const HmObjcAotMapping *objc,
+    const HmLazyExecSegment *lazyExec,
+    size_t lazyExecCount)
+{
+    return PrepareCacheView(sharedTextBase, bootstrapBase, target, objc, false,
+        lazyExec, lazyExecCount, &privateDataSlot, &layout);
 }
 
 void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages)
@@ -1146,6 +1227,19 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
         const char *detail = dataPager.Error();
         if (error[0]) return error;
         return !image.dataPackRequired && std::strcmp(detail, "cache-data-not-staged") == 0 ? "" : detail;
+    }
+    if (image.sharedTextMode && image.privateDataBase && image.privateDataSize > 0 &&
+        image.memory->sharedTextLayout && image.memory->sharedTextLayout->enabled) {
+        HmSharedTextDomainConfig cfg {};
+        cfg.sharedTextBase = image.base;
+        cfg.privateDataBase = image.privateDataBase;
+        cfg.privateDataSize = image.privateDataSize;
+        cfg.nominalDataOffset = image.nominalDataOffset;
+        cfg.privateDataRanges = image.memory->sharedTextLayout->privateDataRanges;
+        cfg.shareableDataConstRanges = image.memory->sharedTextLayout->shareableDataConstRanges;
+        if (!dataPager.ConfigureSharedText(cfg)) {
+            return "cache-data-shared-text-config-failed";
+        }
     }
     for (const auto &range : ranges)
         dataPager.MarkLoaded(range.start, range.size, range.protection);

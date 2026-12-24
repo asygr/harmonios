@@ -31,5 +31,6 @@ clang++ -arch arm64 -O2 -std=c++17 \
   "$ROOT/native/platform/vthread_pool.cpp" \
   "$ROOT/native/platform/vthread_switch.S" \
   "$ROOT/native/platform/signed_guest_view.cpp" \
+  "$ROOT/native/platform/data_pager.cpp" \
   -o "$TMP_OUT/native_vthread_pool_test" -pthread
 "$TMP_OUT/native_vthread_pool_test"

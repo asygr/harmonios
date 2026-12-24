@@ -49,6 +49,39 @@ struct HmHotCluster {
     uint32_t clusterStartPage = 0;
 };
 
+struct HmSharedTextRange {
+    uint64_t start = 0;         // Cache offset (or VA, normalized against preferred)
+    uint64_t end = 0;           // Exclusive end
+    uint64_t compactOffset = 0; // Offset inside compact per-process private data slot
+    bool hasCompactOffset = false;
+};
+
+struct HmSharedTextLayout {
+    bool enabled = false;
+    bool roConstMirrorRequired = false;
+    uint64_t globalTextBase = 0;
+    uint64_t nominalDataBase = 0;
+    uint64_t privateDataSpan = 0;
+    uint16_t tlsDeltaX18Offset = 0x0ff0;
+    std::string stubMode;
+    std::vector<HmSharedTextRange> privateDataRanges;
+    std::vector<HmSharedTextRange> shareableDataConstRanges;
+};
+
+struct HmSharedTextDomainConfig {
+    uint8_t *sharedTextBase = nullptr;  // Global immutable __TEXT (+ shareable __DATA_CONST) base
+    uint8_t *privateDataBase = nullptr; // Per-process private __DATA slot base
+    size_t privateDataSize = 0;         // Byte size of privateDataBase slot
+    uint64_t nominalDataOffset = 0;     // Cache offset mapped to privateDataBase when !hasCompactOffset
+    std::vector<HmSharedTextRange> privateDataRanges;
+    std::vector<HmSharedTextRange> shareableDataConstRanges;
+};
+
+// Parses optional `sharedTextLayout` from `package.json`.
+// Returns false cleanly when missing or invalid (legacy ioscache fallback).
+bool hm_load_shared_text_layout_json(const std::string &packageJsonPath,
+    HmSharedTextLayout &out);
+
 // Only non-executable pages inside the signed ELF's cache reservation are
 // admitted. Open/mark/reset run outside guest execution; fault/access/protect
 // allocate no memory and take no host allocator locks.
@@ -96,6 +129,16 @@ public:
     size_t PrewarmClusters(const std::vector<HmHotCluster> &clusters);
     bool Open(const char *path, uint8_t *base, uint64_t span, const uint8_t *uuid, Signer signer,
         uint64_t expectedPreferred = 0);
+    // Enables dual-domain Shared-TEXT / Private-DATA rebasing & mapping on an
+    // attached pager. Rebases targeting PrivateData resolve to `privateDataBase`
+    // (using compacted range offsets when provided); rebases targeting SharedText
+    // resolve to `sharedTextBase`. Legacy caches simply never call this.
+    bool ConfigureSharedText(const HmSharedTextDomainConfig &cfg);
+    bool IsSharedTextMode() const { return sharedTextMode_; }
+    bool IsPrivateDataOffset(uint64_t cacheOffset, uint64_t *outCompactOffset = nullptr) const noexcept;
+    uint64_t ResolveRebaseTarget(uint64_t targetCacheOffset) const noexcept;
+    uint8_t *SharedTextBase() const { return sharedTextBase_; }
+    uint8_t *PrivateDataBase() const { return privateDataBase_; }
     void Reset();
     void MarkLoaded(uint64_t offset, uint64_t size, uint8_t protection);
     void RegisterExecRange(uint64_t addr, uint64_t size);
@@ -114,12 +157,18 @@ private:
         uint64_t start, size, dataOffset, maximum, slidePage, valueAdd, startsOffset, startsCount, crcOffset;
         std::vector<uint8_t> permissions, loaded;
         bool sparseMemfdMapped = false;
+        uint8_t *runtimeBase = nullptr;
+        bool isPrivateData = false;
     };
     struct ReclaimRun {
         uint8_t *addr = nullptr;
         size_t len = 0;
         bool zeroRebaseRo = false;
     };
+    uint8_t *MappingRuntimeBase(const Mapping &m) const noexcept {
+        return sharedTextMode_ ? m.runtimeBase : (base_ + m.start);
+    }
+    void RecomputeSharedTextMappings();
     Mapping *Find(uint64_t address, uint64_t size);
     bool Load(Mapping &mapping, uint64_t index);
     size_t ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, bool &completedSweep);
@@ -142,7 +191,15 @@ private:
     std::shared_ptr<const HmDataIndex> index_;
     const char *error_ = "";
     std::vector<Mapping> mappings_;
+    std::vector<std::pair<uintptr_t, size_t>> privateMappingIndex_;
     std::vector<std::pair<uint64_t, uint64_t>> execRanges_;
+    bool sharedTextMode_ = false;
+    uint8_t *sharedTextBase_ = nullptr;
+    uint8_t *privateDataBase_ = nullptr;
+    size_t privateDataSize_ = 0;
+    uint64_t nominalDataOffset_ = 0;
+    std::vector<HmSharedTextRange> privateDataRanges_;
+    std::vector<HmSharedTextRange> shareableDataConstRanges_;
     std::atomic<uint64_t> lastExecTrimSec_ {0};
 
     std::atomic<bool> isForeground_ {false};

@@ -551,7 +551,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 // Registered ARM64e C function pointers use IA/zero. Failed
                 // authentication stays invalid and is caught by this guard.
                 const auto authenticated = hm_pac_auth_function(entry);
-                hm_set_guest_x18(self + tsd);
+                hm_sync_guest_x18_with_data_delta(self + tsd, cache);
                 hm_enter_workqueue_thread(reinterpret_cast<void *>(authenticated),
                     reinterpret_cast<void *>(workerSp),
                     reinterpret_cast<void *>(self), port,
@@ -857,7 +857,14 @@ void GuestWorkers::RunDynamic() {
                 // Let the creator and other native workers run while this guest
                 // thread executes. Trap entry reacquires the same gate.
                 GuestWaitLeave();
-                start.state.x[18] = initialTsd ? initialTsd : hm_process_tsd_base(process);
+                uint64_t dynTsd = initialTsd ? initialTsd : hm_process_tsd_base(process);
+                if (cache && cache->sharedTextMode) {
+                    if (!dynTsd) dynTsd = hm_bootstrap_shared_text_tsd_page();
+                    const uint16_t off = cache->tlsDeltaX18Offset
+                        ? cache->tlsDeltaX18Offset : kSharedTextDataDeltaOffset;
+                    hm_write_guest_x18_data_delta(dynTsd, cache->dataDelta, off);
+                }
+                start.state.x[18] = dynTsd;
                 hm_enter_guest_state(&start.state);
                 {
                     std::lock_guard<std::mutex> dynLock(dynamicMutex);

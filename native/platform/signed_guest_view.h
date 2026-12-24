@@ -3,17 +3,37 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+// Canonical x18 TSD byte offset for Shared-TEXT per-process `data_delta`
+// (`private_data_base - nominal_data_base`). Audited on iOS 27.3: TSD slot 510
+// (0x0ff0 = 4080), 8-byte aligned, within PTHREAD_KEYS_MAX=512 (0x1000) on all
+// threads (main, workqueue, dynamic pthread), encodes in 1 ARM64 LDR insn.
+constexpr uint16_t kSharedTextDataDeltaOffset = 0x0ff0;
+
 struct HmLazyExecSegment {
     uint64_t offset = 0;
     uint64_t size = 0;
     uint64_t fileOffset = 0;
     int fd = -1;
 };
+
+// Coalesced per-process private __DATA slot for Shared-TEXT AOT images.
+// Multiple virtual processes share ONE immutable __TEXT mapping and each
+// receives a compact 16 KiB-aligned private __DATA slice from a pooled arena,
+// keeping VMA count O(1) and lifting the 60-process 39-bit VA ceiling to 500+.
+struct HmSharedTextDataSlot {
+    void *base = nullptr;
+    size_t size = 0;
+    int32_t slotId = -1;
+    int64_t dataDelta = 0;
+};
+
 struct HmSignedGuestView {
     void *base = reinterpret_cast<void *>(-1);
     size_t size = 0;
     int arenaSlot = -1;
     size_t smallPoolLen = 0;
+    bool sharedTextGlobal = false;
+    HmSharedTextDataSlot sharedTextDataSlot {};
     void *entry = nullptr;
     void *originalEntry = nullptr;
     struct Range { uintptr_t start, end; uint32_t flags; };
@@ -40,30 +60,40 @@ struct HmSignedGuestLimits {
     bool lazyExec = false;
     bool foregroundPriority = false;
 };
+
+struct HmSharedTextGlobalView {
+    void *base = reinterpret_cast<void *>(-1);
+    size_t size = 0;
+    void *entry = nullptr;
+    void *originalEntry = nullptr;
+    void *originalBase = nullptr;
+    std::vector<HmSignedGuestView::Range> ranges;
+    std::vector<HmLazyExecSegment> lazyExecSegments;
+};
+
 std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &,
     uint64_t anchorAddend=0,HmSignedGuestLimits limits={});
+// Maps ONE global immutable shared __TEXT (+ shareable read-only segments) view
+// once per host process, and acquires a compact per-process private __DATA slot
+// from SharedTextPrivateDataArena instead of consuming a 6.6 GiB CacheVaArena slot.
+std::string hm_acquire_shared_text_global_view(const void *anchor,
+    uint64_t anchorAddend, HmSignedGuestLimits limits,
+    const HmSharedTextGlobalView *&out);
+std::string hm_map_shared_text_guest_view(const void *anchor, HmSignedGuestView &alias,
+    size_t privateDataBytes, uint64_t nominalDataBase,
+    uint64_t anchorAddend = 0, HmSignedGuestLimits limits = {});
 // Reuses an existing mapped view across `xpcproxy -> target` setexec by keeping
 // its VA arena slot and read-only/executable segments intact while resetting
 // any writable PT_LOAD segments back to clean file-backed MAP_PRIVATE pages.
 std::string hm_reset_signed_guest_view_writable_segments(const void *anchor,
     HmSignedGuestView &alias, uint64_t anchorAddend = 0);
 
-// Coalesced per-process private __DATA slot for Shared-TEXT AOT images.
-// Multiple virtual processes share ONE immutable __TEXT mapping and each
-// receives a compact 16 KiB-aligned private __DATA slice from a pooled arena,
-// keeping VMA count O(1) and lifting the 60-process 39-bit VA ceiling to 500+.
-struct HmSharedTextDataSlot {
-    void *base = nullptr;
-    size_t size = 0;
-    int32_t slotId = -1;
-    int64_t dataDelta = 0;
-};
-
 struct HmVaSlotCapacity {
     size_t legacyArenaSlots = 0;
     size_t legacyArenaUsed = 0;
     size_t sharedTextDataSlotsAllocated = 0;
     size_t sharedTextDataChunks = 0;
+    size_t maxSlots = 0;
     bool sharedTextActive = false;
 };
 
