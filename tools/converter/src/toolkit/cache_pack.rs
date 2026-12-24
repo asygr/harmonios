@@ -2087,7 +2087,16 @@ pub fn build_standard_ioscache(primary: &Path, out: &Path, overrides: Option<&Va
     let demand = derive_standard_demand(primary, overrides)?;
     let demand_path = out.join("demand.json");
     write_json(&demand_path, &demand)?;
-    pack(
+    let enable_shared_text = overrides
+        .and_then(|v| v.get("sharedText"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || std::env::var("HM_SHARED_TEXT_CACHE")
+            .ok()
+            .as_deref()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let shared_opts = enable_shared_text.then(SharedTextPackOptions::default);
+    pack_with_shared_text(
         primary,
         out,
         Path::new("pure-rust"),
@@ -2095,6 +2104,7 @@ pub fn build_standard_ioscache(primary: &Path, out: &Path, overrides: Option<&Va
         false,
         pacstrip::PacMode::Strip,
         "libhm_ioscache.so",
+        shared_opts.as_ref(),
     )
 }
 

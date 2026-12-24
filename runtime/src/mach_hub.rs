@@ -3072,7 +3072,8 @@ impl MachHub {
             | "com.apple.mobilegestalt.xpc"
             | "com.apple.MobileInstallationHelperService"
             | "com.apple.security.octagon"
-            | "com.apple.wifianalyticsd" => Some((
+            | "com.apple.wifianalyticsd"
+            | "com.apple.WirelessCoexManager" => Some((
                 name.to_string(),
                 NativeServiceKind::Parked,
             )),
