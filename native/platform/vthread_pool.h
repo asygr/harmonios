@@ -35,12 +35,14 @@ struct alignas(16) HmVThreadContext {
 
 struct HmVThreadFiber;
 
-// Cooperative wait primitive for parking a virtual thread without blocking
-// its underlying OS worker thread.
+// 8-byte lock-free cooperative wait primitive (single atomic state word):
+//   0        = Empty
+//   1        = Signaled (wake arrived before park)
+//   ptr >=16 = Parked HmVThreadFiber* waiting to be woken
 struct HmVThreadWaiter {
-    std::mutex mu;
-    HmVThreadFiber *waiter = nullptr;
-    bool signaled = false;
+    static constexpr uintptr_t kEmpty = 0;
+    static constexpr uintptr_t kSignaled = 1;
+    std::atomic<uintptr_t> state {kEmpty};
 };
 
 // Coalesced stack arena: packs many virtual thread stacks into large mmap
@@ -81,13 +83,15 @@ struct HmVThreadPoolStats {
     size_t pendingBackground = 0;
     size_t stackArenaChunks = 0;
     uint64_t totalSwitches = 0;
+    uint64_t directHandoffs = 0;
+    uint64_t steals = 0;
     uint64_t totalTasksCompleted = 0;
 };
 
-// Global M:N virtual thread scheduler & shared OS worker pool.
-// Upper layers (VPM, GuestWorkers, MachHub) remain transparent: virtual
-// processes submit fibers or workqueue tasks and share a fixed pool of OS
-// worker threads instead of spawning 10-24 OS threads per process.
+// Global M:N virtual thread scheduler & work-stealing OS worker pool.
+// Features per-worker local run queues, lock-free direct IPC handoff
+// (`runNext`), work stealing, 8-byte lock-free waiters, fiber object pooling,
+// coalesced stack arena, and a single shared timer wheel thread.
 class HmVThreadPool {
 public:
     explicit HmVThreadPool(size_t osWorkers = 0, size_t stackBytes = 64 * 1024);
@@ -96,29 +100,18 @@ public:
     HmVThreadPool(const HmVThreadPool &) = delete;
     HmVThreadPool &operator=(const HmVThreadPool &) = delete;
 
-    // Global process-wide pool instance (lazily initialized on first use).
     static HmVThreadPool &Global();
-
-    // Feature gate (respects HM_VTHREAD_POOL=0/1; defaults to enabled in this branch).
     static bool IsEnabled();
     static void SetEnabled(bool enabled);
-
-    // Returns the pthread_key_t slot used on macOS to pass per-vproc data_delta.
     static uint32_t DataDeltaTlsKey();
 
-    // Spawn a cooperative ARM64 fiber virtual thread bound to an optional
-    // per-process `dataDelta` (for Shared-TEXT AOT execution).
     bool SpawnFiber(VThreadPriority priority,
                     int64_t dataDelta,
                     uint64_t ownerPid,
                     std::function<void()> fn);
 
-    // Submit a lightweight non-blocking or short-lived task (e.g. a single
-    // workqueue turn or deferred cleanup) to the shared OS worker pool.
     void SubmitTask(VThreadPriority priority, std::function<void()> fn);
 
-    // Schedule a one-shot callback on the single shared timer wheel thread
-    // (replaces per-process diagnostic timeout std::threads).
     uint64_t ScheduleTimer(std::chrono::milliseconds delay, std::function<void()> cb);
     void CancelTimer(uint64_t timerId);
 
@@ -130,18 +123,23 @@ public:
     static int64_t CurrentDataDelta();
     static bool InFiber();
 
-    // Wait until all currently spawned fibers and submitted tasks finish.
     void Drain();
     void Shutdown();
     HmVThreadPoolStats Stats() const;
 
-    // Internal entry invoked by vthread_switch.S trampoline.
     static void RunFiberEntry(HmVThreadFiber *fiber);
 
 private:
     struct WorkItem {
         HmVThreadFiber *fiber = nullptr;
         std::function<void()> task;
+    };
+    struct alignas(64) WorkerLane {
+        std::mutex mu;
+        std::deque<WorkItem> interactiveQ;
+        std::deque<WorkItem> backgroundQ;
+        // Single-slot lock-free fast path for direct IPC handoff on the same core.
+        std::atomic<HmVThreadFiber *> runNext {nullptr};
     };
     struct TimerEntry {
         uint64_t id = 0;
@@ -150,22 +148,36 @@ private:
         bool canceled = false;
     };
 
-    void WorkerLoop();
+    void WorkerLoop(size_t workerIdx);
     void TimerLoop();
-    void EnqueueFiber(HmVThreadFiber *fiber);
+    void EnqueueFiber(HmVThreadFiber *fiber, bool preferDirectHandoff);
+    bool PopWork(size_t workerIdx, WorkItem &out);
+    void NotifyOneIfSleeping();
+    HmVThreadFiber *AllocFiberObj();
     void ReleaseFiber(HmVThreadFiber *fiber);
 
     size_t osWorkerCount_ = 0;
     HmVThreadStackArena stackArena_;
 
-    mutable std::mutex rqMu_;
-    std::condition_variable rqCv_;
-    std::deque<WorkItem> interactiveQ_;
-    std::deque<WorkItem> backgroundQ_;
+    std::vector<std::unique_ptr<WorkerLane>> lanes_;
+
+    // Global overflow / external submission queues.
+    mutable std::mutex globalMu_;
+    std::condition_variable globalCv_;
+    std::deque<WorkItem> globalInteractiveQ_;
+    std::deque<WorkItem> globalBackgroundQ_;
+    std::atomic<uint32_t> sleepingWorkers_ {0};
+
+    // Pooled fiber descriptors to avoid heap allocator lock contention.
+    std::mutex fiberPoolMu_;
+    std::vector<HmVThreadFiber *> freeFibers_;
+
     std::atomic<bool> stopping_ {false};
     std::atomic<size_t> activeItems_ {0};
     std::atomic<size_t> activeFibers_ {0};
     std::atomic<uint64_t> totalSwitches_ {0};
+    std::atomic<uint64_t> directHandoffs_ {0};
+    std::atomic<uint64_t> steals_ {0};
     std::atomic<uint64_t> totalTasksCompleted_ {0};
 
     std::mutex drainMu_;
@@ -173,7 +185,6 @@ private:
 
     std::vector<std::thread> workers_;
 
-    // Shared timer wheel (1 OS thread for all virtual processes).
     std::mutex timerMu_;
     std::condition_variable timerCv_;
     std::vector<TimerEntry> timers_;

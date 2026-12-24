@@ -14,9 +14,13 @@ clang -arch arm64 -O2 -fPIC -fno-stack-protector -mno-outline-atomics -shared \
   -Wl,-undefined,dynamic_lookup -Wl,-no_fixup_chains \
   "$DIR/guest_b.c" -o "$TMP_OUT/guest_b.dylib"
 
-echo "[2/3] Building and running Shared-TEXT AOT + M:N VThread scale benchmark..."
-clang++ -arch arm64 -O2 -std=c++20 \
-  "$DIR/aot_vproc_poc.cpp" "$DIR/vthread_switch.S" \
+echo "[2/3] Building and running production Shared-TEXT AOT + Work-Stealing HmVThreadPool benchmark..."
+clang++ -arch arm64 -O2 -std=c++17 \
+  -I"$ROOT/native/platform" -I"$ROOT/native/include" \
+  "$DIR/aot_vproc_poc.cpp" \
+  "$ROOT/native/platform/vthread_pool.cpp" \
+  "$ROOT/native/platform/vthread_switch.S" \
+  "$ROOT/native/platform/signed_guest_view.cpp" \
   -o "$TMP_OUT/aot_vproc_poc" -pthread
 "$TMP_OUT/aot_vproc_poc" "$TMP_OUT"
 

@@ -23,11 +23,30 @@ pub enum SharedTextTlsSource {
     AppleTpidrroSlot(u16),
 }
 
+/// Stub codegen mode controlling scratch register spill overhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SharedTextStubMode {
+    /// Spills and restores `x16`/`x17` on the stack (`str`/`ldr`). 100% ABI-safe
+    /// even if a compiler allocated `x16`/`x17` as a live GPR across `ADRP`.
+    SafeSpill,
+    /// Uses AAPCS64 intra-procedure scratch (`x16`/`x17`) directly without stack
+    /// memory traffic: 4 insns (16 B) on OHOS/Linux, 6 insns (24 B) on macOS.
+    FastScratch,
+}
+
 impl SharedTextTlsSource {
     pub const fn stub_bytes(self) -> usize {
-        match self {
-            Self::X18Offset(_) => 24,
-            Self::AppleTpidrroSlot(_) => 32,
+        self.stub_bytes_for_mode(SharedTextStubMode::SafeSpill)
+    }
+
+    pub const fn stub_bytes_for_mode(self, mode: SharedTextStubMode) -> usize {
+        let base = match self {
+            Self::X18Offset(_) => 16,
+            Self::AppleTpidrroSlot(_) => 24,
+        };
+        match mode {
+            SharedTextStubMode::FastScratch => base,
+            SharedTextStubMode::SafeSpill => base + 8,
         }
     }
 }
@@ -172,15 +191,33 @@ pub fn audit_shared_text_code(
 }
 
 /// Rewrite every `ADRP` in `text_bytes` whose target page falls in
-/// `data_ranges` into an in-place `B stub` that adds the current virtual
-/// process's `data_delta` without clobbering `x30` (LR), `NZCV`, or any live
-/// general-purpose register.
+/// `data_ranges` into an in-place `B stub` (default `SafeSpill` mode).
 pub fn rewrite_text_for_shared_code(
     text_bytes: &mut [u8],
     text_vmaddr: u64,
     data_ranges: &[(u64, u64)],
     stub_base_vmaddr: u64,
     tls_source: SharedTextTlsSource,
+) -> Result<SharedTextRewriteOutput, String> {
+    rewrite_text_for_shared_code_with_mode(
+        text_bytes,
+        text_vmaddr,
+        data_ranges,
+        stub_base_vmaddr,
+        tls_source,
+        SharedTextStubMode::SafeSpill,
+    )
+}
+
+/// Rewrite every `ADRP` in `text_bytes` whose target page falls in
+/// `data_ranges` into an in-place `B stub` with selectable `SharedTextStubMode`.
+pub fn rewrite_text_for_shared_code_with_mode(
+    text_bytes: &mut [u8],
+    text_vmaddr: u64,
+    data_ranges: &[(u64, u64)],
+    stub_base_vmaddr: u64,
+    tls_source: SharedTextTlsSource,
+    stub_mode: SharedTextStubMode,
 ) -> Result<SharedTextRewriteOutput, String> {
     if text_vmaddr & 3 != 0 || stub_base_vmaddr & 3 != 0 {
         return Err("shared_text_aot: text_vmaddr and stub_base_vmaddr must be 4-byte aligned".into());
@@ -236,23 +273,21 @@ pub fn rewrite_text_for_shared_code(
             let site_b = encode_b(pc, stub_pc).ok_or_else(|| {
                 format!("shared_text_aot: stub at {stub_pc:#x} out of +-128MiB range from {pc:#x}")
             })?;
-            let stub_adrp = encode_adrp(rd, stub_pc + 4, target_page).ok_or_else(|| {
+            let spill = stub_mode == SharedTextStubMode::SafeSpill;
+            let adrp_pc = if spill { stub_pc + 4 } else { stub_pc };
+            let stub_adrp = encode_adrp(rd, adrp_pc, target_page).ok_or_else(|| {
                 format!("shared_text_aot: target page {target_page:#x} out of +-4GiB range from stub {stub_pc:#x}")
             })?;
 
-            // Emit register-preserving, flag-preserving, LR-preserving stub:
-            //   str tmp, [sp, #-16]!
-            //   adrp Xd, target_page
-            //   <load data_delta into tmp>
-            //   add Xd, Xd, tmp
-            //   ldr tmp, [sp], #16
-            //   b (pc + 4)
+            // Emit LR- and flag-preserving stub (with optional stack spill of tmp):
             let str_tmp = 0xf81f_0fe0 | tmp;
             let add_xd_tmp = 0x8b00_0000 | (tmp << 16) | (rd32 << 5) | rd32;
             let ldr_tmp = 0xf841_07e0 | tmp;
 
             let emit = |buf: &mut Vec<u8>, insn: u32| buf.extend_from_slice(&insn.to_le_bytes());
-            emit(&mut out.stub_bytes, str_tmp);
+            if spill {
+                emit(&mut out.stub_bytes, str_tmp);
+            }
             emit(&mut out.stub_bytes, stub_adrp);
             if is_macos {
                 // mrs tmp, tpidrro_el0
@@ -266,7 +301,9 @@ pub fn rewrite_text_for_shared_code(
                 emit(&mut out.stub_bytes, 0xf940_0000 | (tls_slot_imm << 10) | (18 << 5) | tmp);
             }
             emit(&mut out.stub_bytes, add_xd_tmp);
-            emit(&mut out.stub_bytes, ldr_tmp);
+            if spill {
+                emit(&mut out.stub_bytes, ldr_tmp);
+            }
             let ret_pc = stub_base_vmaddr + out.stub_bytes.len() as u64;
             let ret_b = encode_b(ret_pc, pc + 4).ok_or_else(|| {
                 format!("shared_text_aot: return branch from {ret_pc:#x} to {:#x} out of range", pc + 4)
@@ -376,7 +413,8 @@ mod tests {
         let stub2_w1 = u32::from_le_bytes(out_ohos.stub_bytes[28..32].try_into().unwrap());
         assert_eq!(decode_adrp(stub_base + 28, stub2_w1), Some((17, data_vm + 0x8000)));
 
-        // macOS tpidrro_el0 mode (32 bytes/stub)
+        // macOS tpidrro_el0 mode (32 bytes/stub SafeSpill)
+        let mut code_fast = code_macos.clone();
         let out_macos = rewrite_text_for_shared_code(
             &mut code_macos,
             text_vm,
@@ -387,6 +425,21 @@ mod tests {
         .unwrap();
         assert_eq!(out_macos.rewritten_adrp_count, 2);
         assert_eq!(out_macos.stub_bytes.len(), 64);
+
+        // OHOS FastScratch mode (16 bytes/stub, zero stack traffic)
+        let out_fast = rewrite_text_for_shared_code_with_mode(
+            &mut code_fast,
+            text_vm,
+            &data_ranges,
+            stub_base,
+            SharedTextTlsSource::X18Offset(0x120),
+            SharedTextStubMode::FastScratch,
+        )
+        .unwrap();
+        assert_eq!(out_fast.rewritten_adrp_count, 2);
+        assert_eq!(out_fast.stub_bytes.len(), 32);
+        let fast_stub1_adrp = u32::from_le_bytes(out_fast.stub_bytes[0..4].try_into().unwrap());
+        assert_eq!(decode_adrp(stub_base, fast_stub1_adrp), Some((9, data_vm + 0x4000)));
     }
 
     #[test]

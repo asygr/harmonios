@@ -42,7 +42,7 @@ struct HmVThreadFiber {
 
 namespace {
 
-std::atomic<int> gPoolEnabledFlag {-1}; // -1 = unset (check env, default true)
+std::atomic<int> gPoolEnabledFlag {-1};
 
 pthread_key_t EnsureDataDeltaKey() {
     static pthread_key_t sKey = []() {
@@ -55,11 +55,27 @@ pthread_key_t EnsureDataDeltaKey() {
 
 thread_local HmVThreadContext tWorkerCtx {};
 thread_local HmVThreadFiber *tCurrentFiber = nullptr;
+thread_local HmVThreadPool *tWorkerPool = nullptr;
+thread_local size_t tWorkerIdx = SIZE_MAX;
+thread_local int64_t tBoundDelta = INT64_MIN;
 thread_local FiberPostAction tPostAction = FiberPostAction::None;
 thread_local HmVThreadWaiter *tParkWaiter = nullptr;
 
+// Fast inline TLS data_delta binding: skips writes when switching between
+// threads of the same virtual process and avoids pthread_setspecific() overhead
+// on macOS ARM64 by writing directly into the verified tpidrro_el0 TSD slot.
 inline void BindHostThreadDataDelta(int64_t delta) {
-    pthread_setspecific(EnsureDataDeltaKey(), reinterpret_cast<void *>(static_cast<intptr_t>(delta)));
+    if (tBoundDelta == delta) return;
+    tBoundDelta = delta;
+    const pthread_key_t key = EnsureDataDeltaKey();
+#if defined(__APPLE__) && defined(__aarch64__)
+    uint64_t tpidrro = 0;
+    asm volatile("mrs %0, tpidrro_el0" : "=r"(tpidrro));
+    auto *slots = reinterpret_cast<int64_t *>(tpidrro & ~7ULL);
+    slots[key] = delta;
+#else
+    pthread_setspecific(key, reinterpret_cast<void *>(static_cast<intptr_t>(delta)));
+#endif
 }
 
 void YieldFiberToWorker(FiberPostAction action, HmVThreadWaiter *waiter = nullptr) {
@@ -153,15 +169,24 @@ HmVThreadPool::HmVThreadPool(size_t osWorkers, size_t stackBytes)
         osWorkers = std::clamp<size_t>(hw ? static_cast<size_t>(hw) * 2 : 8, 8, 24);
     }
     osWorkerCount_ = osWorkers;
+    lanes_.reserve(osWorkerCount_);
+    for (size_t i = 0; i < osWorkerCount_; ++i) {
+        lanes_.push_back(std::make_unique<WorkerLane>());
+    }
     workers_.reserve(osWorkerCount_);
     for (size_t i = 0; i < osWorkerCount_; ++i) {
-        workers_.emplace_back([this]() { WorkerLoop(); });
+        workers_.emplace_back([this, i]() { WorkerLoop(i); });
     }
     timerThread_ = std::thread([this]() { TimerLoop(); });
 }
 
 HmVThreadPool::~HmVThreadPool() {
     Shutdown();
+    std::lock_guard<std::mutex> lk(fiberPoolMu_);
+    for (auto *f : freeFibers_) {
+        delete f;
+    }
+    freeFibers_.clear();
 }
 
 HmVThreadPool &HmVThreadPool::Global() {
@@ -186,6 +211,18 @@ uint32_t HmVThreadPool::DataDeltaTlsKey() {
     return static_cast<uint32_t>(EnsureDataDeltaKey());
 }
 
+HmVThreadFiber *HmVThreadPool::AllocFiberObj() {
+    {
+        std::lock_guard<std::mutex> lk(fiberPoolMu_);
+        if (!freeFibers_.empty()) {
+            HmVThreadFiber *f = freeFibers_.back();
+            freeFibers_.pop_back();
+            return f;
+        }
+    }
+    return new HmVThreadFiber();
+}
+
 bool HmVThreadPool::SpawnFiber(VThreadPriority priority,
                                int64_t dataDelta,
                                uint64_t ownerPid,
@@ -200,7 +237,8 @@ bool HmVThreadPool::SpawnFiber(VThreadPriority priority,
     uint8_t *stack = stackArena_.Acquire();
     if (!stack) return false;
 
-    auto *fiber = new HmVThreadFiber();
+    HmVThreadFiber *fiber = AllocFiberObj();
+    fiber->ctx = {};
     fiber->pool = this;
     fiber->priority = priority;
     fiber->dataDelta = dataDelta;
@@ -208,6 +246,7 @@ bool HmVThreadPool::SpawnFiber(VThreadPriority priority,
     fiber->stackBase = stack;
     fiber->stackSize = stackArena_.StackBytes();
     fiber->fn = std::move(fn);
+    fiber->finished.store(false, std::memory_order_relaxed);
 
     const uintptr_t top = (reinterpret_cast<uintptr_t>(stack + fiber->stackSize) - 16) & ~0xFULL;
     fiber->ctx.sp = top;
@@ -216,7 +255,7 @@ bool HmVThreadPool::SpawnFiber(VThreadPriority priority,
 
     activeItems_.fetch_add(1, std::memory_order_acq_rel);
     activeFibers_.fetch_add(1, std::memory_order_acq_rel);
-    EnqueueFiber(fiber);
+    EnqueueFiber(fiber, false);
     return true;
 #endif
 }
@@ -224,17 +263,25 @@ bool HmVThreadPool::SpawnFiber(VThreadPriority priority,
 void HmVThreadPool::SubmitTask(VThreadPriority priority, std::function<void()> fn) {
     if (stopping_.load(std::memory_order_acquire) || !fn) return;
     activeItems_.fetch_add(1, std::memory_order_acq_rel);
-    {
-        std::lock_guard<std::mutex> lk(rqMu_);
-        WorkItem item;
-        item.task = std::move(fn);
+    WorkItem item;
+    item.task = std::move(fn);
+    if (tWorkerPool == this && tWorkerIdx < lanes_.size()) {
+        auto &lane = *lanes_[tWorkerIdx];
+        std::lock_guard<std::mutex> lk(lane.mu);
         if (priority == VThreadPriority::Interactive) {
-            interactiveQ_.push_back(std::move(item));
+            lane.interactiveQ.push_back(std::move(item));
         } else {
-            backgroundQ_.push_back(std::move(item));
+            lane.backgroundQ.push_back(std::move(item));
+        }
+    } else {
+        std::lock_guard<std::mutex> lk(globalMu_);
+        if (priority == VThreadPriority::Interactive) {
+            globalInteractiveQ_.push_back(std::move(item));
+        } else {
+            globalBackgroundQ_.push_back(std::move(item));
         }
     }
-    rqCv_.notify_one();
+    NotifyOneIfSleeping();
 }
 
 uint64_t HmVThreadPool::ScheduleTimer(std::chrono::milliseconds delay, std::function<void()> cb) {
@@ -272,31 +319,42 @@ void HmVThreadPool::YieldCurrent() {
 
 void HmVThreadPool::ParkCurrent(HmVThreadWaiter &waiter) {
     if (!tCurrentFiber) return;
-    {
-        std::lock_guard<std::mutex> lk(waiter.mu);
-        if (waiter.signaled) {
-            waiter.signaled = false;
-            return;
-        }
+    // Fast lock-free check: if already signaled before park, consume and return immediately!
+    uintptr_t expected = HmVThreadWaiter::kSignaled;
+    if (waiter.state.compare_exchange_strong(
+            expected, HmVThreadWaiter::kEmpty,
+            std::memory_order_seq_cst, std::memory_order_relaxed)) {
+        return;
     }
     tCurrentFiber->pool->totalSwitches_.fetch_add(1, std::memory_order_relaxed);
     YieldFiberToWorker(FiberPostAction::ParkOnWaiter, &waiter);
 }
 
 void HmVThreadPool::Wake(HmVThreadWaiter &waiter) {
-    HmVThreadFiber *toWake = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(waiter.mu);
-        if (waiter.waiter) {
-            toWake = waiter.waiter;
-            waiter.waiter = nullptr;
-            waiter.signaled = false;
-        } else {
-            waiter.signaled = true;
+    // seq_cst prevents ARM64 Store-Load reordering with the caller's condition store.
+    uintptr_t cur = waiter.state.load(std::memory_order_seq_cst);
+    for (;;) {
+        if (cur == HmVThreadWaiter::kSignaled) {
+            return;
         }
-    }
-    if (toWake && toWake->pool) {
-        toWake->pool->EnqueueFiber(toWake);
+        if (cur == HmVThreadWaiter::kEmpty) {
+            if (waiter.state.compare_exchange_weak(
+                    cur, HmVThreadWaiter::kSignaled,
+                    std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+                return;
+            }
+        } else {
+            // A parked HmVThreadFiber* is waiting: claim it and wake with direct handoff!
+            if (waiter.state.compare_exchange_weak(
+                    cur, HmVThreadWaiter::kEmpty,
+                    std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+                auto *fiber = reinterpret_cast<HmVThreadFiber *>(cur);
+                if (fiber && fiber->pool) {
+                    fiber->pool->EnqueueFiber(fiber, true);
+                }
+                return;
+            }
+        }
     }
 }
 
@@ -323,25 +381,172 @@ void HmVThreadPool::RunFiberEntry(HmVThreadFiber *fiber) {
     YieldFiberToWorker(FiberPostAction::None);
 }
 
-void HmVThreadPool::EnqueueFiber(HmVThreadFiber *fiber) {
+inline void HmVThreadPool::NotifyOneIfSleeping() {
+    if (sleepingWorkers_.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lk(globalMu_);
+        globalCv_.notify_one();
+    }
+}
+
+void HmVThreadPool::EnqueueFiber(HmVThreadFiber *fiber, bool preferDirectHandoff) {
     if (!fiber) return;
+    if (tWorkerPool == this && tWorkerIdx < lanes_.size()) {
+        auto &lane = *lanes_[tWorkerIdx];
+        if (preferDirectHandoff) {
+            // Lock-free direct IPC handoff: place woken fiber into this core's
+            // `runNext` slot for immediate cache-hot execution.
+            HmVThreadFiber *prev = lane.runNext.exchange(fiber, std::memory_order_acq_rel);
+            directHandoffs_.fetch_add(1, std::memory_order_relaxed);
+            if (!prev) {
+                return;
+            }
+            // Demote previous runNext into our local queue.
+            fiber = prev;
+        }
+        {
+            std::lock_guard<std::mutex> lk(lane.mu);
+            WorkItem item;
+            item.fiber = fiber;
+            if (fiber->priority == VThreadPriority::Interactive) {
+                lane.interactiveQ.push_back(std::move(item));
+            } else {
+                lane.backgroundQ.push_back(std::move(item));
+            }
+        }
+        NotifyOneIfSleeping();
+        return;
+    }
+
     {
-        std::lock_guard<std::mutex> lk(rqMu_);
+        std::lock_guard<std::mutex> lk(globalMu_);
         WorkItem item;
         item.fiber = fiber;
         if (fiber->priority == VThreadPriority::Interactive) {
-            interactiveQ_.push_back(std::move(item));
+            globalInteractiveQ_.push_back(std::move(item));
         } else {
-            backgroundQ_.push_back(std::move(item));
+            globalBackgroundQ_.push_back(std::move(item));
         }
     }
-    rqCv_.notify_one();
+    NotifyOneIfSleeping();
+}
+
+bool HmVThreadPool::PopWork(size_t workerIdx, WorkItem &out) {
+    auto &lane = *lanes_[workerIdx];
+
+    // 1. Zero-lock fast path: direct handoff slot on this core.
+    if (HmVThreadFiber *fast = lane.runNext.exchange(nullptr, std::memory_order_acq_rel)) {
+        out.fiber = fast;
+        return true;
+    }
+
+    // 2. Local run queue (Interactive before Background).
+    {
+        std::lock_guard<std::mutex> lk(lane.mu);
+        if (!lane.interactiveQ.empty()) {
+            out = std::move(lane.interactiveQ.front());
+            lane.interactiveQ.pop_front();
+            return true;
+        }
+        if (!lane.backgroundQ.empty()) {
+            out = std::move(lane.backgroundQ.front());
+            lane.backgroundQ.pop_front();
+            return true;
+        }
+    }
+
+    // 3. Batch-pull up to 16 items from the global queue (never nest locks!).
+    {
+        WorkItem batchBuf[15];
+        size_t batchCount = 0;
+        bool isInteractive = false;
+        bool got = false;
+        {
+            std::lock_guard<std::mutex> lk(globalMu_);
+            auto pullBatch = [&](std::deque<WorkItem> &src, bool interactive) -> bool {
+                if (src.empty()) return false;
+                out = std::move(src.front());
+                src.pop_front();
+                isInteractive = interactive;
+                batchCount = std::min<size_t>(src.size(), 15);
+                for (size_t i = 0; i < batchCount; ++i) {
+                    batchBuf[i] = std::move(src.front());
+                    src.pop_front();
+                }
+                return true;
+            };
+            got = pullBatch(globalInteractiveQ_, true) || pullBatch(globalBackgroundQ_, false);
+        }
+        if (got) {
+            if (batchCount > 0) {
+                std::lock_guard<std::mutex> llk(lane.mu);
+                auto &dst = isInteractive ? lane.interactiveQ : lane.backgroundQ;
+                for (size_t i = 0; i < batchCount; ++i) {
+                    dst.push_back(std::move(batchBuf[i]));
+                }
+            }
+            return true;
+        }
+    }
+
+    // 4. Work stealing from sibling lanes (never nest locks -> zero AB-BA deadlock).
+    const size_t n = lanes_.size();
+    for (size_t offset = 1; offset < n; ++offset) {
+        auto &victim = *lanes_[(workerIdx + offset) % n];
+        if (HmVThreadFiber *vf = victim.runNext.exchange(nullptr, std::memory_order_acq_rel)) {
+            out.fiber = vf;
+            steals_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        WorkItem stolenBuf[15];
+        size_t stolenCount = 0;
+        bool isInteractive = false;
+        bool got = false;
+        {
+            std::unique_lock<std::mutex> vlk(victim.mu, std::try_to_lock);
+            if (!vlk.owns_lock()) continue;
+            auto stealHalf = [&](std::deque<WorkItem> &src, bool interactive) -> bool {
+                if (src.empty()) return false;
+                out = std::move(src.back());
+                src.pop_back();
+                isInteractive = interactive;
+                stolenCount = std::min<size_t>(src.size() / 2, 15);
+                for (size_t i = 0; i < stolenCount; ++i) {
+                    stolenBuf[i] = std::move(src.back());
+                    src.pop_back();
+                }
+                return true;
+            };
+            got = stealHalf(victim.interactiveQ, true) || stealHalf(victim.backgroundQ, false);
+        }
+        if (got) {
+            if (stolenCount > 0) {
+                std::lock_guard<std::mutex> llk(lane.mu);
+                auto &dst = isInteractive ? lane.interactiveQ : lane.backgroundQ;
+                for (size_t i = 0; i < stolenCount; ++i) {
+                    dst.push_back(std::move(stolenBuf[i]));
+                }
+            }
+            steals_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+
+    return false;
 }
 
 void HmVThreadPool::ReleaseFiber(HmVThreadFiber *fiber) {
     if (!fiber) return;
     uint8_t *stack = fiber->stackBase;
-    delete fiber;
+    fiber->fn = nullptr;
+    fiber->stackBase = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(fiberPoolMu_);
+        if (freeFibers_.size() < 4096) {
+            freeFibers_.push_back(fiber);
+        } else {
+            delete fiber;
+        }
+    }
     stackArena_.Release(stack);
     activeFibers_.fetch_sub(1, std::memory_order_acq_rel);
     totalTasksCompleted_.fetch_add(1, std::memory_order_relaxed);
@@ -351,28 +556,36 @@ void HmVThreadPool::ReleaseFiber(HmVThreadFiber *fiber) {
     }
 }
 
-void HmVThreadPool::WorkerLoop() {
+void HmVThreadPool::WorkerLoop(size_t workerIdx) {
 #if defined(__linux__) || defined(__OHOS__)
     prctl(PR_SET_NAME, "hm:vthread", 0, 0, 0);
 #endif
+    // Ensure this OS worker thread's TSD slot is initialized once before
+    // fast-path direct writes in BindHostThreadDataDelta().
+    pthread_setspecific(EnsureDataDeltaKey(), nullptr);
+    tWorkerPool = this;
+    tWorkerIdx = workerIdx;
+    tBoundDelta = 0;
+
     for (;;) {
         WorkItem item;
-        {
-            std::unique_lock<std::mutex> lk(rqMu_);
-            rqCv_.wait(lk, [this]() {
-                return !interactiveQ_.empty() || !backgroundQ_.empty() ||
-                       stopping_.load(std::memory_order_acquire);
-            });
-            if (interactiveQ_.empty() && backgroundQ_.empty() &&
-                stopping_.load(std::memory_order_acquire)) {
+        if (!PopWork(workerIdx, item)) {
+            if (stopping_.load(std::memory_order_acquire) &&
+                activeItems_.load(std::memory_order_acquire) == 0) {
                 break;
             }
-            if (!interactiveQ_.empty()) {
-                item = std::move(interactiveQ_.front());
-                interactiveQ_.pop_front();
-            } else {
-                item = std::move(backgroundQ_.front());
-                backgroundQ_.pop_front();
+            sleepingWorkers_.fetch_add(1, std::memory_order_acq_rel);
+            // Re-check once after publishing sleeping state to avoid missed wakeups.
+            if (!PopWork(workerIdx, item)) {
+                std::unique_lock<std::mutex> lk(globalMu_);
+                if (globalInteractiveQ_.empty() && globalBackgroundQ_.empty() &&
+                    !stopping_.load(std::memory_order_acquire)) {
+                    globalCv_.wait_for(lk, std::chrono::microseconds(250));
+                }
+            }
+            sleepingWorkers_.fetch_sub(1, std::memory_order_acq_rel);
+            if (!item.fiber && !item.task) {
+                continue;
             }
         }
 
@@ -387,27 +600,27 @@ void HmVThreadPool::WorkerLoop() {
             hm_vthread_switch(&tWorkerCtx, &fiber->ctx);
 
             tCurrentFiber = nullptr;
-            BindHostThreadDataDelta(0);
 
             if (fiber->finished.load(std::memory_order_acquire)) {
                 ReleaseFiber(fiber);
             } else if (tPostAction == FiberPostAction::Requeue) {
-                EnqueueFiber(fiber);
+                EnqueueFiber(fiber, false);
             } else if (tPostAction == FiberPostAction::ParkOnWaiter && tParkWaiter) {
                 HmVThreadWaiter *w = tParkWaiter;
                 tParkWaiter = nullptr;
-                bool alreadySignaled = false;
-                {
-                    std::lock_guard<std::mutex> lk(w->mu);
-                    if (w->signaled) {
-                        w->signaled = false;
-                        alreadySignaled = true;
-                    } else {
-                        w->waiter = fiber;
+                // Lock-free post-switch park commit:
+                // Try Empty -> fiber*. If a wake already raced in (Signaled),
+                // consume Signaled -> Empty and immediately re-enqueue.
+                uintptr_t expected = HmVThreadWaiter::kEmpty;
+                if (!w->state.compare_exchange_strong(
+                        expected, reinterpret_cast<uintptr_t>(fiber),
+                        std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+                    if (expected == HmVThreadWaiter::kSignaled) {
+                        w->state.compare_exchange_strong(
+                            expected, HmVThreadWaiter::kEmpty,
+                            std::memory_order_seq_cst, std::memory_order_relaxed);
                     }
-                }
-                if (alreadySignaled) {
-                    EnqueueFiber(fiber);
+                    EnqueueFiber(fiber, true);
                 }
             }
 #endif
@@ -420,6 +633,9 @@ void HmVThreadPool::WorkerLoop() {
             }
         }
     }
+
+    tWorkerPool = nullptr;
+    tWorkerIdx = SIZE_MAX;
 }
 
 void HmVThreadPool::TimerLoop() {
@@ -473,9 +689,9 @@ void HmVThreadPool::Drain() {
 void HmVThreadPool::Shutdown() {
     if (stopping_.exchange(true, std::memory_order_acq_rel)) return;
     {
-        std::lock_guard<std::mutex> lk(rqMu_);
+        std::lock_guard<std::mutex> lk(globalMu_);
     }
-    rqCv_.notify_all();
+    globalCv_.notify_all();
     {
         std::lock_guard<std::mutex> lk(timerMu_);
     }
@@ -493,11 +709,18 @@ HmVThreadPoolStats HmVThreadPool::Stats() const {
     s.activeFibers = activeFibers_.load(std::memory_order_acquire);
     s.stackArenaChunks = stackArena_.ChunkCount();
     s.totalSwitches = totalSwitches_.load(std::memory_order_acquire);
+    s.directHandoffs = directHandoffs_.load(std::memory_order_acquire);
+    s.steals = steals_.load(std::memory_order_acquire);
     s.totalTasksCompleted = totalTasksCompleted_.load(std::memory_order_acquire);
     {
-        std::lock_guard<std::mutex> lk(rqMu_);
-        s.pendingInteractive = interactiveQ_.size();
-        s.pendingBackground = backgroundQ_.size();
+        std::lock_guard<std::mutex> lk(globalMu_);
+        s.pendingInteractive += globalInteractiveQ_.size();
+        s.pendingBackground += globalBackgroundQ_.size();
+    }
+    for (const auto &lane : lanes_) {
+        std::lock_guard<std::mutex> lk(lane->mu);
+        s.pendingInteractive += lane->interactiveQ.size();
+        s.pendingBackground += lane->backgroundQ.size();
     }
     return s;
 }

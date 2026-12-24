@@ -43,10 +43,28 @@ Executed via `tests/aot_vproc_poc/run_benchmark.sh` and `cargo test` on Apple Si
 | 10,000 | 15,000 | 8 | 10,000 / 10,000 PASS | 25.0 ms | 174.5 ms | 1.02 M/s | 100,000 | 515.7 MB | 85 (+20) |
 | **20,000** | **30,000** | **8** | **20,000 / 20,000 PASS** | **49.8 ms** | **417.3 ms** | **0.49 M/s** | **100,000** | **1,029.7 MB** | **102 (+37)** |
 
-### 3.2 Production Component Tests
+### 3.2 V2 Optimization Pass (Work-Stealing + Lock-Free Waiter + Direct Handoff + FastScratch Stubs)
+
+Added a second optimization pass directly in production `HmVThreadPool` and `shared_text_aot.rs`:
+- **Per-worker local run queues + work stealing + batch pull** (eliminates global `rqMu_` contention and unnecessary `condvar` futex wakes via `sleepingWorkers_` gating).
+- **Lock-free single-slot `runNext` Direct IPC Handoff** (cache-hot same-core wakeup without touching any mutex).
+- **8-byte lock-free `HmVThreadWaiter`** (single `std::atomic<uintptr_t>` with `seq_cst` to prevent ARM64 Store-Load lost-wakeups).
+- **Inline `tpidrro_el0` TLS `data_delta` write + same-process skip** and **pooled `HmVThreadFiber` descriptors**.
+- **FastScratch AOT stubs** (`SharedTextStubMode::FastScratch`): eliminates stack spill traffic (16 B / 4 insns on OHOS, 24 B / 6 insns on macOS).
+
+| Scale (Procs / VThreads) | V1 Total | **V2 Total** | Speedup | V1 Throughput | **V2 Throughput** | V1 RSS | **V2 RSS** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 100 / 150 | 1.8 ms | **1.2 ms** | 1.5x | 2.25 M/s | **6.66 M/s (3.0x)** | 7.2 MB | **6.8 MB** |
+| 500 / 750 | 9.6 ms | **6.4 ms** | 1.5x | 2.04 M/s | **6.61 M/s (3.2x)** | 27.8 MB | **22.6 MB** |
+| 1,000 / 1,500 | 27.5 ms | **13.6 ms** | 2.0x | 1.37 M/s | **5.72 M/s (4.2x)** | 53.5 MB | **37.4 MB** |
+| 5,000 / 7,500 | 114.0 ms | **52.1 ms** | 2.2x | 0.88 M/s | **2.47 M/s (2.8x)** | 259.2 MB | **147.3 MB (-43%)** |
+| 10,000 / 15,000 | 275.6 ms | **101.9 ms** | 2.7x | 0.71 M/s | **2.74 M/s (3.9x)** | 515.5 MB | **263.9 MB (-49%)** |
+| 20,000 / 30,000 | 1,205.5 ms | **260.2 ms** | **4.6x** | 0.18 M/s | **1.07 M/s (5.9x)** | 862.3 MB | **602.4 MB (-30%)** |
+
+### 3.3 Production Component Tests
 - `tests/native_vthread_pool.cpp`:
   - `SharedTextPrivateDataArena`: 512 concurrent 256 KiB slots allocated in 8 chunks, zero cross-slot corruption, 100% reuse on release/re-acquire with 0 new chunks.
-  - `HmVThreadPool`: 2,000 cooperative fibers on 8 OS workers in 37.4 ms (`switches=31999`, `stackChunks=16`).
+  - `HmVThreadPool`: 2,000 cooperative fibers on 8 OS workers dropped from 37.0 ms (16 stackChunks) to **8.8 ms (4 stackChunks, 4.2x faster, -75% stack arena memory)**.
   - `SharedTimerWheel`: 1 fired, 1 canceled.
 - `cargo test --manifest-path tools/converter/Cargo.toml --lib shared_text_aot`: **2 passed; 0 failed**.
 - `cargo test --manifest-path tools/converter/Cargo.toml --lib cache_pack`: **8 passed; 0 failed** (1 ignored).
