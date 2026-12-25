@@ -2998,6 +2998,9 @@ extern "C" int32_t OnVpmFullSpawn(
             if (!sim.config.iosRoot.empty() && hm_try_load_shared_text_layout(sim.config.iosRoot.c_str(), stLayout) && stLayout.enabled) {
                 job.envp.push_back("OBJC_DISABLE_PREOPTIMIZATION=1");
                 job.envp.push_back("OBJC_DISABLE_PREATTACHED_CATEGORIES=1");
+                job.envp.push_back("OBJC_DEBUG_DUPLICATE_CLASSES=NO");
+                job.envp.push_back("SWIFT_DEBUG_ENABLE_SHARED_CACHE_PROTOCOL_CONFORMANCES=0");
+                job.envp.push_back("SWIFT_DEBUG_ENABLE_LIB_PRESPECIALIZED_METADATA=0");
             }
         }
     }
@@ -3349,6 +3352,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             if (!sim.config.iosRoot.empty() && hm_try_load_shared_text_layout(sim.config.iosRoot.c_str(), stLayout) && stLayout.enabled) {
                 launchdJob.envp.push_back("OBJC_DISABLE_PREOPTIMIZATION=1");
                 launchdJob.envp.push_back("OBJC_DISABLE_PREATTACHED_CATEGORIES=1");
+                launchdJob.envp.push_back("OBJC_DEBUG_DUPLICATE_CLASSES=NO");
+                launchdJob.envp.push_back("SWIFT_DEBUG_ENABLE_SHARED_CACHE_PROTOCOL_CONFORMANCES=0");
+                launchdJob.envp.push_back("SWIFT_DEBUG_ENABLE_LIB_PRESPECIALIZED_METADATA=0");
             }
         }
         if (sileoBootEnabled) {

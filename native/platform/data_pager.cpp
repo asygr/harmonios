@@ -28,6 +28,7 @@
 #include <thread>
 #include <time.h>
 #include <unistd.h>
+#include <unordered_set>
 
 #ifndef MADV_DONTNEED
 #define MADV_DONTNEED 4
@@ -1022,7 +1023,9 @@ size_t HmDataPager::ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, 
     // P1-2: For idle background processes, trim duplicate read-only file-backed
     // libhm_ioscache.so PTEs via MADV_DONTNEED (zaps only this daemon's PTEs
     // without evicting the shared kernel page cache used by foreground procs).
-    if (!isForeground_.load(std::memory_order_relaxed) && advice == MADV_PAGEOUT &&
+    // In Shared-TEXT mode, `execRanges_` is the process-global shared __TEXT view
+    // used concurrently by SpringBoard/backboardd — never zap its PTEs!
+    if (!sharedTextMode_ && !isForeground_.load(std::memory_order_relaxed) && advice == MADV_PAGEOUT &&
         !closing_.load(std::memory_order_acquire)) {
         const uint64_t nowSec = MonotonicSec();
         const uint64_t lastTrim = lastExecTrimSec_.load(std::memory_order_relaxed);
@@ -1949,7 +1952,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     // Whole-mapping lazy load for zero-rebase pure read-only mappings:
     // Untouched mappings consume 0 VMAs; once touched, map the whole mapping in
     // ONE single `packFd` VMA with 0 disk writes and 4 KiB hardware demand paging.
-    if (!isSharedTextPrivate && m.slidePage == 0 && targetPerm == PROT_READ && packFd >= 0 && !verifyCrc) {
+    if (m.slidePage == 0 && targetPerm == PROT_READ && packFd >= 0 && !verifyCrc) {
         bool allUnloadedRo = true;
         for (size_t i = 0; i < totalPages; ++i) {
             if (m.loaded[i] != 0 || m.permissions[i] != PROT_READ) {
@@ -1982,8 +1985,13 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
         }
     }
 
-    const uint64_t kClusterPages =
-        (totalPages <= 32) ? 32ULL : std::clamp<uint64_t>(clusterPages_, 1, kMaxClusterPages);
+    // In Shared-TEXT mode, Level-0 clean clusters use zero-cost MAP_PRIVATE packFd
+    // and Level-1 rebased clusters use sparse memfd + sparseMprotect; 16 pages
+    // (256 KiB) keeps total VMAs low (~20-25k at 45 procs) to support 100+ procs
+    // under Linux's 65,530 max_map_count ceiling while keeping RssAnon minimal.
+    const uint64_t kClusterPages = isSharedTextPrivate
+        ? 16ULL
+        : ((totalPages <= 32) ? 32ULL : std::clamp<uint64_t>(clusterPages_, 1, kMaxClusterPages));
 
     const uint64_t alignedStart = index & ~(kClusterPages - 1);
     const uint64_t alignedEnd = std::min<uint64_t>(alignedStart + kClusterPages, totalPages);
@@ -2034,8 +2042,11 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     }
 
     // Level 0: Direct file-backed MAP_PRIVATE | MAP_FIXED mapping for clean clusters.
+    // Safe for Shared-TEXT private slots too: MAP_PRIVATE is copy-on-write per slot
+    // and shares clean pages in the kernel page cache across all 100+ processes
+    // with 0 bytes of RssAnon/VmSwap until actually written.
     bool mappedSharedClean = false;
-    if (!isSharedTextPrivate && !anyRebased && !m.sparseMemfdMapped && packFd >= 0 && !verifyCrc) {
+    if (!anyRebased && !m.sparseMemfdMapped && packFd >= 0 && !verifyCrc) {
         const off_t packOff = static_cast<off_t>(m.dataOffset + clusterStart * PAGE);
         void *mappedAddr = mmap(clusterAddr, static_cast<size_t>(clusterBytes),
             targetPerm, MAP_PRIVATE | MAP_FIXED, packFd, packOff);
@@ -2143,7 +2154,9 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
         // Level 1: Publish entire cluster atomically via sparse TempFile (or memfd)
         // + single mmap(MAP_SHARED | MAP_FIXED). Chunked pwrite keeps staging RAM
         // bounded at 256 KiB even for 1–4 MiB clusters.
-        if (!isSharedTextPrivate && backingFd_ >= 0) {
+        // Works for Shared-TEXT private slots too (maps into `mRuntimeBase`),
+        // enabling `sparseMprotect` coalescing and avoiding `mremap` VMA fragmentation.
+        if (backingFd_ >= 0) {
             uint64_t fileOff = 0;
             bool prepOk = true;
             if (backingSparse_) {
@@ -2185,7 +2198,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                         if (st != 0) { anyLoaded = true; break; }
                     }
                     if (!anyLoaded) {
-                        void *whole = mmap(base_ + m.start, static_cast<size_t>(m.size),
+                        void *whole = mmap(mRuntimeBase, static_cast<size_t>(m.size),
                             PROT_NONE, MAP_SHARED | MAP_FIXED, backingFd_, static_cast<off_t>(m.start));
                         if (whole != MAP_FAILED) {
                             m.sparseMemfdMapped = true;
@@ -2338,6 +2351,210 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     return true;
 }
 
+bool HmDataPager::TryFaultSharedTextNominalConst(uint64_t address) {
+    if (!sharedTextMode_ || !sharedTextBase_) return false;
+    const uintptr_t textBase = reinterpret_cast<uintptr_t>(sharedTextBase_);
+    if (address < textBase) return false;
+    const uint64_t offset = address - textBase;
+    auto found = std::upper_bound(mappings_.begin(), mappings_.end(), offset,
+        [](uint64_t value, const Mapping &mapping) { return value < mapping.start; });
+    if (found == mappings_.begin()) return false;
+    const auto &m = *--found;
+    // STRICTLY read-only __DATA_CONST / __AUTH_CONST ranges only!
+    // Writable __DATA / __DATA_DIRTY / __AUTH must stay PROT_NONE at nominal
+    // so every process remains isolated in its own privateDataBase_.
+    if (!m.isPrivateData) return false;
+    if (offset < m.start || offset >= m.start + m.size) return false;
+    bool isConstRange = (m.maximum & PROT_WRITE) == 0;
+    if (!isConstRange && !privateDataRanges_.empty()) {
+        auto pit = std::upper_bound(privateDataRanges_.begin(), privateDataRanges_.end(), offset,
+            [](uint64_t value, const HmSharedTextRange &r) { return value < r.start; });
+        if (pit != privateDataRanges_.begin()) {
+            const auto &pr = *--pit;
+            if (offset >= pr.start && offset < pr.end && pr.isConstData) {
+                isConstRange = true;
+            }
+        }
+    }
+    if (!isConstRange) return false;
+
+    const uint64_t pageIndex = (offset - m.start) / PAGE;
+    const uint64_t totalPages = m.loaded.size();
+    if (pageIndex >= totalPages) return false;
+
+    const uint64_t nominalPageAddr = textBase + m.start + pageIndex * PAGE;
+
+    static std::atomic_flag sNominalConstLock = ATOMIC_FLAG_INIT;
+    static std::unordered_set<uint64_t> sNominalConstLoadedPages;
+    static std::unordered_set<uint64_t> sNominalConstRejectedPages;
+    struct GlobalSpinGuard {
+        std::atomic_flag &flag;
+        explicit GlobalSpinGuard(std::atomic_flag &f) : flag(f) {
+            while (flag.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#endif
+            }
+        }
+        ~GlobalSpinGuard() { flag.clear(std::memory_order_release); }
+    } gGuard(sNominalConstLock);
+
+    if (sNominalConstRejectedPages.count(nominalPageAddr) != 0) {
+        return false;
+    }
+
+    static thread_local uint64_t lastNominalConstRetryPage = 0;
+    if (sNominalConstLoadedPages.count(nominalPageAddr) != 0) {
+        if (lastNominalConstRetryPage != nominalPageAddr) {
+            lastNominalConstRetryPage = nominalPageAddr;
+            return true;
+        }
+        return false;
+    }
+
+    // Check purity at 16 KiB page granularity: a __DATA_CONST / __AUTH_CONST
+    // page is safe to publish globally at its nominal address iff every rebase
+    // on the page targets SharedText/shareable-const (or the same 16 KiB page),
+    // never another PrivateData page (avoiding compact vs nominal pointer
+    // identity mismatches in libobjc/dyld).
+    const uint64_t clusterStart = pageIndex;
+    const uint64_t clusterEnd = pageIndex + 1;
+    const uint64_t clusterCount = 1;
+    const size_t clusterBytes = PAGE;
+    const uint64_t nominalClusterAddr = textBase + m.start + clusterStart * PAGE;
+
+    const int packFd = fd_;
+    const uint8_t *mapped = index_ ? index_->mapped : nullptr;
+    if (!mapped && packFd < 0) return false;
+
+    void *tmp = mmap(nullptr, clusterBytes, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tmp == MAP_FAILED) return false;
+    auto *tmpBytes = static_cast<uint8_t *>(tmp);
+
+    if (mapped) {
+        std::memcpy(tmpBytes, mapped + m.dataOffset + clusterStart * PAGE, clusterBytes);
+    } else if (!Read(packFd, m.dataOffset + clusterStart * PAGE, tmpBytes, clusterBytes)) {
+        munmap(tmp, clusterBytes);
+        return false;
+    }
+
+    if (m.slidePage && m.startsCount > 0) {
+        for (uint64_t k = 0; k < clusterCount; ++k) {
+            const uint64_t pIdx = clusterStart + k;
+            const uint64_t thisPageOff = m.start + pIdx * PAGE;
+            auto *staging = tmpBytes + k * PAGE;
+            const uint64_t pageFinalAddr = textBase + thisPageOff;
+            for (uint64_t sub = 0; sub < PAGE; sub += m.slidePage) {
+                const auto slideIndex = (pIdx * PAGE + sub) / m.slidePage;
+                if (slideIndex >= m.startsCount) continue;
+                uint16_t start = 0xffff;
+                if (mapped) {
+                    std::memcpy(&start, mapped + m.startsOffset + slideIndex * 2, 2);
+                } else if (!Read(packFd, m.startsOffset + slideIndex * 2, &start, 2)) {
+                    munmap(tmp, clusterBytes);
+                    return false;
+                }
+                if (start == 0xffff) continue;
+                uint64_t at = start;
+                while (true) {
+                    if (at % 8 || at + 8 > m.slidePage) {
+                        munmap(tmp, clusterBytes);
+                        return false;
+                    }
+                    auto *slot = staging + sub + at;
+                    const uint64_t slotFinalAddr = pageFinalAddr + sub + at;
+                    const auto raw = Q(slot);
+                    const auto target = raw & ((1ULL << 34) - 1);
+                    const bool auth = raw >> 63;
+                    if ((!auth && ((raw >> 42) & 0x3ff)) || m.valueAdd > UINT64_MAX - target ||
+                        m.valueAdd + target < preferred_) {
+                        munmap(tmp, clusterBytes);
+                        return false;
+                    }
+                    const uint64_t targetCacheOffset = m.valueAdd + target - preferred_;
+                    // Reject the page iff any rebase targets a WRITABLE PrivateData
+                    // range (!isConstData). Pages whose rebases only reference
+                    // SharedText or other read-only __DATA_CONST / __AUTH_CONST
+                    // ranges (such as Swift Metadata & VWTs) are safe to publish
+                    // globally at nominal PROT_READ.
+                    if (!privateDataRanges_.empty()) {
+                        auto tit = std::upper_bound(privateDataRanges_.begin(), privateDataRanges_.end(),
+                            targetCacheOffset,
+                            [](uint64_t value, const HmSharedTextRange &r) { return value < r.start; });
+                        if (tit != privateDataRanges_.begin()) {
+                            const auto &tr = *--tit;
+                            if (targetCacheOffset >= tr.start && targetCacheOffset < tr.end &&
+                                !tr.isConstData) {
+                                sNominalConstRejectedPages.insert(nominalPageAddr);
+                                munmap(tmp, clusterBytes);
+                                return false;
+                            }
+                        }
+                    }
+                    uint64_t value = textBase + targetCacheOffset;
+                    if (auth) {
+                        if (!signer_) {
+                            munmap(tmp, clusterBytes);
+                            return false;
+                        }
+                        const auto diversity = (raw >> 34) & 0xffff;
+                        const auto modifier = raw & (1ULL << 50) ?
+                            ((slotFinalAddr & 0x0000ffffffffffffULL) | (diversity << 48)) : diversity;
+                        value = signer_(value, modifier, raw & (1ULL << 51) ? 2 : 0);
+                    } else {
+                        value |= ((raw >> 34) & 255) << 56;
+                    }
+                    std::memcpy(slot, &value, 8);
+                    const auto next = ((raw >> 52) & 0x7ff) * 8;
+                    if (!next) break;
+                    at += next;
+                }
+            }
+        }
+    }
+
+    if (mprotect(tmp, clusterBytes, PROT_READ) != 0) {
+        munmap(tmp, clusterBytes);
+        return false;
+    }
+
+    bool published = false;
+#if defined(__linux__) || defined(__OHOS__)
+    void *remapped = mremap(tmp, clusterBytes, clusterBytes,
+        MREMAP_MAYMOVE | MREMAP_FIXED, reinterpret_cast<void *>(nominalClusterAddr));
+    if (remapped == reinterpret_cast<void *>(nominalClusterAddr)) {
+        published = true;
+    } else {
+        munmap(tmp, clusterBytes);
+    }
+#else
+    void *dst = mmap(reinterpret_cast<void *>(nominalClusterAddr), clusterBytes,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (dst == reinterpret_cast<void *>(nominalClusterAddr)) {
+        std::memcpy(dst, tmp, clusterBytes);
+        if (mprotect(dst, clusterBytes, PROT_READ) == 0) {
+            published = true;
+        }
+    }
+    munmap(tmp, clusterBytes);
+#endif
+    if (!published) return false;
+
+    for (uint64_t p = clusterStart; p < clusterEnd; ++p) {
+        sNominalConstLoadedPages.insert(textBase + m.start + p * PAGE);
+    }
+    static std::atomic<uint64_t> sPublishedClusters {0};
+    const uint64_t cn = sPublishedClusters.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (cn <= 5 || (cn % 256ULL) == 0ULL) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+            "SharedTextNominalConstPublished clusters=%{public}llu pages=%{public}zu addr=0x%{public}llx len=%{public}zu",
+            static_cast<unsigned long long>(cn), sNominalConstLoadedPages.size(),
+            static_cast<unsigned long long>(nominalClusterAddr), clusterBytes);
+    }
+    return true;
+}
+
 bool HmDataPager::Fault(uint64_t address) {
     struct SpinGuard {
         std::atomic_flag &flag;
@@ -2351,7 +2568,12 @@ bool HmDataPager::Fault(uint64_t address) {
         ~SpinGuard() { flag.clear(std::memory_order_release); }
     } guard(lock_);
     auto *m = Find(address, 1);
-    if (!m) return false;
+    if (!m) {
+        if (sharedTextMode_ && TryFaultSharedTextNominalConst(address)) {
+            return true;
+        }
+        return false;
+    }
     const auto mBase = reinterpret_cast<uintptr_t>(MappingRuntimeBase(*m));
     const auto index = (address - mBase) / PAGE;
     if (!m->permissions[index]) return false;
@@ -2561,6 +2783,12 @@ void ParseRangeArray(const std::string &obj, const char *key, std::vector<HmShar
             if (ExtractJsonU64(elem, "compactOffset", compactOff)) {
                 r.compactOffset = compactOff;
                 r.hasCompactOffset = true;
+            }
+            std::string kind;
+            if (ExtractJsonString(elem, "kind", kind) &&
+                (kind == "data_const" || kind == "auth_const" ||
+                 kind == "__DATA_CONST" || kind == "__AUTH_CONST")) {
+                r.isConstData = true;
             }
             out.push_back(r);
         }

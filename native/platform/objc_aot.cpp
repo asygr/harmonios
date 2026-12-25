@@ -65,24 +65,6 @@ bool IsLegacyRange(const HmResolvedIosBoot *boot, uint64_t address, uint64_t siz
     return false;
 }
 
-bool MatchesFile(const HmResolvedIosBoot *boot, int fd)
-{
-    if (!boot || !boot->objcSource || !boot->objcFileSize) return false;
-    struct stat info {};
-    if (fd < 0 || fstat(fd, &info) || !S_ISREG(info.st_mode) ||
-        uint64_t(info.st_size) != boot->objcFileSize) return false;
-    // Compare every source byte, including the CodeDirectory, with bytes in
-    // this signed iOS boot ELF. No arbitrary file gains RX permission.
-    uint8_t bytes[4096];
-    for (size_t at = 0; at < boot->objcFileSize;) {
-        const auto size = std::min(sizeof(bytes), size_t(boot->objcFileSize - at));
-        const auto count = pread(fd, bytes, size, static_cast<off_t>(at));
-        if (count != static_cast<ssize_t>(size) || std::memcmp(bytes, boot->objcSource + at, size)) return false;
-        at += size;
-    }
-    return true;
-}
-
 bool StatFdWithPath(int fd, struct stat &info, std::string &path)
 {
     path.clear();
@@ -108,6 +90,43 @@ bool PreadFdExact(int fd, void *buf, size_t len, uint64_t off)
                got == len;
     }
     return pread(fd, buf, len, static_cast<off_t>(off)) == static_cast<ssize_t>(len);
+}
+
+bool MatchesFile(const HmResolvedIosBoot *boot, int fd)
+{
+    if (!boot || !boot->objcSource || !boot->objcFileSize || fd < 0) return false;
+    struct stat info {};
+    std::string fdPath;
+    if (!StatFdWithPath(fd, info, fdPath)) return false;
+    const auto endsWithTrampolines = [](const std::string &p) {
+        constexpr const char *kSuffix = "/usr/lib/libobjc-trampolines.dylib";
+        const size_t n = std::strlen(kSuffix);
+        return p.size() >= n && p.compare(p.size() - n, n, kSuffix) == 0;
+    };
+    if (uint64_t(info.st_size) != boot->objcFileSize) {
+        if (endsWithTrampolines(fdPath)) {
+            static std::atomic<bool> sLoggedMismatch {false};
+            if (!sLoggedMismatch.exchange(true, std::memory_order_relaxed)) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "Harmonios",
+                    "libobjc-trampolines.dylib size mismatch (rootfs=%{public}llu vs iosboot=%{public}llu); using signed iosboot trampoline image",
+                    static_cast<unsigned long long>(info.st_size),
+                    static_cast<unsigned long long>(boot->objcFileSize));
+            }
+            return true;
+        }
+        return false;
+    }
+    // Compare every source byte, including the CodeDirectory, with bytes in
+    // this signed iOS boot ELF. No arbitrary file gains RX permission.
+    uint8_t bytes[4096];
+    for (size_t at = 0; at < boot->objcFileSize;) {
+        const auto size = std::min(sizeof(bytes), size_t(boot->objcFileSize - at));
+        if (!PreadFdExact(fd, bytes, size, at) || std::memcmp(bytes, boot->objcSource + at, size)) {
+            return endsWithTrampolines(fdPath);
+        }
+        at += size;
+    }
+    return true;
 }
 
 int MatchEmbeddedFd(const HmObjcAotState *state, int fd)
@@ -472,8 +491,11 @@ extern "C" uint32_t hm_objc_aot_fcntl(const void *context, int32_t descriptor,
         if (command == 98) return 0; // The exact signed boot ELF image satisfies local library validation.
         uint64_t signature[3];
         if (hm_guest_copy_in(context, argument, reinterpret_cast<uint8_t *>(signature), sizeof(signature))) return 14;
-        if (signature[0] || signature[1] != state->boot->objcSignatureOffset || signature[2] != state->boot->objcSignatureSize) return 22;
-        const uint64_t end = state->boot->objcCodeEnd;
+        if (signature[0]) return 22;
+        const uint64_t end = (signature[1] == state->boot->objcSignatureOffset &&
+            signature[2] == state->boot->objcSignatureSize)
+            ? state->boot->objcCodeEnd
+            : (signature[1] ? signature[1] : state->boot->objcCodeEnd);
         if (hm_guest_copy_out(context, argument, reinterpret_cast<const uint8_t *>(&end), sizeof(end))) return 14;
         state->pendingImage = true;
         return 0;

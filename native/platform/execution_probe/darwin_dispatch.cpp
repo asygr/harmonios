@@ -109,9 +109,7 @@ bool TryFastGuestTlsBreakpoint(const siginfo_t *info, void *context) noexcept
     if (activeGuest && activeGuest->sharedTextMode) {
         const uint64_t effectiveTsd = state.regs[18] ? state.regs[18] : hm_bootstrap_shared_text_tsd_page();
         state.regs[18] = effectiveTsd;
-        const uint16_t off = activeGuest->tlsDeltaX18Offset
-            ? activeGuest->tlsDeltaX18Offset : kSharedTextDataDeltaOffset;
-        hm_write_guest_x18_data_delta(effectiveTsd, activeGuest->dataDelta, off);
+        hm_write_guest_x18_shared_text_slots(effectiveTsd, activeGuest);
     }
     if (reg != 31) state.regs[reg] = expected;
     state.pc = pc + 4;
@@ -276,9 +274,7 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
     if (activeGuest && activeGuest->sharedTextMode) {
         const uint64_t effectiveTsd = state.regs[18] ? state.regs[18] : hm_bootstrap_shared_text_tsd_page();
         state.regs[18] = effectiveTsd;
-        const uint16_t off = activeGuest->tlsDeltaX18Offset
-            ? activeGuest->tlsDeltaX18Offset : kSharedTextDataDeltaOffset;
-        hm_write_guest_x18_data_delta(effectiveTsd, activeGuest->dataDelta, off);
+        hm_write_guest_x18_shared_text_slots(effectiveTsd, activeGuest);
     }
     if (reg != 31) state.regs[reg] = expectedTsd;
     if (!CurrentSession().appCodeExecuted.load(std::memory_order_relaxed))
@@ -1301,9 +1297,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     if (activeGuest && activeGuest->sharedTextMode) {
         const uint64_t effectiveTsd = state.regs[18] ? state.regs[18] : hm_bootstrap_shared_text_tsd_page();
         state.regs[18] = effectiveTsd;
-        const uint16_t off = activeGuest->tlsDeltaX18Offset
-            ? activeGuest->tlsDeltaX18Offset : kSharedTextDataDeltaOffset;
-        hm_write_guest_x18_data_delta(effectiveTsd, activeGuest->dataDelta, off);
+        hm_write_guest_x18_shared_text_slots(effectiveTsd, activeGuest);
     }
     const auto resumePc = hm_process_resume_pc(proc, state.pc + 4);
     const bool idleMachReceive = hm_is_idle_mach_receive(frame.number, frame.arguments[1],

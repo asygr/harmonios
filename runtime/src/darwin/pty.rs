@@ -2888,6 +2888,23 @@ fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String) {
 
     match sub {
         "list" | "listapps" => (true, format_installed_apps_list()),
+        "spawn" => {
+            let tail = strip_booted(rest);
+            let Some(path) = tail.first().map(|s| s.as_str()) else {
+                st.last_status = 1;
+                return (
+                    true,
+                    "usage: simctl spawn [booted] <executable-path>\n".to_string(),
+                );
+            };
+            match super::vpm_proc::spawn_direct_guest(path, tail.iter().cloned().collect()) {
+                Ok(pid) => (true, format!("spawned {path} pid={pid}\n")),
+                Err(e) => {
+                    st.last_status = 1;
+                    (true, format!("simctl spawn: failed to spawn {path}: {e}\n"))
+                }
+            }
+        }
         "launch" => {
             let tail = strip_booted(rest);
             let Some(target) = tail.first().map(|s| s.as_str()) else {

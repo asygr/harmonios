@@ -1,6 +1,7 @@
 #include "internal.h"
 #include "probe_agent.h"
 #include <chrono>
+#include <unordered_set>
 #include "jsvm_bridge.h"
 #include "process_profile.h"
 #include "scene.h"
@@ -1123,6 +1124,289 @@ static bool HookAuxWindowPointInside(void *self, void *cmd, double x, double y, 
     return false;
 }
 
+using ReplaceObjectImp = void (*)(void *, void *, uint64_t, void *);
+ReplaceObjectImp gOrigArrayMReplaceObject = nullptr;
+
+void HookSharedTextArrayMReplaceObject(void *self, void *sel, uint64_t idx, void *obj)
+{
+    if (idx == 0x7fffffffffffffffULL) { // NSNotFound
+        static std::atomic<uint64_t> sHits {0};
+        const uint64_t n = sHits.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+                "SharedText __NSArrayM replaceObjectAtIndex:NSNotFound guarded (n=%{public}llu)",
+                static_cast<unsigned long long>(n));
+        }
+        return;
+    }
+    if (gOrigArrayMReplaceObject) {
+        gOrigArrayMReplaceObject(self, sel, idx, obj);
+    }
+}
+
+void InstallSharedTextArrayBoundsGuard(GuestSceneCalls &calls)
+{
+    if (!activeGuest || !activeGuest->sharedTextMode) return;
+    void *cls = calls.getClass("__NSArrayM");
+    if (!cls) return;
+    static uint64_t sLastPid = 0;
+    const uint64_t pid = CurrentSession().logicalPid;
+    if (pid == sLastPid) return;
+    void *orig = hm::probe::kits::SwizzleInstanceMethod(
+        calls, cls, "replaceObjectAtIndex:withObject:",
+        reinterpret_cast<void *>(&HookSharedTextArrayMReplaceObject));
+    if (orig) {
+        gOrigArrayMReplaceObject = reinterpret_cast<ReplaceObjectImp>(orig);
+        sLastPid = pid;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "Installed SharedText __NSArrayM NSNotFound guard on pid=%{public}llu",
+            static_cast<unsigned long long>(pid));
+    }
+}
+
+using PlaceholderSetInitImp = void *(*)(void *, void *, void *const *, uint64_t);
+std::atomic<PlaceholderSetInitImp> gOrigPlaceholderSetInit {nullptr};
+
+void *HookSharedTextPlaceholderSetInit(void *self, void *sel, void *const *objects, uint64_t count)
+{
+    const auto orig = gOrigPlaceholderSetInit.load(std::memory_order_acquire);
+    if (!orig) return nullptr;
+    if (objects && count > 0 && count <= 1024) {
+        bool hasNull = false;
+        for (uint64_t i = 0; i < count; ++i) {
+            if (!objects[i]) { hasNull = true; break; }
+        }
+        if (hasNull) {
+            void *filteredStack[64];
+            std::vector<void *> filteredHeap;
+            void **buf = filteredStack;
+            if (count > 64) {
+                filteredHeap.resize(count);
+                buf = filteredHeap.data();
+            }
+            uint64_t outCount = 0;
+            for (uint64_t i = 0; i < count; ++i) {
+                if (objects[i]) buf[outCount++] = objects[i];
+            }
+            static std::atomic<uint64_t> sHits {0};
+            const uint64_t n = sHits.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 5) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+                    "SharedText __NSPlaceholderSet nil object filtered (n=%{public}llu count=%{public}llu->%{public}llu)",
+                    static_cast<unsigned long long>(n),
+                    static_cast<unsigned long long>(count),
+                    static_cast<unsigned long long>(outCount));
+            }
+            SyncCurrentGuestX18();
+            return orig(self, sel, buf, outCount);
+        }
+    }
+    SyncCurrentGuestX18();
+    return orig(self, sel, objects, count);
+}
+
+void InstallSharedTextPlaceholderSetGuard(GuestSceneCalls &calls)
+{
+    if (!activeGuest || !activeGuest->sharedTextMode) return;
+    void *cls = calls.getClass("__NSPlaceholderSet");
+    if (!cls) return;
+    static uint64_t sLastPid = 0;
+    const uint64_t pid = CurrentSession().logicalPid;
+    if (pid == sLastPid) return;
+    void *orig = hm::probe::kits::SwizzleInstanceMethod(
+        calls, cls, "initWithObjects:count:",
+        reinterpret_cast<void *>(&HookSharedTextPlaceholderSetInit));
+    if (orig && orig != reinterpret_cast<void *>(&HookSharedTextPlaceholderSetInit)) {
+        gOrigPlaceholderSetInit.store(reinterpret_cast<PlaceholderSetInitImp>(orig), std::memory_order_release);
+    }
+    sLastPid = pid;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+        "Installed SharedText __NSPlaceholderSet nil guard on pid=%{public}llu",
+        static_cast<unsigned long long>(pid));
+}
+
+using ColorEffectLuminanceMapImp = void *(*)(void *, void *, void *, double);
+using ColorEffectSaturateImp = void *(*)(void *, void *, double);
+using ColorEffectObjcMsgSendPtrImp = void *(*)(void *, void *);
+ColorEffectLuminanceMapImp gOrigColorEffectLuminanceMap = nullptr;
+ColorEffectObjcMsgSendPtrImp gColorEffectMsgSendPtr = nullptr;
+ColorEffectSaturateImp gColorEffectSaturateMsgSend = nullptr;
+void *gColorEffectCgImageSel = nullptr;
+void *gColorEffectSaturateSel = nullptr;
+
+void *HookSharedTextColorEffectLuminanceMap(void *self, void *sel, void *image, double amount)
+{
+    void *cgImg = nullptr;
+    if (image && gColorEffectMsgSendPtr && gColorEffectCgImageSel) {
+        SyncCurrentGuestX18();
+        cgImg = gColorEffectMsgSendPtr(image, gColorEffectCgImageSel);
+    }
+    if (!image || !cgImg) {
+        static std::atomic<uint64_t> sHits {0};
+        const uint64_t n = sHits.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
+                "SharedText UIColorEffect colorEffectLuminanceMap non-CGImage guarded (n=%{public}llu image=%{public}p cgImg=%{public}p)",
+                static_cast<unsigned long long>(n), image, cgImg);
+        }
+        if (self && gColorEffectSaturateMsgSend && gColorEffectSaturateSel) {
+            SyncCurrentGuestX18();
+            return gColorEffectSaturateMsgSend(self, gColorEffectSaturateSel, 1.0);
+        }
+        return nullptr;
+    }
+    if (gOrigColorEffectLuminanceMap) {
+        SyncCurrentGuestX18();
+        return gOrigColorEffectLuminanceMap(self, sel, image, amount);
+    }
+    return nullptr;
+}
+
+void InstallSharedTextColorEffectGuard(GuestSceneCalls &calls)
+{
+    if (!activeGuest || !activeGuest->sharedTextMode) return;
+    void *cls = calls.getClass("UIColorEffect");
+    if (!cls) return;
+    static uint64_t sLastPid = 0;
+    const uint64_t pid = CurrentSession().logicalPid;
+    if (pid == sLastPid) return;
+    void *msgSend = reinterpret_cast<void *>(GuestObjcRuntimeSymbol("_objc_msgSend"));
+    void *cgSel = calls.selector("CGImage");
+    void *satSel = calls.selector("colorEffectSaturate:");
+    if (!msgSend || !cgSel || !satSel) return;
+    void *orig = hm::probe::kits::SwizzleClassMethod(
+        calls, cls, "colorEffectLuminanceMap:blendingAmount:",
+        reinterpret_cast<void *>(&HookSharedTextColorEffectLuminanceMap));
+    if (orig) {
+        gOrigColorEffectLuminanceMap = reinterpret_cast<ColorEffectLuminanceMapImp>(orig);
+        gColorEffectMsgSendPtr = reinterpret_cast<ColorEffectObjcMsgSendPtrImp>(msgSend);
+        gColorEffectSaturateMsgSend = reinterpret_cast<ColorEffectSaturateImp>(msgSend);
+        gColorEffectCgImageSel = cgSel;
+        gColorEffectSaturateSel = satSel;
+        sLastPid = pid;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "Installed SharedText UIColorEffect LuminanceMap guard on pid=%{public}llu",
+            static_cast<unsigned long long>(pid));
+    }
+}
+
+using BundleForClassImp = void *(*)(void *, void *, void *);
+using DyldImagePathContainingAddrFn = const char *(*)(const void *);
+using ObjcGetClassRawFn = void *(*)(const char *);
+using ObjcMsgSend1PtrImp = void *(*)(void *, void *, const void *);
+std::atomic<BundleForClassImp> gOrigBundleForClass {nullptr};
+std::atomic<DyldImagePathContainingAddrFn> gDyldImgPathFn {nullptr};
+std::atomic<ObjcGetClassRawFn> gBundleObjcGetClassFn {nullptr};
+std::atomic<ObjcMsgSend1PtrImp> gBundleMsgSend1 {nullptr};
+std::atomic<void *> gBundleNsStringUtf8Sel {nullptr};
+std::atomic<void *> gBundleWithPathSel {nullptr};
+
+static bool ExtractBundleDirectoryFromImagePath(const char *imgPath, char *outBuf, size_t outCap)
+{
+    if (!imgPath || imgPath[0] != '/' || outCap < 2) return false;
+    static const char *kBundleSuffixes[] = {".framework/", ".bundle/", ".appex/", ".app/", ".xctest/"};
+    const char *cut = nullptr;
+    for (const char *suf : kBundleSuffixes) {
+        if (const char *p = std::strstr(imgPath, suf)) {
+            const char *end = p + std::strlen(suf) - 1; // exclude trailing '/'
+            if (!cut || end < cut) cut = end;
+        }
+    }
+    if (!cut) {
+        cut = std::strrchr(imgPath, '/');
+        if (!cut || cut == imgPath) return false;
+    }
+    const size_t len = static_cast<size_t>(cut - imgPath);
+    if (len == 0 || len >= outCap) return false;
+    std::memcpy(outBuf, imgPath, len);
+    outBuf[len] = '\0';
+    return true;
+}
+
+void *HookSharedTextBundleForClass(void *self, void *sel, void *cls)
+{
+    const auto orig = gOrigBundleForClass.load(std::memory_order_acquire);
+    if (cls && activeGuest && activeGuest->sharedTextMode) {
+        const uint64_t clsAddr = reinterpret_cast<uintptr_t>(cls);
+        const uint64_t nomAddr = hm_shared_text_compact_to_nominal_ptr(clsAddr, activeGuest);
+        if (nomAddr != clsAddr) {
+            const auto imgPathFn = gDyldImgPathFn.load(std::memory_order_acquire);
+            const auto getClsFn = gBundleObjcGetClassFn.load(std::memory_order_acquire);
+            const auto msgSend1 = gBundleMsgSend1.load(std::memory_order_acquire);
+            void *utf8Sel = gBundleNsStringUtf8Sel.load(std::memory_order_acquire);
+            void *withPathSel = gBundleWithPathSel.load(std::memory_order_acquire);
+            if (imgPathFn && getClsFn && msgSend1 && utf8Sel && withPathSel) {
+                SyncCurrentGuestX18();
+                const char *imgPath = imgPathFn(reinterpret_cast<const void *>(nomAddr));
+                char dirBuf[512];
+                if (ExtractBundleDirectoryFromImagePath(imgPath, dirBuf, sizeof(dirBuf))) {
+                    void *nsStrCls = getClsFn("NSString");
+                    if (nsStrCls) {
+                        SyncCurrentGuestX18();
+                        void *nsPath = msgSend1(nsStrCls, utf8Sel, dirBuf);
+                        if (nsPath) {
+                            SyncCurrentGuestX18();
+                            void *bundle = msgSend1(self, withPathSel, nsPath);
+                            if (bundle) {
+                                static std::atomic<uint64_t> sHits {0};
+                                const uint64_t n = sHits.fetch_add(1, std::memory_order_relaxed) + 1;
+                                if (n <= 8) {
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                                        "SharedText NSBundle bundleForClass resolved (n=%{public}llu dir=%{public}s)",
+                                        static_cast<unsigned long long>(n), dirBuf);
+                                }
+                                return bundle;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (orig) {
+        SyncCurrentGuestX18();
+        return orig(self, sel, cls);
+    }
+    return nullptr;
+}
+
+void InstallSharedTextBundleForClassGuard(GuestSceneCalls &calls)
+{
+    if (!activeGuest || !activeGuest->sharedTextMode) return;
+    const uint64_t pid = CurrentSession().logicalPid;
+    static std::mutex sMu;
+    static std::unordered_set<uint64_t> sInstalledPids;
+    {
+        std::lock_guard<std::mutex> lock(sMu);
+        if (!sInstalledPids.insert(pid).second) return;
+    }
+    void *cls = calls.getClass("NSBundle");
+    if (!cls) return;
+    const auto imgPathFn = reinterpret_cast<DyldImagePathContainingAddrFn>(
+        GuestObjcRuntimeSymbol("_dyld_image_path_containing_address"));
+    const auto getClsFn = reinterpret_cast<ObjcGetClassRawFn>(
+        GuestObjcRuntimeSymbol("_objc_getClass"));
+    const auto msgSend1 = reinterpret_cast<ObjcMsgSend1PtrImp>(
+        GuestObjcRuntimeSymbol("_objc_msgSend"));
+    void *utf8Sel = calls.selector("stringWithUTF8String:");
+    void *withPathSel = calls.selector("bundleWithPath:");
+    if (!imgPathFn || !getClsFn || !msgSend1 || !utf8Sel || !withPathSel) return;
+    void *orig = hm::probe::kits::SwizzleClassMethod(
+        calls, cls, "bundleForClass:",
+        reinterpret_cast<void *>(&HookSharedTextBundleForClass));
+    if (orig && orig != reinterpret_cast<void *>(&HookSharedTextBundleForClass)) {
+        gOrigBundleForClass.store(reinterpret_cast<BundleForClassImp>(orig), std::memory_order_release);
+    }
+    gDyldImgPathFn.store(imgPathFn, std::memory_order_release);
+    gBundleObjcGetClassFn.store(getClsFn, std::memory_order_release);
+    gBundleMsgSend1.store(msgSend1, std::memory_order_release);
+    gBundleNsStringUtf8Sel.store(utf8Sel, std::memory_order_release);
+    gBundleWithPathSel.store(withPathSel, std::memory_order_release);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+        "Installed SharedText NSBundle bundleForClass guard on pid=%{public}llu",
+        static_cast<unsigned long long>(pid));
+}
+
 void InstallAuxiliaryContentWindowTouchGuard(GuestSceneCalls &calls)
 {
     void *cls = calls.getClass("SBWindowSceneAuxiliaryContentWindow");
@@ -1301,6 +1585,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 }
                 GuestSceneCalls ccCalls;
                 CacheGuestStubSelectors(ccCalls);
+                InstallSharedTextBundleForClassGuard(ccCalls);
                 if (!profile.has(hm::probe::kProfBackboard)) {
                     const int ciSwizzled = InstallCoreImageSoftwareGuard(ccCalls);
                     if (ciSwizzled > 0) {
@@ -1405,6 +1690,9 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 }
                 if (guestExe.find("/SpringBoard") != std::string::npos) {
                     InstallExceptionObserver();
+                    InstallSharedTextArrayBoundsGuard(ccCalls);
+                    InstallSharedTextPlaceholderSetGuard(ccCalls);
+                    InstallSharedTextColorEffectGuard(ccCalls);
                     InstallSystemApertureDiag(ccCalls);
                     InstallAperturePreferenceGuard(ccCalls);
                     InstallSecureIndicatorLayerGuard(ccCalls);

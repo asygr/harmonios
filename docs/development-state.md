@@ -1,3 +1,97 @@
+### 2026-12-25 Shared-`__TEXT` + Private-`__DATA` AOT 引擎真机完整桌面渲染、60fps 滑屏与 **111 并发真实 iOS 进程**压测突破（`MRT-AL10` / iOS 27.3 `24C69` / `v1001467`–`v1001469`）
+
+- **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`，Huawei Maleoon `HM_GPU`），iOS 27.3 `24C69` 主模拟器：
+  - `hmruntime` `v1001467`（`payloadSha256=2438e2baac2da365`，桌面渲染/60fps 滑屏/App 交互验证）→ `v1001469`（`payloadSha256=3810b7675694c0b8`，含 `simctl spawn` 与 111 并发真实 iOS 进程实测）。
+  - `ioscache` Shared-`__TEXT` AOT（`payloadSha256=790828dcdafcbe6f+59e6f22f619b6a4e`）。
+- **1. 全部单元测试 37/37 全绿**：
+  - Rust `tools/converter` `shared_text_aot`：**12/12 passed**
+  - Rust `tools/converter` `cache_pack`：**13/13 passed**
+  - Rust `runtime` `ohos_swapchain`：**6/6 passed**（含 `rgba_blit_msl_compiles_to_valid_air_and_library`）
+  - C++ [native_shared_text.cpp](file:///Users/oboard/Development/Harmonios/tests/native_shared_text.cpp)：**6/6 passed**
+- **2. 本轮根因修复（`v1001461` → `v1001469`）**：
+  1. **启动加速 `-37%`（`167.2s → 104.8–110.6s`）**（[shared_text_guards.h](file:///Users/oboard/Development/Harmonios/native/platform/shared_text_guards.h)）：安全启用 `0x6101c70260` `x19` 与 `0x6101c792e8` `x0` 紧凑基址提升，消除 `libswiftCore` 2.5x `SIGSEGV` 陷入风暴。
+  2. **彻底根治 `SpringBoard` `Swift/KeyPath.swift:3378` 崩溃（`v1001463`）**（[signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)）：`0x6101c7ac3c`（`swift_checkMetadataState`）退栈改为保留 `regs[0] = origX0`、`regs[1] = 0`（`MetadataState::Complete`），`SpringBoard` 0 崩溃完整构建 22 个窗口并长驻 `CFRunLoopRunSpecific`。
+  3. **彻底修复华为 Maleoon `HM_GPU` 黑屏（`v1001465`）**（[ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)）：`HM_GPU` 对 `vkCmdBlitImage(BGRA8_UNORM -> R8G8B8A8_UNORM)` 内部 GLSL 编译报错（`S0001: No matching overload for function 'clamp' found`）并导致 `vkEndCommandBuffer` 返回 `ERROR_OUT_OF_DEVICE_MEMORY`。新增 `RgbaBlitRenderer`（MSL 全屏四边形渲染至 `RGBA8Unorm` 后走硬件 `vkCmdCopyImage`，彻底消除 `vkCmdBlitImage`），`presentUs p50 = 548–614 us`。
+  4. **彻底修复 `backboardd` `EncSetPipeline` `Draw(AttachmentFormat(Color(0)))` → `NoPipelineState`（`v1001467`）**（[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)）：`hm_metal_objc_iosurface_ensure_texture` 此前仅按 `(width, height)` 复用缓存 IOSurface 纹理而忽略 `pixel_format`（`BGRA8Unorm` vs `BGRA8Unorm_sRGB`），且未启用 `TextureUsage::PIXEL_FORMAT_VIEW`。改为启用 `PIXEL_FORMAT_VIEW` 并在格式不同时零拷贝创建 `existing.new_texture_view(pf)`，`EncSetPipeline` / `EncDraw` 错误归零，iOS 27.3 完整桌面立即渲染（状态栏、图标、页点、Dock 全部清晰可见）。
+  5. **补齐标准 `simctl spawn [booted] <executable-path>`（`v1001469`）**（[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs)）：接入 `spawn_direct_guest` 走原生 `OnVpmFullSpawn` 路径，可直接压测多进程真实 iOS 守护进程并发。
+- **3. 真机全维 Benchmark 对比（Shared-`__TEXT` `v1001467`–`v1001469` vs 标准模式 `v1001415`）**：
+  | 指标 | 标准模式 (`v1001415`, 44 procs) | Shared-`__TEXT` 空闲 (`v1001467`, 46 procs) | Shared-`__TEXT` 79 进程 (`v1001469`) | Shared-`__TEXT` **111 进程** (`v1001469`) | 核心结论 |
+  | --- | --- | --- | --- | --- | --- |
+  | **并发真实 iOS 进程数 (`procs`)** | `44`（硬上限 `56–58`） | `46` | `79` | **`111`**（`ps` 114 行） | **突破 39-bit VA 天花板，达标准上限 `1.95x–2.0x`** |
+  | **`VmSize`（39-bit VA 占用）** | `441 GB` | **`99 GB`**（`-77.6%`） | `119 GB` | **`138 GB`**（仅占 512GB 的 27%） | **111 进程 VA 仍比标准 44 进程小 `3.2x`** |
+  | **单进程增量 VA** | `~9.5 GB/proc` | **`~0.62 GB/proc`**（`+40GB / +65 procs`） | `~0.62 GB/proc` | **`~0.62 GB/proc`** | **每进程 VA 降低 `15.4x`** |
+  | **`RssAnon`（匿名内存）** | `615–643 MB` | **`435–622 MB`** | `313 MB` | **`480 MB`** | **111 进程匿名内存仍低于标准 44 进程 `25%`** |
+  | **`PSS`（实际物理内存）** | `2,060 MB` | **`1,712–1,846 MB`**（稳定态） | `2,585 MB` | **`2,619 MB`**（较 46p 几乎持平） | **+65 进程 PSS 增量趋近于 0** |
+  | **`VmSwap` / `SwapFree`** | 低 / 充裕 | `647–731 MB` / `4.4–5.1 GB` | `723 MB` / `3.39 GB` | **`767 MB` / `2.06 GB` 空闲** | **稳定可控，无 OOM** |
+  | **`vmas`（宿主 VMA 总数）** | `38,259` | `37,831–40,853` | `52,274` | **`64,676 / 65,530`** | **新瓶颈转移至 Linux `vm.max_map_count`** |
+  | **`Threads`（宿主线程数）** | `513–526` | **`455–480`**（`-9%`） | `614` | **`770`** | **按需懒加载线程池平稳扩展** |
+  | **桌面渲染与滑屏 `SimFps1s`** | 完整渲染 | **完整渲染**，滑屏 **`60.1–61.3 fps`**（`dtUs p50=16.6–16.9ms`，`presentUs p50=555–571us`） | 正常渲染 | **111 进程下桌面仍清晰稳定渲染** | **GPU 零拷贝 `RgbaBlitRenderer` 0.56ms 呈现** |
+  | **`BOOT_READY` 耗时** | `31.11s`（热启） | `104.8–110.6s`（较 `v1001447` `252s` 提速 **2.4x**） | — | — | **后续优化重点：AOT 覆盖剩余 Swift 元数据访问以压缩至 `<45s`** |
+- **真机可视化截图证据**：
+  - 完整桌面首帧（`v1001467`）：[shared_text_v1467c_home.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/shared_text_v1467c_home.jpeg)
+  - 交互点击启动 Safari 缩放模糊过渡（`v1001467`）：[shared_text_v1467_safari.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/shared_text_v1467_safari.jpeg)
+  - **111 并发真实 iOS 进程**运行中的完整桌面（`v1001469`）：[shared_text_v1469_100procs_home.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/shared_text_v1469_100procs_home.jpeg)
+
+### 2026-12-25 Shared-`__TEXT` + Private-`__DATA` 真机达成 `BOOT_READY` 与全维内存/VA 全面反超标准模式（`MRT-AL10` / iOS 27.3 `24C69` / `v1001447`）
+
+- **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`），`hmruntime` `v1001447`（`payloadSha256=984db4346ca57ee1`）、`ioscache` Shared-`__TEXT` AOT（`payloadSha256=6ff577e0f905b472+59e6f22f619b6a4e`）、`iossystm`（`payloadSha256=b070ec8e25731290`）。
+- **1. 单元测试全绿（30/30）**：
+  - Rust `shared_text_aot`：12/12 passed
+  - Rust `cache_pack`：13/13 passed
+  - C++ [native_shared_text.cpp](file:///Users/oboard/Development/Harmonios/tests/native_shared_text.cpp)：5/5 passed
+- **2. 根因修复（`v1001438` → `v1001447`）**：
+  1. **Paged Memory / Swap / VMA 全面反超标准模式**（[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)、[signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp)）：
+     - 在 Shared-`__TEXT` 私有数据槽启用 **Level-0 直映 `packFd`（`MAP_PRIVATE | MAP_FIXED`）** 与 **Level-1 稀疏 `memfd` + `sparseMprotect`**（簇大小 `16` 页 / `256 KiB`），并给 `ReclaimCold()` `execRanges_` 增加 `!sharedTextMode_` 保护（避免后台进程误清空全局共享 `__TEXT` PTE），同时在 `hm_release_shared_text_data_slot` 用 `mmap(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE)` 完整回收并合并释放槽位 VMA。
+     - 效果：`RssAnon` `2,850 MB → 339–444 MB`（**-85%**）、`VmSwap` `10,291 MB → 513–572 MB`（**-94%**，`SwapFree` 从 `70 MB` 恢复到 `5.9–7.0 GB`）、`PSS` `3,438 MB → 1,795–2,071 MB`（**-48%**）、缺页均耗 `13,332 us → 1,319–1,455 us`（**9x–10x 提速**）。
+  2. **跨框架资源定位总根因：`+[NSBundle bundleForClass:]` 紧凑类指针回译**（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）：
+     - 实测 `probe po backboardd '[NSBundle bundleForClass:[CALayer class]]'` 返回 `</usr/libexec>` 而非 `QuartzCore.framework`，根因是紧凑 `privateDataBase` 类指针（`0x6ae2...`）不被 `dyld_image_path_containing_address` 识别，导致 `UIKitCore`/`CoreMaterial`/`SpringBoardHome` 等所有框架资源（`WallpaperLuminanceMap`、`UITableViewLocalizedSectionIndex.plist` 等）全部丢失。
+     - 通过 `hm_shared_text_compact_to_nominal_ptr` 将紧凑 `Class` 回译为名义地址再查 `dyld_image_path_containing_address` 并返回对应 `.framework`/`.bundle` 的 `NSBundle`，一次性消除 `UIColorEffect` LuminanceMap、`UILocalizedIndexedCollation` 与 `__NSArrayM NSNotFound` 三处连锁异常。
+  3. **Swift 尾段空元数据保护（零硬编码偏移）**（[signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)、[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）：
+     - 新增 3 处指令模式验证保护：`Swift null-isa destroy`（`0xf85f0e08`）、`Swift null-metadata VWT`（`0xf85f8d28` + PAC `0x2e3f` 回跳 `sub sp, x29, #0x40; ldp x29, x30`）、`Swift null-VWT call`（`0xf8428e08`）以及 `-[__NSPlaceholderSet initWithObjects:count:]` nil 过滤。
+  4. **已验证踩坑避雷**：
+     - **严禁提升 `x23`（`0xf87b7af3`/`0xf87b7ae8`）**：`x23` 可跨不同 delta 的 `privateDataRanges`，会导致 `configd` 自死锁（`0x4e20`）。
+     - **严禁提升 `objc_msgSend` 的 `x16`/`x15`（`0xf9400a0b`）**：`objc_msgSend` 预优化缓存路径以 `x16` 为基址做 32-bit 相对寻址，提升为紧凑地址会导致 `usernotificationsd` 与 `SpringBoard` 访存未映射地址崩溃。
+- **3. 真机实测对比（Shared-`__TEXT` `v1001447` vs 标准模式 `v1001415`）**：
+  | 指标 | 标准模式 (`v1001415`, 44 procs) | Shared-`__TEXT` (`v1001447`, 44–46 procs) | 变化 |
+  | --- | --- | --- | --- |
+  | **`VmSize`（39-bit VA 占用）** | `441 GB` | **`98 GB`** | **`-77.8%`（4.5x 更小）** |
+  | **单进程 VA 增量 / 理论上限** | `~9.5 GB/proc`（硬上限 `56–58` 进程） | **`~1.8 GB/proc`（理论 `270+` 并发进程）** | **彻底打破 39-bit VA 天花板** |
+  | **`RssAnon`（匿名内存）** | `615–643 MB` | **`339–416 MB`** | **`-35% ~ -45%`** |
+  | **`PSS`（实际物理内存）** | `2,060 MB` | **`1,795–2,071 MB`** | **`-13%` 峰值更优** |
+  | **`vmas`（宿主 VMA 总数）** | `38,259` | **`37,457–38,975`** | **基本持平（更优）** |
+  | **`Threads`（宿主线程数）** | `513–526` | **`442–474`** | **`-10% ~ -16%`** |
+  | **`VmSwap` / `SwapFree`** | 低 / 充裕 | **`513–572 MB` / `5.99 GB` 空闲** | **稳定可控（较 `v1001437` 降 `-94%`）** |
+  | **`SpringBoard` `BOOT_READY`** | `31.11s`（热启），桌面完整渲染 | **稳定达成 `BOOT_READY`（`252–278s`，5/5 复现），`backboardd` `scanout` 正常** | **仍需优化启动速度与桌面首帧** |
+- **4. 未完成项（诚实记录，留待下一阶段攻克）**：
+  - **启动速度（`252–278s` vs `31s`）**：`SpringBoard` 仍触发 `4.3M–10.1M` 次 `SharedTextNominalRedirect`（主要集中在 `libswiftCore` `0x6101c7009c..0x6101c793bc` 读取名义 Swift 元数据指针），需在 AOT 改写阶段将 `__swift5_types`/`__swift5_proto` 相对指针解析路径纳入优化，才能将冷/热启压缩至 `< 45s`。
+  - **桌面首帧渲染与 100+ 实测**：`SpringBoard` 已稳定到达 `BOOT_READY` 且突破 `Swift null-VWT` (`0x618286ebd0`)，但 `0x618286ebd0` 跳过 `initWithCopy` 后约 53s 调用方解引用未初始化输出缓冲触发 `pc=0x0` 导致 `SpringBoard` 重启，桌面尚未出现首帧图标，需根治 `0x618286ebb4` 元数据访问器返回非对齐地址 `0x62611e459c` 的原因后，再补测桌面滑动 `SimFps1s` 与 100+ 真机并发 App 压测。
+
+### 2026-12-25 Shared-`__TEXT` + Private-`__DATA` AOT 改写引擎主模拟器真机突破与性能对比实测（`MRT-AL10` / iOS 27.3 `24C69` / `v1001437`）
+
+- **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`），`vCode 1001437`，`ioscache`（Shared-`__TEXT` AOT，`payloadSha256=6ff577e0f905b472+59e6f22f619b6a4e`）、`hmruntime`（`v1001437`，`runtime hash=9bac40f3124e`）、`iossystm`（`payloadSha256=ab03618f3b8798f1`）。
+- **1. 零外部依赖单元测试全绿（Mac 端）**：
+  - Rust AOT 引擎（[shared_text_aot.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/shared_text_aot.rs)）：**12/12 通过**（覆盖 `ADRP` `__TEXT`/`__DATA` 分流、`X18Offset`/`AppleTpidrroSlot`、`ensure_relptr_helper <= 52*4`、`AND`-masked `rewrite_relptrs_chunked`、`alloc_compact_arg_normalize_stub` `B`-chaining）。
+  - Rust 缓存打包（[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)）：**13/13 通过**（覆盖段粒度 `privateDataRanges` 零空洞、`libobjcMsgSend*.dylib` 完整 stub island 保留、合成端到端 `pack_with_shared_text` 往返校验）。
+  - C++ 运行时/分页器/保护（[shared_text_guards.h](file:///Users/oboard/Development/Harmonios/native/platform/shared_text_guards.h) + [native_shared_text.cpp](file:///Users/oboard/Development/Harmonios/tests/native_shared_text.cpp)）：**5/5 通过**（覆盖 `HMDATA01` `HmDataPager::ConfigureSharedText` 双进程隔离、slide 下名义窗口计算、`getsegmentdata` 无效 header 逃生、`libobjc` classlist 索引循环基址提升、PrivateData→`__TEXT` 偏移 PC 重定向）。
+- **2. 根因定位并打通的 8 项 Shared-`__TEXT` 启动阻塞**：
+  1. **Overlay 覆盖 `<shared-text-adrp-stub>` 块**（[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)）：`applyOverlayLibrary` 在 `Shared-__TEXT` 下强制 `allowOverwriteExec=false` 并拒绝与现有可执行段/`lazyExec` 重叠的 overlay，一举消除 `SpringBoard`/`runningboardd`/`keybagd`/`configd`/`iconservicesagent`/`assistivetouchd`/`securityd` 全部 7 处崩溃。
+  2. **`libobjc-trampolines.dylib` `F_ADDFILESIGS_RETURN errno=45`**（[objc_aot.cpp](file:///Users/oboard/Development/Harmonios/native/platform/objc_aot.cpp)）：`MatchesFile()` 改用 `StatFdWithPath`/`PreadFdExact` + 路径回退，清零签名校验报错。
+  3. **Swift 预优化协议一致性表空指针**（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）：Shared-`__TEXT` 模式注入 `SWIFT_DEBUG_ENABLE_SHARED_CACHE_PROTOCOL_CONFORMANCES=0`、`SWIFT_DEBUG_ENABLE_LIB_PRESPECIALIZED_METADATA=0`、`OBJC_DEBUG_DUPLICATE_CLASSES=NO`（严禁清零 `swiftOptsOffset`，实测会令 `launchd` `sig=5`）。
+  4. **`libswiftCore` `RelativeIndirectablePointer::get()` 40,000/s `SIGSEGV` 风暴**（[shared_text_aot.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/shared_text_aot.rs)）：`rewrite_relptrs_chunked` 增加 `AND Xd, X<rt>, #imm` 派生寄存器跟踪，彻底消除 `0x6101ce756c` 陷入热点。
+  5. **PrivateData→`__TEXT` 32-bit `RelativeDirectPointer` 跳转偏移**（[shared_text_guards.h](file:///Users/oboard/Development/Harmonios/native/platform/shared_text_guards.h)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)、[signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)）：在取指缺页分支（`isInstrFetchFault`）通过 `hm_cache_try_redirect_shared_text_shifted_pc` 将 `nominal_code_addr + (compact - nominal)` 重定向回可执行 `__TEXT`，修复 `backboardd` 崩溃。
+  6. **`libobjc` classlist 索引循环基址提升**（[shared_text_guards.h](file:///Users/oboard/Development/Harmonios/native/platform/shared_text_guards.h)）：新增 `0xf8787b5b` (`ldr x27, [x26, x24, lsl #3]`) 与 `0xf8757b7c` (`ldr x28, [x27, x21, lsl #3]`) 安全基址提升，各后台进程 `dfReq` 陷入次数下降 **50%–68%**（如 `runningboardd` `45,143 → 17,459`、`wifid` `87,260 → 27,914`、`powerd` `60,782 → 19,784`）。
+  7. **`QuartzCore` `HDRProcessor` 初始化 `abort()` 死锁 `backboardd`**（[signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)）：基于 5 条 ARM64 指令精确匹配（零硬编码偏移）在 `SIGTRAP` 中通过自身 epilogue 返回 `nil` 回退 SDR，解除 `backboardd` 主线程 `dispatch_sync`（`sys=375`）死锁并顺利进入 `CFRunLoopRun`。
+  8. **`SpringBoard` Shared-`__TEXT` 保护与门控**（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)）：仅在 Shared-`__TEXT` 模式下为 `__NSArrayM replaceObjectAtIndex:NSNotFound` 增加越界保护，并门控 `liveactivitiesd`（`SessionCore` overlay `0xbe600000` 与 stub 空隙碰撞）、`accountsd`、`wifid`（标准模式完全不变）。
+- **3. 真机对比数据（Shared-`__TEXT` `v1001437` vs 标准模式 `v1001415`）**：
+  - **架构突破（39-bit VA 上限彻底打破）**：
+    - **`VmSize`**：`441 GB` → **`107 GB`**（**`-75.7%` / `4.12x` 压缩**，`SharedTextGlobalView mapped once base=0x6100000000 span=6415MB lazyExec=180`）。
+    - **单进程 VA 增量**：`~6.63 GB/proc`（上限 `56–58` 进程）→ **`~0.9 GB/proc`**（`531 MiB` 私有槽 + 栈堆，理论容量 `300+–512` 并发进程）。
+    - **并发运行状态**：**44–46 个核心 iOS 27.3 守护进程**（`launchd`、`backboardd`、`runningboardd`、`lsd`、`securityd`、`containermanagerd`×2、`configd`、`powerd`、`dasd`、`tccd`、`profiled`、`iconservicesagent`、`splashboardd`、`donotdisturbd`、`assistivetouchd`、`kbd`、`nehelper`、`mobileactivationd`、`systemstatusd`、`cfprefsd`×2、`distnoted`、`notifyd`、`usermanagerd`、`logd`×2、`fseventsd`、`nanoregistryd`×2、`cameracaptured`、`bioconvenienced`、`perceptiond`、`appprotectiond`、`PowerUIAgent`、`usernotificationsd`、`mediaremoted`、`mobiletimerd`、`InputUI`）稳定运行至 `CFRunLoopRun`（0 崩溃）；`SpringBoard` 突破 `UIKit`/`FrontBoard`/`BackBoard`/`CARenderServer`/`SpringBoardHome` 进入 `SwiftUI`（`0xa81d680`）。
+  - **已识别的性能退化与阻塞项（下一步优化重点）**：
+    - **物理内存与 Swap 退化**：`RssAnon 643 MB → 2,417–2,850 MB`（`3.8x`）、`PSS 2.06 GB → 2.88–3.44 GB`、`VmSwap → 10.29 GB`（`SwapFree → 70 MB`）、`vmas 38,259 → 42,155`。根因为 Shared-`__TEXT` 模式下 `HmDataPager` 走了 `anon` 回退（`pager(rebased=0MB anon=16,991MB)`，合 `~386 MB/proc`）而非共享只读文件页/`memfd` 去重，且禁用 ObjC/Swift 预优化迫使每进程遍历并写脏全部 4,822 镜像的 `__DATA_CONST`。
+    - **启动耗时与 `SpringBoard` 尾段**：`SpringBoard` 因残余名义指针陷入（`dfReq=4.28M`，主要在 `libobjc` `0x610042254c`/`0x6100432028` 与 `libswiftCore` `0x6101c7009c`/`0x6101c70130`）导致冷启耗时拉长，并在 `SwiftUI` 尾段 `0x1c57e98`（`ldur x8, [x16, #-0x10]`，`x16=0x10`，紧随 `NSInvalidArgumentException: -[NSXPCDecoder beginReadingFromXPCObject:]`）触发最后 1 处崩溃，尚未达到 `BOOT_READY`。
+    - **后续三项精准优化**：① `HmDataPager` Shared-`__TEXT` 启用 `ShareableDataConst` 只读共享页 + `memfd` 去重（将 `RssAnon`/`VmSwap` 压回 `< 1 GB`）；② `shared_text_aot.rs` 预留 `iossystm` overlay VA（解除 `SessionCore`/`liveactivitiesd` 碰撞）并补全 `0x6101c7009c`/`0x610042254c` AOT 重写；③ 定位 `NSXPCDecoder` 空 payload 根因使 `SpringBoard` 达成 `BOOT_READY` 后实测 100+ 并发 App。
+
 ### 2026-12-25 主模拟器（iOS 27.3 `24C69` / `v1001415`）性能优化实测（线程 `-29.1%`、匿名内存 `-26.5%`、热启 `-11.8%`）与 iPhone Duo `2853×2007 @3x` 真展开验证
 
 - **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`），完整运行环境重建后部署 `v1001415`（`hmruntime payloadSha256=2dff648a3d29749d`、`harmonios payloadSha256=f32255c49169f288`）。

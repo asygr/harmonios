@@ -1719,11 +1719,21 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
         let pf = PixelFormat::try_from(raw_fmt).unwrap_or(PixelFormat::BGRA8Unorm);
 
         // Fast path: reuse the existing shared VkImage-backed Texture if already registered.
+        // If a caller wraps the same IOSurface with a different compatible pixelFormat
+        // (e.g. BGRA8Unorm vs BGRA8Unorm_sRGB between BKDisplayRenderOverlay and QuartzCore),
+        // create a zero-copy texture view so render pipeline color attachment formats match.
         if let Some(existing) = lookup_iosurface_texture(surface_id) {
             if existing.width() == width && existing.height() == height {
-                let h = owned_handle(existing.clone());
-                maybe_sync_cpu_iosurface_to_texture(surface_id, &existing, h);
-                return Ok(h);
+                if existing.pixel_format() == pf {
+                    let h = owned_handle(existing.clone());
+                    maybe_sync_cpu_iosurface_to_texture(surface_id, &existing, h);
+                    return Ok(h);
+                }
+                if let Ok(view) = existing.new_texture_view(pf) {
+                    let h = owned_handle(view.clone());
+                    maybe_sync_cpu_iosurface_to_texture(surface_id, &existing, h);
+                    return Ok(h);
+                }
             }
         }
 
@@ -1746,7 +1756,10 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
         descriptor.usage = if is_compressed {
             parsed_usage | TextureUsage::SHADER_READ
         } else {
-            parsed_usage | TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ
+            parsed_usage
+                | TextureUsage::RENDER_TARGET
+                | TextureUsage::SHADER_READ
+                | TextureUsage::PIXEL_FORMAT_VIEW
         };
         // Respect MTLStorageModePrivate (2) for pure GPU render-target IOSurfaces
         // (AFBC-ready, zero CPU overhead), and keep MTLStorageModeShared (0) — or
@@ -1773,7 +1786,12 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
             .filter(|t| t.width() == width && t.height() == height)
             .cloned()
         {
-            return Ok(owned_handle(existing));
+            if existing.pixel_format() == pf {
+                return Ok(owned_handle(existing));
+            }
+            if let Ok(view) = existing.new_texture_view(pf) {
+                return Ok(owned_handle(view));
+            }
         }
         let texture = dev.new_texture(&descriptor).map_err(|e| e.to_string())?;
         let raw_vk_image = unsafe { texture.vk_image() }
@@ -1789,7 +1807,12 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
                 .filter(|t| t.width() == width && t.height() == height)
                 .cloned()
             {
-                return Ok(owned_handle(winner));
+                if winner.pixel_format() == pf {
+                    return Ok(owned_handle(winner));
+                }
+                if let Ok(view) = winner.new_texture_view(pf) {
+                    return Ok(owned_handle(view));
+                }
             }
             let old = map.insert(surface_id, texture.clone());
             // Use the raw VkImage as canonical identifier; `IOSURFACE_TEXTURES` owns the Texture lifetime.

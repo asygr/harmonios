@@ -643,6 +643,22 @@ std::string hm_acquire_shared_text_global_view(const void *anchor,
     view->originalEntry = original;
     view->originalBase = info.dli_fbase;
 
+    // Strip PROT_EXEC from the unused dlopen-loaded originalCache ELF segments
+    // so any downward-shifted guest branch landing inside originalCache traps
+    // deterministically into SharedText shifted-PC redirection instead of
+    // executing stale originalCache code.
+    if (info.dli_fbase && info.dli_fbase != view->base) {
+        for (const auto &segment : segments) {
+            if (segment.p_type != PT_LOAD || !(segment.p_flags & PF_X) || segment.p_memsz == 0) continue;
+            const auto start = down(segment.p_vaddr);
+            const auto memoryEnd = up(segment.p_vaddr + segment.p_memsz);
+            if (memoryEnd > start) {
+                (void)mprotect(static_cast<char *>(info.dli_fbase) + start,
+                    memoryEnd - start, PROT_READ);
+            }
+        }
+    }
+
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
         "SharedTextGlobalView mapped once base=%{public}p span=%{public}zuMB lazyExec=%{public}zu",
         view->base, view->size >> 20, view->lazyExecSegments.size());
@@ -910,10 +926,13 @@ void hm_release_shared_text_data_slot(HmSharedTextDataSlot &slot) noexcept {
     std::lock_guard<std::mutex> lock(a.mutex);
     const auto idx = static_cast<size_t>(slot.slotId);
     if (idx < a.slots.size() && a.slots[idx].inUse) {
-        // Restore RW protection (in case DataPager parked/froze pages) and reclaim
-        // physical pages while keeping the VA reservation intact (0 VMA churn).
-        (void)mprotect(a.slots[idx].addr, a.slots[idx].stride, PROT_READ | PROT_WRITE);
-        (void)madvise(a.slots[idx].addr, a.slots[idx].stride, MADV_DONTNEED);
+        // Reclaim all file/memfd/anon sub-VMAs and coalesce the slot back into
+        // a single fresh RW anonymous reservation (0 physical pages, 1 VMA).
+        if (mmap(a.slots[idx].addr, a.slots[idx].stride, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+            (void)mprotect(a.slots[idx].addr, a.slots[idx].stride, PROT_READ | PROT_WRITE);
+            (void)madvise(a.slots[idx].addr, a.slots[idx].stride, MADV_DONTNEED);
+        }
         a.slots[idx].inUse = false;
         a.freeByStride[a.slots[idx].stride].push_back(slot.slotId);
         if (a.inUseCount > 0) --a.inUseCount;

@@ -882,9 +882,7 @@ void GuestWorkers::RunDynamic() {
                 uint64_t dynTsd = initialTsd ? initialTsd : hm_process_tsd_base(process);
                 if (cache && cache->sharedTextMode) {
                     if (!dynTsd) dynTsd = hm_bootstrap_shared_text_tsd_page();
-                    const uint16_t off = cache->tlsDeltaX18Offset
-                        ? cache->tlsDeltaX18Offset : kSharedTextDataDeltaOffset;
-                    hm_write_guest_x18_data_delta(dynTsd, cache->dataDelta, off);
+                    hm_write_guest_x18_shared_text_slots(dynTsd, cache);
                 }
                 start.state.x[18] = dynTsd;
                 hm_enter_guest_state(&start.state);
@@ -1029,7 +1027,16 @@ bool GuestWorkers::Start() {
             ? session->workqueueWorkerCount.load(std::memory_order_acquire) : 0;
         const bool vthreadPoolEnabled = hm::HmVThreadPool::IsEnabled();
         if (requestedWorkers > 0) {
-            activeWorkerCount = std::min<size_t>(requestedWorkers, std::size(workers));
+            size_t count = requestedWorkers;
+            // configd's plugin workloops issue concurrent synchronous SCDynamicStore
+            // Mach RPCs back to configd's own server workloop; capping it to 6 workers
+            // starves the server workloop and self-deadlocks configd & SpringBoard.
+            if (session && !session->customArgv.empty() &&
+                session->customArgv[0].find("/configd") != std::string::npos &&
+                count < 16) {
+                count = 16;
+            }
+            activeWorkerCount = std::min<size_t>(count, std::size(workers));
         } else if (NeedsDeepWorkerPool(session)) {
             // Keep 16 workers for deep-fanout daemons (lsd, cfprefsd, securityd,
             // dasd, wifid, chronod) until guest workqueue threads are multiplexed

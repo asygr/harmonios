@@ -2569,7 +2569,17 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
 
 void EncSetPipeline(void *self, void *, void *pipe) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_pipeline(HandleOf(self), HandleOf(pipe));
+    const uint64_t eh = HandleOf(self);
+    const uint64_t ph = HandleOf(pipe);
+    if (hm_metal_objc_encoder_set_pipeline(eh, ph) != 0) {
+        static std::atomic<uint32_t> s_setPipeFails {0};
+        if (s_setPipeFails.fetch_add(1, std::memory_order_relaxed) < 16) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "EncSetPipeline FAILED pid=%{public}u self=%{public}p(eh=%{public}llu) pipe=%{public}p(ph=%{public}llu) err=%{public}s",
+                CurrentPid(), self, (unsigned long long)eh, pipe, (unsigned long long)ph,
+                LastRustError().c_str());
+        }
+    }
 }
 void EncSetViewport(void *self, void *, MTLViewport v) {
     hm_metal_objc_encoder_set_viewport(HandleOf(self), v.originX, v.originY, v.width, v.height, v.znear, v.zfar);

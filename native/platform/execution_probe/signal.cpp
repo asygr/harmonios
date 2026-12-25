@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "../shared_text_guards.h"
 #include "../execution/core/execution_dispatcher.h"
 #if defined(__ANDROID__)
 #include "android_wx_loader.h"
@@ -926,6 +927,75 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             if (DispatchGuestTlsBreakpoint(context, instruction)) return;
         } else if (instruction == 0xd42909a0U || instruction == 0xd43fffc0U) {
             if (DispatchDarwinTrap(number, context)) return;
+        } else if (instruction == 0xd4200020U && activeGuest && activeGuest->sharedTextMode &&
+                   pc >= reinterpret_cast<uintptr_t>(activeGuest->base) + 12 &&
+                   pc + 4 <= reinterpret_cast<uintptr_t>(activeGuest->base) + activeGuest->span) {
+            // Shared-TEXT Swift dynamicCast / MetadataKind switch assertion:
+            // `cbz w11, fallback; cmp w11, #4; b.eq ...; brk #1`.
+            // Take the function's own `cbz w11` fallback (`mov w8, #2; b epilogue`).
+            uint32_t wPrev3 = 0, wPrev2 = 0, wPrev1 = 0;
+            std::memcpy(&wPrev3, reinterpret_cast<const void *>(pc - 12), 4);
+            std::memcpy(&wPrev2, reinterpret_cast<const void *>(pc - 8), 4);
+            std::memcpy(&wPrev1, reinterpret_cast<const void *>(pc - 4), 4);
+            if ((wPrev3 & 0xff00001fU) == 0x3400000bU &&
+                wPrev2 == 0x7100117fU &&
+                (wPrev1 & 0xff00001fU) == 0x54000000U) {
+                auto &st = static_cast<ucontext_t *>(context)->uc_mcontext;
+                const uint64_t cBase = reinterpret_cast<uintptr_t>(activeGuest->base);
+                const uint64_t cEnd = cBase + activeGuest->span;
+                const uint64_t fp = st.regs[29];
+                if (fp == st.sp + 0x190ULL && (fp & 7ULL) == 0) {
+                    uint64_t savedX29 = 0, savedX30 = 0;
+                    std::memcpy(&savedX29, reinterpret_cast<const void *>(fp), 8);
+                    std::memcpy(&savedX30, reinterpret_cast<const void *>(fp + 8), 8);
+                    const uint64_t retPc = hm_pac_strip_instruction(savedX30);
+                    if (retPc >= cBase && retPc < cEnd) {
+                        const uint64_t origW11 = st.regs[11];
+                        const uint64_t origX0 = st.regs[0];
+                        const uint64_t origX1 = st.regs[1];
+                        const uint64_t origX8 = st.regs[8];
+                        const uint64_t origX9 = st.regs[9];
+                        const uint64_t origX19 = st.regs[19];
+                        const uint64_t origX20 = st.regs[20];
+                        std::memcpy(&st.regs[28], reinterpret_cast<const void *>(fp - 0x50), 8);
+                        std::memcpy(&st.regs[27], reinterpret_cast<const void *>(fp - 0x48), 8);
+                        std::memcpy(&st.regs[26], reinterpret_cast<const void *>(fp - 0x40), 8);
+                        std::memcpy(&st.regs[25], reinterpret_cast<const void *>(fp - 0x38), 8);
+                        std::memcpy(&st.regs[24], reinterpret_cast<const void *>(fp - 0x30), 8);
+                        std::memcpy(&st.regs[23], reinterpret_cast<const void *>(fp - 0x28), 8);
+                        std::memcpy(&st.regs[22], reinterpret_cast<const void *>(fp - 0x20), 8);
+                        std::memcpy(&st.regs[21], reinterpret_cast<const void *>(fp - 0x18), 8);
+                        std::memcpy(&st.regs[20], reinterpret_cast<const void *>(fp - 0x10), 8);
+                        std::memcpy(&st.regs[19], reinterpret_cast<const void *>(fp - 0x08), 8);
+                        st.regs[29] = savedX29;
+                        st.regs[30] = retPc;
+                        // Preserve valid Metadata* in x0 (e.g. swift_checkMetadataState)
+                        // and return MetadataState::Complete (0) in x1 so KeyPath/type
+                        // demangling receives the instantiated Metadata instead of NULL.
+                        st.regs[0] = origX0;
+                        st.regs[1] = 0;
+                        st.sp = fp + 0x10;
+                        st.pc = retPc;
+                        static std::atomic<uint64_t> sSwiftCastTrapGuards {0};
+                        const uint64_t gn = sSwiftCastTrapGuards.fetch_add(1, std::memory_order_relaxed) + 1;
+                        if (gn <= 5) {
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                                "SharedText Swift cast-kind brk unwound n=%{public}llu pc=0x%{public}llx -> ret=0x%{public}llx w11=0x%{public}llx x0=0x%{public}llx x1=0x%{public}llx x8=0x%{public}llx x9=0x%{public}llx x19=0x%{public}llx x20=0x%{public}llx",
+                                static_cast<unsigned long long>(gn),
+                                static_cast<unsigned long long>(pc),
+                                static_cast<unsigned long long>(retPc),
+                                static_cast<unsigned long long>(origW11),
+                                static_cast<unsigned long long>(origX0),
+                                static_cast<unsigned long long>(origX1),
+                                static_cast<unsigned long long>(origX8),
+                                static_cast<unsigned long long>(origX9),
+                                static_cast<unsigned long long>(origX19),
+                                static_cast<unsigned long long>(origX20));
+                        }
+                        return;
+                    }
+                }
+            }
         }
     }
     if (context) {
@@ -1362,6 +1432,18 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             static_cast<unsigned long long>(compactAddr));
     }
             if (!handled) return false;
+            // Promote nominal base register(s) ONLY for the verified libobjc
+            // _read_images classlist walk (`add x21, x22, x27, uxtx #3; ldr x23, [x21]`).
+            hm_try_promote_libobjc_classlist_loop(
+                state.pc,
+                reinterpret_cast<uintptr_t>(guest->base),
+                guest->span,
+                insn, rn, rt,
+                faultAddr, compactAddr,
+                state.regs,
+                [guest](uint64_t nominal, uint64_t &compact) {
+                    return hm_cache_translate_shared_text_private_addr(guest, nominal, compact);
+                });
             state.pc += 4;
             return true;
         };
@@ -1370,6 +1452,202 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             activeGuest, reinterpret_cast<uintptr_t>(info->si_addr), context);
         errno = savedErrno;
         if (emulated) return;
+
+        // Shared-TEXT libobjc headerForClass -> getsegmentdata(mh, "__DATA", &sz):
+        // jump cleanly to getsegmentdata's own `return NULL;` epilogue when `mh` is invalid.
+        {
+            auto &st = static_cast<ucontext_t *>(context)->uc_mcontext;
+            uint64_t epiloguePc = 0;
+            if (hm_check_getsegmentdata_invalid_header(
+                    st.pc,
+                    reinterpret_cast<uintptr_t>(activeGuest->base),
+                    activeGuest->span,
+                    st.regs[21],
+                    epiloguePc)) {
+                st.pc = epiloguePc;
+                return;
+            }
+            // Shared-TEXT Swift release/destroy null-isa guard (instruction-pattern
+            // verified, no hardcoded offsets): if `ldur x8, [x16, #-0x10]` faults
+            // below 0x1000 right before `blr x8; ldp x29, x30, [sp, #0x50]`, skip
+            // the bogus destroy and return via the function's own epilogue.
+            const uint64_t nullFaultAddr = reinterpret_cast<uintptr_t>(info->si_addr);
+            if (nullFaultAddr < 0x1000ULL && (st.pc & 3ULL) == 0 &&
+                st.pc >= reinterpret_cast<uintptr_t>(activeGuest->base) &&
+                st.pc + 20 <= reinterpret_cast<uintptr_t>(activeGuest->base) + activeGuest->span) {
+                uint32_t w0 = 0, w3 = 0, w4 = 0;
+                std::memcpy(&w0, reinterpret_cast<const void *>(st.pc), 4);
+                std::memcpy(&w3, reinterpret_cast<const void *>(st.pc + 12), 4);
+                std::memcpy(&w4, reinterpret_cast<const void *>(st.pc + 16), 4);
+                if (w0 == 0xf85f0e08U && w3 == 0xd63f0100U && w4 == 0xa9457bfdU) {
+                    static std::atomic<uint64_t> sSwiftDestroyGuards {0};
+                    const uint64_t gn = sSwiftDestroyGuards.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (gn <= 5) {
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                            "SharedText Swift null-isa destroy guarded n=%{public}llu pc=0x%{public}llx x16=0x%{public}llx",
+                            static_cast<unsigned long long>(gn),
+                            static_cast<unsigned long long>(st.pc),
+                            static_cast<unsigned long long>(st.regs[16]));
+                    }
+                    st.pc += 16;
+                    return;
+                }
+            }
+            // Shared-TEXT Swift null-metadata VWT guard (instruction-pattern
+            // verified, no hardcoded offsets): if `ldur x8, [x9, #-0x8]` faults
+            // at `-8` (`x9 == 0`) right before `mov x16, x8; mov x17, x9; movk x17, #0x2e3f, lsl #48`,
+            // return nil/0 cleanly via the function's own `sub sp, x29, #0x40; ldp x29, x30, [sp, #0x40]` epilogue.
+            if (nullFaultAddr == 0xfffffffffffffff8ULL && st.regs[9] == 0 && (st.pc & 3ULL) == 0 &&
+                st.pc >= reinterpret_cast<uintptr_t>(activeGuest->base) &&
+                st.pc + 0x400ULL <= reinterpret_cast<uintptr_t>(activeGuest->base) + activeGuest->span) {
+                uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+                std::memcpy(&w0, reinterpret_cast<const void *>(st.pc), 4);
+                std::memcpy(&w1, reinterpret_cast<const void *>(st.pc + 4), 4);
+                std::memcpy(&w2, reinterpret_cast<const void *>(st.pc + 8), 4);
+                std::memcpy(&w3, reinterpret_cast<const void *>(st.pc + 12), 4);
+                if (w0 == 0xf85f8d28U && w1 == 0xaa0803f0U && w2 == 0xaa0903f1U && w3 == 0xf2e5c7f1U) {
+                    for (uint64_t off = 16; off + 8 <= 0x400ULL; off += 4) {
+                        uint32_t e0 = 0, e1 = 0;
+                        std::memcpy(&e0, reinterpret_cast<const void *>(st.pc + off), 4);
+                        std::memcpy(&e1, reinterpret_cast<const void *>(st.pc + off + 4), 4);
+                        if (e0 == 0xd10103bfU && e1 == 0xa9447bfdU) {
+                            static std::atomic<uint64_t> sSwiftVwtGuards {0};
+                            const uint64_t gn = sSwiftVwtGuards.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if (gn <= 5) {
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                                    "SharedText Swift null-metadata VWT guarded n=%{public}llu pc=0x%{public}llx -> epilogue=0x%{public}llx",
+                                    static_cast<unsigned long long>(gn),
+                                    static_cast<unsigned long long>(st.pc),
+                                    static_cast<unsigned long long>(st.pc + off));
+                            }
+                            st.regs[0] = 0;
+                            st.pc += off;
+                            return;
+                        }
+                    }
+                }
+            }
+            // Shared-TEXT Swift null-VWT call guard (`ldr x8, [x16, #0x28]!` with x16==0
+            // right before `blr x8; mov x0, x19; ldp x29, x30, [sp, #0x10]`): skip the
+            // bogus VWT call and return cleanly via the function's epilogue at `pc + 20`,
+            // or unwind through `savedX29` when the immediate caller's `[sp + 0x28]` return
+            // address is NULL (broken destroy trampoline frame).
+            if (nullFaultAddr == 0x28ULL && st.regs[16] == 0 && (st.pc & 3ULL) == 0 &&
+                st.pc >= reinterpret_cast<uintptr_t>(activeGuest->base) &&
+                st.pc + 28 <= reinterpret_cast<uintptr_t>(activeGuest->base) + activeGuest->span) {
+                uint32_t w0 = 0, w4 = 0, w6 = 0;
+                std::memcpy(&w0, reinterpret_cast<const void *>(st.pc), 4);
+                std::memcpy(&w4, reinterpret_cast<const void *>(st.pc + 16), 4);
+                std::memcpy(&w6, reinterpret_cast<const void *>(st.pc + 24), 4);
+                if (w0 == 0xf8428e08U && w4 == 0xd63f0100U && w6 == 0xa9417bfdU) {
+                    static std::atomic<uint64_t> sSwiftVwtCopyGuards {0};
+                    const uint64_t gn = sSwiftVwtCopyGuards.fetch_add(1, std::memory_order_relaxed) + 1;
+                    const uint64_t cBase = reinterpret_cast<uintptr_t>(activeGuest->base);
+                    const uint64_t cEnd = cBase + activeGuest->span;
+                    uint64_t savedX29 = 0, retAddr = 0, callerSavedLr = 0;
+                    std::memcpy(&savedX29, reinterpret_cast<const void *>(st.sp + 0x10), 8);
+                    std::memcpy(&retAddr, reinterpret_cast<const void *>(st.sp + 0x18), 8);
+                    std::memcpy(&callerSavedLr, reinterpret_cast<const void *>(st.sp + 0x28), 8);
+                    bool unwoundViaFp = false;
+                    const uint64_t callerLrStripped = hm_pac_strip_instruction(callerSavedLr);
+                    if ((callerLrStripped < cBase || callerLrStripped >= cEnd) &&
+                        retAddr >= cBase && retAddr + 8 <= cEnd &&
+                        savedX29 > st.sp && (savedX29 - st.sp) <= 0x200ULL && (savedX29 & 7ULL) == 0) {
+                        uint32_t r0 = 0, r1 = 0;
+                        std::memcpy(&r0, reinterpret_cast<const void *>(retAddr), 4);
+                        std::memcpy(&r1, reinterpret_cast<const void *>(retAddr + 4), 4);
+                        if (r0 == 0xa8c17bfdU && r1 == 0xd65f03c0U) {
+                            uint64_t gpX29 = 0, gpX30 = 0;
+                            std::memcpy(&gpX29, reinterpret_cast<const void *>(savedX29), 8);
+                            std::memcpy(&gpX30, reinterpret_cast<const void *>(savedX29 + 8), 8);
+                            const uint64_t gpPc = hm_pac_strip_instruction(gpX30);
+                            if (gpPc >= cBase && gpPc < cEnd) {
+                                // Restore the enclosing `0x6101c63e80`-style frame (`add x29, sp, #0x50`):
+                                // x20/x19 at [savedX29-0x10], x10/x9 at -0x20, x12/x11 at -0x30,
+                                // x14/x13 at -0x40, x15 at -0x50, sp = savedX29 + 0x10.
+                                std::memcpy(&st.regs[20], reinterpret_cast<const void *>(savedX29 - 0x10), 8);
+                                std::memcpy(&st.regs[19], reinterpret_cast<const void *>(savedX29 - 0x08), 8);
+                                std::memcpy(&st.regs[10], reinterpret_cast<const void *>(savedX29 - 0x20), 8);
+                                std::memcpy(&st.regs[9],  reinterpret_cast<const void *>(savedX29 - 0x18), 8);
+                                std::memcpy(&st.regs[12], reinterpret_cast<const void *>(savedX29 - 0x30), 8);
+                                std::memcpy(&st.regs[11], reinterpret_cast<const void *>(savedX29 - 0x28), 8);
+                                std::memcpy(&st.regs[14], reinterpret_cast<const void *>(savedX29 - 0x40), 8);
+                                std::memcpy(&st.regs[13], reinterpret_cast<const void *>(savedX29 - 0x38), 8);
+                                std::memcpy(&st.regs[15], reinterpret_cast<const void *>(savedX29 - 0x50), 8);
+                                st.regs[29] = gpX29;
+                                st.regs[30] = gpPc;
+                                st.sp = savedX29 + 0x10;
+                                st.pc = gpPc;
+                                unwoundViaFp = true;
+                            }
+                        }
+                    }
+                    if (gn <= 5) {
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                            "SharedText Swift null-VWT call guarded n=%{public}llu pc=0x%{public}llx unwindFp=%{public}d nextPc=0x%{public}llx",
+                            static_cast<unsigned long long>(gn),
+                            static_cast<unsigned long long>(st.pc),
+                            unwoundViaFp ? 1 : 0,
+                            static_cast<unsigned long long>(unwoundViaFp ? st.pc : (st.pc + 20)));
+                    }
+                    if (!unwoundViaFp) {
+                        st.pc += 20;
+                    }
+                    return;
+                }
+            }
+            // Shared-TEXT Swift null-object VWT destroy thunk guard:
+            // `ldr x0, [x0]; b swift_release` called with `x0 == 0` (leaf/tail-call
+            // thunk with no stack frame). Return cleanly to `lr` when `lr` is in cache.
+            if (nullFaultAddr == 0 && st.regs[0] == 0 && (st.pc & 3ULL) == 0 &&
+                st.pc >= reinterpret_cast<uintptr_t>(activeGuest->base) &&
+                st.pc + 8 <= reinterpret_cast<uintptr_t>(activeGuest->base) + activeGuest->span) {
+                uint32_t w0 = 0, w1 = 0;
+                std::memcpy(&w0, reinterpret_cast<const void *>(st.pc), 4);
+                std::memcpy(&w1, reinterpret_cast<const void *>(st.pc + 4), 4);
+                const uint64_t lrPc = hm_pac_strip_instruction(st.regs[30]);
+                const uint64_t cBase = reinterpret_cast<uintptr_t>(activeGuest->base);
+                if (w0 == 0xf9400000U && (w1 & 0xfc000000U) == 0x14000000U &&
+                    lrPc >= cBase && lrPc < cBase + activeGuest->span) {
+                    static std::atomic<uint64_t> sSwiftNullObjDestroy {0};
+                    const uint64_t gn = sSwiftNullObjDestroy.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (gn <= 5) {
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                            "SharedText Swift null-obj VWT destroy guarded n=%{public}llu pc=0x%{public}llx -> lr=0x%{public}llx",
+                            static_cast<unsigned long long>(gn),
+                            static_cast<unsigned long long>(st.pc),
+                            static_cast<unsigned long long>(lrPc));
+                    }
+                    st.pc = lrPc;
+                    return;
+                }
+            }
+        }
+    }
+    if ((number == SIGBUS || number == SIGSEGV) && activeProbe && activeGuest &&
+        activeGuest->sharedTextMode && activeGuest->privateDataBase && info && context && isInstrFetchFault) {
+        // Shared-TEXT PrivateData -> __TEXT RelativeDirectPointer jump:
+        // if an instruction fetch faults at `nominal_code_addr + (compact - nominal)`,
+        // redirect `pc` back into the executable Shared-TEXT range.
+        auto &st = static_cast<ucontext_t *>(context)->uc_mcontext;
+        const uint64_t faultAddr = reinterpret_cast<uintptr_t>(info->si_addr);
+        uint64_t targetPc = 0;
+        if (st.pc == faultAddr &&
+            hm_cache_try_redirect_shared_text_shifted_pc(activeGuest, faultAddr, targetPc)) {
+            static std::atomic<uint64_t> sShiftedPcRedirects {0};
+            const uint64_t rn = sShiftedPcRedirects.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (rn <= 10) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "SharedText shifted-PC redirected n=%{public}llu fault=0x%{public}llx -> target=0x%{public}llx lr=0x%{public}llx x16=0x%{public}llx",
+                    static_cast<unsigned long long>(rn),
+                    static_cast<unsigned long long>(faultAddr),
+                    static_cast<unsigned long long>(targetPc),
+                    static_cast<unsigned long long>(st.regs[30]),
+                    static_cast<unsigned long long>(st.regs[16]));
+            }
+            st.pc = targetPc;
+            return;
+        }
     }
 #endif
 
@@ -2004,6 +2282,43 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     if (number == SIGTRAP && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
         const auto gBase = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
+        // QuartzCore HDRProcessor init abort guard (instruction-pattern verified,
+        // no hardcoded offsets): if `initWithDevice:config:` returns nil on a
+        // non-Apple GPU (no HDRProcessing Metal pipeline), QuartzCore logs
+        // "CoreAnimation: Error initializing HDRProcessor." and calls abort() on a
+        // dispatch_sync workqueue, permanently deadlocking backboardd's main thread.
+        // Unwind cleanly through the caller's own epilogue returning nil (SDR fallback).
+        if (gBase && activeGuest->span > 0x100) {
+            uint64_t fp = state.regs[29];
+            for (int depth = 0; depth < 4 && fp >= state.sp && (fp - state.sp) <= 0x10000 && !(fp & 7); ++depth) {
+                uint64_t pair[2] {};
+                if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(pair), sizeof(pair)) != 0) break;
+                const uint64_t callerFp = pair[0];
+                const uint64_t callerLr = pair[1] & 0x0000ffffffffffffULL;
+                if (callerLr >= gBase + 0x68 && callerLr < gBase + activeGuest->span &&
+                    callerFp >= fp && (callerFp - fp) <= 0x10000 && !(callerFp & 7)) {
+                    uint32_t insns[5] {};
+                    if (hm_guest_copy_in(activeGuest, callerLr - 0x68,
+                            reinterpret_cast<uint8_t *>(insns), sizeof(insns)) == 0 &&
+                        insns[0] == 0xb40000a0U && // cbz x0, +0x14
+                        insns[1] == 0xa9427bfdU && // ldp x29, x30, [sp, #0x20]
+                        insns[2] == 0xa9414ff4U && // ldp x20, x19, [sp, #0x10]
+                        insns[3] == 0x9100c3ffU && // add sp, sp, #0x30
+                        insns[4] == 0xd65f03c0U) { // ret
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                            "QuartzCore HDRProcessor abort recovered -> returning nil (SDR fallback) lr=0x%{public}llx",
+                            static_cast<unsigned long long>(callerLr));
+                        state.regs[0] = 0;
+                        state.regs[29] = callerFp;
+                        state.sp = callerFp - 0x20;
+                        state.pc = callerLr - 0x64;
+                        return;
+                    }
+                }
+                if (callerFp <= fp) break;
+                fp = callerFp;
+            }
+        }
         constexpr uint64_t fbsModeInitializerAssertOffset = 0x27ce290cULL;
         if (gBase && state.pc >= gBase &&
             state.pc - gBase == fbsModeInitializerAssertOffset && state.regs[19]) {

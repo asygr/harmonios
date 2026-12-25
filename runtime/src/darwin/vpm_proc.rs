@@ -3165,13 +3165,20 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         .join("System/Library/MediaCapture/ISP.mediacapture")
         .is_file();
     CAMERA_PROVIDER_ENABLED.store(camera_enabled, std::sync::atomic::Ordering::Relaxed);
+    let shared_text_mode = is_shared_text_active()
+        || std::fs::read_to_string("/data/storage/el2/base/files/sysroot/package.json")
+            .ok()
+            .is_some_and(|s| s.contains("\"sharedTextLayout\""));
     let stamp_path = xpc_dir.join(".launchd.compiled_only_v79");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;liveactivities=1;wallpaper={};widgets={};camera={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;liveactivities={};accountsd={};wifid={};wallpaper={};widgets={};camera={}\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready),
+        u8::from(!shared_text_mode),
+        u8::from(!shared_text_mode),
+        u8::from(!shared_text_mode),
         u8::from(wallpaper_enabled),
         u8::from(widgets_enabled),
         u8::from(camera_enabled)
@@ -3523,6 +3530,17 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     || key.contains("CalendarWidgetExtension");
                 let is_camera_job = label == "com.apple.cameracaptured"
                     || key.contains("com.apple.cameracaptured");
+                // In Shared-TEXT mode, liveactivitiesd's SessionCore overlay (0xbe600000)
+                // collides with AOT `<shared-text-adrp-stub>` VA gaps, accountsd
+                // crash-loops on an uncaught exception, and wifid stalls SpringBoard
+                // on MIG 0x1103a. Gate them only in Shared-TEXT mode.
+                let is_shared_text_blocked = shared_text_mode
+                    && (label == "com.apple.liveactivitiesd"
+                        || key.contains("com.apple.liveactivitiesd")
+                        || label == "com.apple.accountsd"
+                        || key.contains("com.apple.accountsd")
+                        || label == "com.apple.wifid"
+                        || key.contains("com.apple.wifid"));
                 let is_watch = super::sysctl::is_watchos();
                 const WATCH_OWN_LABELS: &[&str] = &[
                     "com.apple.nanoprefsyncd.2",
@@ -3566,6 +3584,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     || (!wallpaper_enabled && is_wallpaper_job)
                     || (!widgets_enabled && is_widget_job)
                     || (!camera_enabled && is_camera_job)
+                    || is_shared_text_blocked
                     || (section != "XPCServices" && label_disabled);
                 if key_disabled {
                     (true, false)
@@ -3914,6 +3933,58 @@ pub type HmCFullSpawnCallback = unsafe extern "C" fn(
 
 static C_FULL_SPAWNER: AtomicU32 = AtomicU32::new(0);
 static C_FULL_SPAWNER_FN: Mutex<Option<HmCFullSpawnCallback>> = Mutex::new(None);
+
+pub fn spawn_direct_guest(executable: &str, argv: Vec<String>) -> Result<u32, String> {
+    let k = kernel();
+    let spawner = {
+        let t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
+        t.full_spawner.clone()
+    }
+    .ok_or_else(|| "VPM full spawner not registered".to_string())?;
+
+    let gpath = executable.to_string();
+    let argv_final = if argv.is_empty() {
+        vec![gpath.clone()]
+    } else {
+        argv
+    };
+    let spec = {
+        let mut t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
+        let allocated_pid = t.next_pid;
+        t.next_pid += 1;
+        let cred = VpmCred::mobile();
+        let mut child_entry = VpmProcEntry::new(allocated_pid, 1, cred, &gpath);
+        child_entry.pgid = allocated_pid;
+        child_entry.sid = allocated_pid;
+        t.procs.insert(allocated_pid, child_entry);
+        k.proc_epoch.fetch_add(1, Ordering::AcqRel);
+        k.proc_cv.notify_all();
+        VpmSpawnSpec {
+            pid: allocated_pid,
+            ppid: 1,
+            setexec: false,
+            start_suspended: false,
+            cloexec_default: false,
+            executable: gpath,
+            argv: argv_final,
+            envp: Vec::new(),
+            container: String::new(),
+            cred,
+            persona: 0,
+            bootstrap_port: None,
+            registered_ports: [None, None, None],
+            file_actions: Vec::new(),
+        }
+    };
+
+    match spawner(&spec) {
+        Ok(pid) => Ok(pid),
+        Err(errno) => {
+            mark_process_exited(spec.pid, -1);
+            Err(format!("errno={errno}"))
+        }
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn hm_vpm_set_c_full_spawner(cb: Option<HmCFullSpawnCallback>) {

@@ -755,11 +755,11 @@ fn build_ioscache_and_data_pack_from_primary_inner(
     let mut overrides: Value =
         serde_json::from_str(CACHE_DEMAND_OVERRIDES).unwrap_or_else(|_| serde_json::json!({}));
     overrides["primaryUUID"] = serde_json::json!(CACHE_DEMAND_OVERRIDES_UUID);
-    if std::env::var("HM_SHARED_TEXT_CACHE")
+    let enable_shared_text = !std::env::var("HM_SHARED_TEXT_CACHE")
         .ok()
         .as_deref()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+    if enable_shared_text {
         overrides["sharedText"] = serde_json::json!(true);
     }
     let _manifest = cache_pack::build_standard_ioscache(primary, sysroot_dir, Some(&overrides))?;

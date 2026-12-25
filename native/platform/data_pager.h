@@ -54,6 +54,7 @@ struct HmSharedTextRange {
     uint64_t end = 0;           // Exclusive end
     uint64_t compactOffset = 0; // Offset inside compact per-process private data slot
     bool hasCompactOffset = false;
+    bool isConstData = false;   // True for __DATA_CONST / __AUTH_CONST (read-only metadata)
 };
 
 struct HmSharedTextLayout {
@@ -169,6 +170,7 @@ private:
         return sharedTextMode_ ? m.runtimeBase : (base_ + m.start);
     }
     void RecomputeSharedTextMappings();
+    bool TryFaultSharedTextNominalConst(uint64_t address);
     Mapping *Find(uint64_t address, uint64_t size);
     bool Load(Mapping &mapping, uint64_t index);
     size_t ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, bool &completedSweep);

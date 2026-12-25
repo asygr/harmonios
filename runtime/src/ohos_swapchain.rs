@@ -9,9 +9,19 @@ use crate::metal_objc::{
     take_handle,
 };
 use ash::vk;
-use metal2vulkan::metal::{PixelFormat, TextureUsage};
+use metal2vulkan::bind::SamplerDescriptor;
+use metal2vulkan::metal::{
+    CullMode, PixelFormat, PrimitiveType, SamplerAddressMode, SamplerMinMagFilter,
+    SamplerMipFilter, TextureUsage, VertexFormat, VertexStepFunction,
+};
+use metal2vulkan::pipeline::{
+    ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor,
+    VertexBufferLayoutDescriptor, VertexDescriptor,
+};
 use metal2vulkan_runtime::{
-    CommandBuffer, CommandQueue, Device, Origin, ResourceOptions, Size, Texture, TextureDescriptor,
+    Buffer, ClearColor, CommandBuffer, CommandQueue, Device, LoadAction, Origin, PipelineOptions,
+    RenderPassDescriptor, RenderPipelineState, ResourceOptions, SamplerState, Size, StoreAction,
+    Texture, TextureDescriptor, Viewport,
 };
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void};
@@ -166,6 +176,7 @@ struct PresentJob {
     src_image: vk::Image,
     src_width: u32,
     src_height: u32,
+    src_matches_swapchain: bool,
     overlays: Vec<OverlayLayer>,
     _staging_keepalive: Texture,
 }
@@ -238,10 +249,524 @@ fn boost_present_thread_qos() {
 #[cfg(not(target_os = "linux"))]
 fn boost_present_thread_qos() {}
 
+/// GPU 3D dual-quad perspective fold renderer for iPhone Duo.
+/// Compiles a tiny MSL shader in-process via `msl_compiler` -> LLVM AIR -> SPIR-V
+/// and renders two hinged quads:
+///   - Right half (side=0): completely flat and stationary on the table
+///   - Left half  (side=1): rotated in true 3D around the center spine (x=0)
+///     with perspective-correct UV interpolation and subtle directional shading.
+const DUO_FOLD_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct DuoFoldVertexIn {
+    float2 pos [[attribute(0)]];
+    float2 uv [[attribute(1)]];
+    float side [[attribute(2)]];
+};
+
+struct DuoFoldVertexOut {
+    float4 position [[position]];
+    float2 uv [[user(locn0)]];
+    float side [[user(locn1)]];
+};
+
+struct DuoFoldUniforms {
+    float cosFold;
+    float sinFold;
+    float foldRad;
+    float camD;
+};
+
+vertex DuoFoldVertexOut duoFoldVert(
+    DuoFoldVertexIn in [[stage_in]],
+    constant DuoFoldUniforms& u [[buffer(1)]]
+) {
+    DuoFoldVertexOut out;
+    out.uv = in.uv;
+    out.side = in.side;
+    if (in.side < 0.5) {
+        // Stationary right half: completely flat on the table (z = 0).
+        out.position = float4(in.pos.x, in.pos.y, 0.0, 1.0);
+    } else {
+        // Folding left half hinged at the center spine (x = 0, z = 0).
+        float rx = in.pos.x * u.cosFold;
+        float rz = -in.pos.x * u.sinFold;
+        float w = max(0.35, u.camD - rz);
+        out.position = float4(rx * u.camD, in.pos.y * u.camD, 0.0, w);
+    }
+    return out;
+}
+
+fragment float4 duoFoldFrag(
+    DuoFoldVertexOut in [[stage_in]],
+    constant DuoFoldUniforms& u [[buffer(1)]],
+    texture2d<float> srcTex [[texture(0)]],
+    sampler samp [[sampler(0)]]
+) {
+    float4 col = srcTex.sample(samp, in.uv);
+    float halfPi = 1.5707963;
+    float pi = 3.1415927;
+    if (in.side < 0.5) {
+        // Subtle crease AO on the stationary right edge right next to the spine.
+        float dist = max(0.0, (in.uv.x - 0.5) / 0.07);
+        float ao = 1.0 - (1.0 - min(1.0, dist)) * 0.28 * sin(u.foldRad);
+        return float4(col.rgb * ao, 1.0);
+    } else {
+        // Directional shading + specular sweep on the tilting left cardboard leaf.
+        float dist = max(0.0, (0.5 - in.uv.x) / 0.5);
+        float foldNorm = min(1.0, u.foldRad / halfPi);
+        float shade = 1.0 - foldNorm * (0.12 + 0.28 * (1.0 - dist));
+        float sheen = exp(-pow((in.uv.x - (0.38 - foldNorm * 0.22)) / 0.14, 2.0)) * 0.09 * sin(u.foldRad);
+        float3 lit = col.rgb * shade + float3(sheen, sheen, sheen);
+        if (u.foldRad > halfPi) {
+            // Closing past vertical: blend translucent dark titanium cover glass sheen
+            // that fades smoothly back out as it lands flat on the outer display.
+            float closeT = min(1.0, (u.foldRad - halfPi) / (pi - halfPi));
+            float coverAlpha = sin(closeT * pi) * 0.62;
+            float3 coverCol = float3(0.11, 0.12, 0.16);
+            lit = lit * (1.0 - coverAlpha) + coverCol * coverAlpha;
+        }
+        return float4(lit, 1.0);
+    }
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DuoFoldVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    side: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DuoFoldUniforms {
+    cos_fold: f32,
+    sin_fold: f32,
+    fold_rad: f32,
+    cam_d: f32,
+}
+
+struct DuoFoldRenderer {
+    pipeline: RenderPipelineState,
+    sampler: SamplerState,
+    vertex_buffer: Buffer,
+    output_texture: Option<Texture>,
+    output_extent: (u32, u32),
+}
+
+impl DuoFoldRenderer {
+    fn new(device: &Device) -> Result<Self, String> {
+        let air = crate::msl_compiler::compile_msl_to_air(DUO_FOLD_MSL)
+            .map_err(|e| format!("duo fold MSL compile failed: {e}"))?;
+        let compiled = metal2vulkan::library::Library::from_air(&air)
+            .map_err(|e| format!("duo fold AIR parse failed: {e}"))?;
+        let library = device.new_library_with_compile_library(compiled);
+        let vert_fn = library
+            .new_function_with_name("duoFoldVert")
+            .map_err(|e| format!("missing duoFoldVert: {e}"))?;
+        let frag_fn = library
+            .new_function_with_name("duoFoldFrag")
+            .map_err(|e| format!("missing duoFoldFrag: {e}"))?;
+
+        let mut vd = VertexDescriptor::new();
+        vd.attributes.insert(
+            0,
+            VertexAttributeDescriptor::new(VertexFormat::Float2, 0, 0),
+        );
+        vd.attributes.insert(
+            1,
+            VertexAttributeDescriptor::new(VertexFormat::Float2, 8, 0),
+        );
+        vd.attributes.insert(
+            2,
+            VertexAttributeDescriptor::new(VertexFormat::Float, 16, 0),
+        );
+        let mut layout =
+            VertexBufferLayoutDescriptor::new(Some(std::mem::size_of::<DuoFoldVertex>() as u32));
+        layout.step_function = VertexStepFunction::PerVertex;
+        layout.step_rate = 1;
+        vd.layouts.insert(0, layout);
+
+        let mut desc = RenderPipelineDescriptor::new(StageSource::Function(
+            vert_fn.function_descriptor(),
+        ));
+        desc.fragment = Some(StageSource::Function(frag_fn.function_descriptor()));
+        desc.vertex_descriptor = Some(vd);
+        desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::BGRA8Unorm));
+
+        let pipeline = device
+            .new_render_pipeline_state(&desc, &PipelineOptions::default())
+            .map_err(|e| format!("duo fold pipeline create failed: {e}"))?;
+
+        let mut sdesc = SamplerDescriptor::new();
+        sdesc.min_filter = SamplerMinMagFilter::Linear;
+        sdesc.mag_filter = SamplerMinMagFilter::Linear;
+        sdesc.mip_filter = SamplerMipFilter::NotMipmapped;
+        sdesc.s_address_mode = SamplerAddressMode::ClampToEdge;
+        sdesc.t_address_mode = SamplerAddressMode::ClampToEdge;
+        sdesc.normalized_coordinates = true;
+        let sampler = device
+            .new_sampler_state(&sdesc)
+            .map_err(|e| format!("duo fold sampler create failed: {e}"))?;
+
+        // Two hinged quads (12 vertices): right half (flat) + left half (pivoted at x=0).
+        let verts: [DuoFoldVertex; 12] = [
+            // Right half (x: 0..1, uv.x: 0.5..1.0, side: 0)
+            DuoFoldVertex { pos: [0.0, -1.0], uv: [0.5, 1.0], side: 0.0 },
+            DuoFoldVertex { pos: [1.0, -1.0], uv: [1.0, 1.0], side: 0.0 },
+            DuoFoldVertex { pos: [1.0,  1.0], uv: [1.0, 0.0], side: 0.0 },
+            DuoFoldVertex { pos: [0.0, -1.0], uv: [0.5, 1.0], side: 0.0 },
+            DuoFoldVertex { pos: [1.0,  1.0], uv: [1.0, 0.0], side: 0.0 },
+            DuoFoldVertex { pos: [0.0,  1.0], uv: [0.5, 0.0], side: 0.0 },
+            // Left half (x: -1..0, uv.x: 0.0..0.5, side: 1)
+            DuoFoldVertex { pos: [-1.0, -1.0], uv: [0.0, 1.0], side: 1.0 },
+            DuoFoldVertex { pos: [ 0.0, -1.0], uv: [0.5, 1.0], side: 1.0 },
+            DuoFoldVertex { pos: [ 0.0,  1.0], uv: [0.5, 0.0], side: 1.0 },
+            DuoFoldVertex { pos: [-1.0, -1.0], uv: [0.0, 1.0], side: 1.0 },
+            DuoFoldVertex { pos: [ 0.0,  1.0], uv: [0.5, 0.0], side: 1.0 },
+            DuoFoldVertex { pos: [-1.0,  1.0], uv: [0.0, 0.0], side: 1.0 },
+        ];
+        let vbytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                verts.as_ptr() as *const u8,
+                std::mem::size_of_val(&verts),
+            )
+        };
+        let vertex_buffer = device
+            .new_buffer_with_bytes(vbytes, ResourceOptions::shared())
+            .map_err(|e| format!("duo fold vertex buffer failed: {e}"))?;
+
+        Ok(Self {
+            pipeline,
+            sampler,
+            vertex_buffer,
+            output_texture: None,
+            output_extent: (0, 0),
+        })
+    }
+
+    fn render_fold(
+        &mut self,
+        device: &Device,
+        queue: &CommandQueue,
+        src: &Texture,
+        angle_deg: f32,
+    ) -> Result<Texture, String> {
+        let w = u32::try_from(src.width()).map_err(|_| "src width overflow")?;
+        let h = u32::try_from(src.height()).map_err(|_| "src height overflow")?;
+        if w == 0 || h == 0 {
+            return Err("duo fold src has zero extent".to_owned());
+        }
+        if self.output_extent != (w, h) || self.output_texture.is_none() {
+            let mut tdesc = TextureDescriptor::texture_2d(
+                PixelFormat::BGRA8Unorm,
+                u64::from(w),
+                u64::from(h),
+                false,
+            );
+            tdesc.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            tdesc.resource_options = ResourceOptions::private();
+            let tex = device
+                .new_texture(&tdesc)
+                .map_err(|e| format!("duo fold rt alloc failed: {e}"))?;
+            self.output_texture = Some(tex);
+            self.output_extent = (w, h);
+        }
+        let dst = self.output_texture.as_ref().expect("rt allocated").clone();
+
+        let fold_rad = (180.0 - angle_deg.clamp(0.0, 180.0)).to_radians();
+        let uniforms = DuoFoldUniforms {
+            cos_fold: fold_rad.cos(),
+            sin_fold: fold_rad.sin(),
+            fold_rad,
+            cam_d: 3.4,
+        };
+        let ubytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                &uniforms as *const DuoFoldUniforms as *const u8,
+                std::mem::size_of::<DuoFoldUniforms>(),
+            )
+        };
+
+        let mut pass = RenderPassDescriptor::new();
+        pass.color_attachments[0].texture = Some(dst.clone());
+        pass.color_attachments[0].load_action = LoadAction::Clear;
+        pass.color_attachments[0].store_action = StoreAction::Store;
+        // Clear to exact studio backdrop #08090D so perspective corners blend seamlessly.
+        pass.color_attachments[0].clear_color = ClearColor::new(0.031, 0.035, 0.051, 1.0);
+
+        let cmd = queue.command_buffer().map_err(|e| e.to_string())?;
+        let mut enc = cmd.render_command_encoder(&pass).map_err(|e| e.to_string())?;
+        enc.set_render_pipeline_state(&self.pipeline)
+            .map_err(|e| e.to_string())?;
+        enc.set_viewport(Viewport {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: w as f64,
+            height: h as f64,
+            znear: 0.0,
+            zfar: 1.0,
+        })
+        .map_err(|e| e.to_string())?;
+        enc.set_cull_mode(CullMode::None);
+        enc.set_vertex_buffer(Some(&self.vertex_buffer), 0, 0)
+            .map_err(|e| e.to_string())?;
+        enc.set_vertex_bytes(ubytes, 1).map_err(|e| e.to_string())?;
+        enc.set_fragment_bytes(ubytes, 1)
+            .map_err(|e| e.to_string())?;
+        enc.set_fragment_texture(Some(src), 0)
+            .map_err(|e| e.to_string())?;
+        enc.set_fragment_sampler_state(Some(&self.sampler), 0)
+            .map_err(|e| e.to_string())?;
+        enc.draw_primitives(PrimitiveType::Triangle, 0, 12, 1, 0)
+            .map_err(|e| e.to_string())?;
+        enc.end_encoding().map_err(|e| e.to_string())?;
+        cmd.commit().map_err(|e| e.to_string())?;
+        Ok(dst)
+    }
+}
+
+/// Fullscreen GPU BGRA8 -> RGBA8 blit pass for swapchains that only expose
+/// `VK_FORMAT_R8G8B8A8_UNORM`. Renders into a per-slot `RGBA8Unorm` texture of
+/// exact swapchain extent so `PresentCore` can use hardware `vkCmdCopyImage`
+/// instead of `vkCmdBlitImage` (which fails to compile its internal GLSL shader
+/// on Huawei Maleoon / HM_GPU with `S0001: No matching overload for function 'clamp'`).
+const RGBA_BLIT_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct BlitVertexIn {
+    float2 pos [[attribute(0)]];
+    float2 uv [[attribute(1)]];
+};
+
+struct BlitVertexOut {
+    float4 position [[position]];
+    float2 uv [[user(locn0)]];
+};
+
+struct BlitUniforms {
+    float flip180;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+
+vertex BlitVertexOut rgbaBlitVert(
+    BlitVertexIn in [[stage_in]],
+    constant BlitUniforms& u [[buffer(1)]]
+) {
+    BlitVertexOut out;
+    out.position = float4(in.pos.x, in.pos.y, 0.0, 1.0);
+    if (u.flip180 > 0.5) {
+        out.uv = float2(1.0 - in.uv.x, 1.0 - in.uv.y);
+    } else {
+        out.uv = in.uv;
+    }
+    return out;
+}
+
+fragment float4 rgbaBlitFrag(
+    BlitVertexOut in [[stage_in]],
+    texture2d<float> srcTex [[texture(0)]],
+    sampler samp [[sampler(0)]]
+) {
+    return srcTex.sample(samp, in.uv);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlitVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlitUniforms {
+    flip180: f32,
+    pad: [f32; 3],
+}
+
+struct RgbaBlitRenderer {
+    pipeline: RenderPipelineState,
+    sampler: SamplerState,
+    vertex_buffer: Buffer,
+    output_textures: [Option<Texture>; MAX_IN_FLIGHT],
+    output_extent: (u32, u32),
+}
+
+impl RgbaBlitRenderer {
+    fn new(device: &Device) -> Result<Self, String> {
+        let air = crate::msl_compiler::compile_msl_to_air(RGBA_BLIT_MSL)
+            .map_err(|e| format!("rgba blit MSL compile failed: {e}"))?;
+        let compiled = metal2vulkan::library::Library::from_air(&air)
+            .map_err(|e| format!("rgba blit AIR parse failed: {e}"))?;
+        let library = device.new_library_with_compile_library(compiled);
+        let vert_fn = library
+            .new_function_with_name("rgbaBlitVert")
+            .map_err(|e| format!("missing rgbaBlitVert: {e}"))?;
+        let frag_fn = library
+            .new_function_with_name("rgbaBlitFrag")
+            .map_err(|e| format!("missing rgbaBlitFrag: {e}"))?;
+
+        let mut vd = VertexDescriptor::new();
+        vd.attributes.insert(
+            0,
+            VertexAttributeDescriptor::new(VertexFormat::Float2, 0, 0),
+        );
+        vd.attributes.insert(
+            1,
+            VertexAttributeDescriptor::new(VertexFormat::Float2, 8, 0),
+        );
+        let mut layout =
+            VertexBufferLayoutDescriptor::new(Some(std::mem::size_of::<BlitVertex>() as u32));
+        layout.step_function = VertexStepFunction::PerVertex;
+        layout.step_rate = 1;
+        vd.layouts.insert(0, layout);
+
+        let mut desc = RenderPipelineDescriptor::new(StageSource::Function(
+            vert_fn.function_descriptor(),
+        ));
+        desc.fragment = Some(StageSource::Function(frag_fn.function_descriptor()));
+        desc.vertex_descriptor = Some(vd);
+        desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+
+        let pipeline = device
+            .new_render_pipeline_state(&desc, &PipelineOptions::default())
+            .map_err(|e| format!("rgba blit pipeline create failed: {e}"))?;
+
+        let mut sdesc = SamplerDescriptor::new();
+        sdesc.min_filter = SamplerMinMagFilter::Linear;
+        sdesc.mag_filter = SamplerMinMagFilter::Linear;
+        sdesc.mip_filter = SamplerMipFilter::NotMipmapped;
+        sdesc.s_address_mode = SamplerAddressMode::ClampToEdge;
+        sdesc.t_address_mode = SamplerAddressMode::ClampToEdge;
+        sdesc.normalized_coordinates = true;
+        let sampler = device
+            .new_sampler_state(&sdesc)
+            .map_err(|e| format!("rgba blit sampler create failed: {e}"))?;
+
+        let verts: [BlitVertex; 6] = [
+            BlitVertex { pos: [-1.0, -1.0], uv: [0.0, 1.0] },
+            BlitVertex { pos: [ 1.0, -1.0], uv: [1.0, 1.0] },
+            BlitVertex { pos: [ 1.0,  1.0], uv: [1.0, 0.0] },
+            BlitVertex { pos: [-1.0, -1.0], uv: [0.0, 1.0] },
+            BlitVertex { pos: [ 1.0,  1.0], uv: [1.0, 0.0] },
+            BlitVertex { pos: [-1.0,  1.0], uv: [0.0, 0.0] },
+        ];
+        let vbytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                verts.as_ptr() as *const u8,
+                std::mem::size_of_val(&verts),
+            )
+        };
+        let vertex_buffer = device
+            .new_buffer_with_bytes(vbytes, ResourceOptions::shared())
+            .map_err(|e| format!("rgba blit vertex buffer failed: {e}"))?;
+
+        Ok(Self {
+            pipeline,
+            sampler,
+            vertex_buffer,
+            output_textures: std::array::from_fn(|_| None),
+            output_extent: (0, 0),
+        })
+    }
+
+    fn blit_to_rgba(
+        &mut self,
+        device: &Device,
+        queue: &CommandQueue,
+        src: &Texture,
+        dst_w: u32,
+        dst_h: u32,
+        slot: usize,
+        flip_180: bool,
+    ) -> Result<Texture, String> {
+        if dst_w == 0 || dst_h == 0 {
+            return Err("rgba blit zero extent".to_owned());
+        }
+        if self.output_extent != (dst_w, dst_h) {
+            for t in &mut self.output_textures {
+                *t = None;
+            }
+            self.output_extent = (dst_w, dst_h);
+        }
+        if self.output_textures[slot].is_none() {
+            let mut tdesc = TextureDescriptor::texture_2d(
+                PixelFormat::RGBA8Unorm,
+                u64::from(dst_w),
+                u64::from(dst_h),
+                false,
+            );
+            tdesc.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            tdesc.resource_options = ResourceOptions::private();
+            let tex = device
+                .new_texture(&tdesc)
+                .map_err(|e| format!("rgba blit rt alloc failed: {e}"))?;
+            self.output_textures[slot] = Some(tex);
+        }
+        let dst = self.output_textures[slot].as_ref().expect("rt allocated").clone();
+
+        let uniforms = BlitUniforms {
+            flip180: if flip_180 { 1.0 } else { 0.0 },
+            pad: [0.0; 3],
+        };
+        let ubytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                &uniforms as *const BlitUniforms as *const u8,
+                std::mem::size_of::<BlitUniforms>(),
+            )
+        };
+
+        let cmd = queue.command_buffer().map_err(|e| e.to_string())?;
+        let mut rpd = RenderPassDescriptor::new();
+        rpd.color_attachments[0].texture = Some(dst.clone());
+        rpd.color_attachments[0].load_action = LoadAction::DontCare;
+        rpd.color_attachments[0].store_action = StoreAction::Store;
+        let mut enc = cmd.render_command_encoder(&rpd).map_err(|e| e.to_string())?;
+        enc.set_render_pipeline_state(&self.pipeline)
+            .map_err(|e| e.to_string())?;
+        enc.set_viewport(Viewport {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: f64::from(dst_w),
+            height: f64::from(dst_h),
+            znear: 0.0,
+            zfar: 1.0,
+        })
+        .map_err(|e| e.to_string())?;
+        enc.set_cull_mode(CullMode::None);
+        enc.set_vertex_buffer(Some(&self.vertex_buffer), 0, 0)
+            .map_err(|e| e.to_string())?;
+        enc.set_vertex_bytes(ubytes, 1).map_err(|e| e.to_string())?;
+        enc.set_fragment_texture(Some(src), 0)
+            .map_err(|e| e.to_string())?;
+        enc.set_fragment_sampler_state(Some(&self.sampler), 0)
+            .map_err(|e| e.to_string())?;
+        enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
+            .map_err(|e| e.to_string())?;
+        enc.end_encoding().map_err(|e| e.to_string())?;
+        cmd.commit().map_err(|e| e.to_string())?;
+        Ok(dst)
+    }
+}
+
 pub struct OhosSwapchain {
     device: Device,
+    extent: vk::Extent2D,
+    needs_blit: bool,
     staging_textures: [Option<Texture>; MAX_IN_FLIGHT],
     staging_extent: (u32, u32),
+    duo_fold_renderer: Option<DuoFoldRenderer>,
+    duo_fold_init_failed: bool,
+    rgba_blit_renderer: Option<RgbaBlitRenderer>,
+    rgba_blit_init_failed: bool,
     #[cfg_attr(target_os = "android", allow(dead_code))]
     src_ready_semaphores: [vk::Semaphore; MAX_IN_FLIGHT],
     shared: Arc<(Mutex<WorkerShared>, Condvar)>,
@@ -617,8 +1142,14 @@ impl OhosSwapchain {
         Ok((
             Self {
                 device: device.clone(),
+                extent,
+                needs_blit: chosen.needs_blit,
                 staging_textures: std::array::from_fn(|_| None),
                 staging_extent: (0, 0),
+                duo_fold_renderer: None,
+                duo_fold_init_failed: false,
+                rgba_blit_renderer: None,
+                rgba_blit_init_failed: false,
                 src_ready_semaphores,
                 shared,
                 worker: Some(worker),
@@ -757,6 +1288,7 @@ impl OhosSwapchain {
                 src_image,
                 src_width,
                 src_height,
+                src_matches_swapchain: false,
                 overlays,
                 _staging_keepalive: staging,
             });
@@ -782,8 +1314,6 @@ impl OhosSwapchain {
         if src_width == 0 || src_height == 0 {
             return Err("render target texture has zero extent".to_owned());
         }
-        let src_image = unsafe { texture.vk_image() }
-            .ok_or_else(|| "IOSurface texture has no raw VkImage".to_owned())?;
 
         let slot = self.frame_slot;
         let (lock, cvar) = &*self.shared;
@@ -806,6 +1336,45 @@ impl OhosSwapchain {
             }
         }
 
+        let flip_180 = src_width > src_height;
+        LAST_SRC_LANDSCAPE.store(flip_180, std::sync::atomic::Ordering::Release);
+        let (effective_tex, eff_w, eff_h, src_matches_swapchain) = if self.needs_blit
+            && !self.rgba_blit_init_failed
+        {
+            if self.rgba_blit_renderer.is_none() {
+                match RgbaBlitRenderer::new(&self.device) {
+                    Ok(r) => self.rgba_blit_renderer = Some(r),
+                    Err(err) => {
+                        self.rgba_blit_init_failed = true;
+                        eprintln!("[harmonios] rgba blit renderer init failed: {err}");
+                    }
+                }
+            }
+            if let Some(renderer) = self.rgba_blit_renderer.as_mut() {
+                match renderer.blit_to_rgba(
+                    &self.device,
+                    queue,
+                    texture,
+                    self.extent.width,
+                    self.extent.height,
+                    slot,
+                    flip_180,
+                ) {
+                    Ok(rgba_tex) => (rgba_tex, self.extent.width, self.extent.height, true),
+                    Err(err) => {
+                        eprintln!("[harmonios] rgba blit render failed: {err}");
+                        (texture.clone(), src_width, src_height, false)
+                    }
+                }
+            } else {
+                (texture.clone(), src_width, src_height, false)
+            }
+        } else {
+            (texture.clone(), src_width, src_height, false)
+        };
+        let src_image = unsafe { effective_tex.vk_image() }
+            .ok_or_else(|| "IOSurface texture has no raw VkImage".to_owned())?;
+
         let sync_cmd = queue.command_buffer().map_err(|e| e.to_string())?;
         #[cfg(not(target_os = "android"))]
         unsafe { sync_cmd.encode_signal_vk_semaphore(self.src_ready_semaphores[slot]) }
@@ -819,10 +1388,11 @@ impl OhosSwapchain {
                 slot,
                 sync_cmd,
                 src_image,
-                src_width,
-                src_height,
+                src_width: eff_w,
+                src_height: eff_h,
+                src_matches_swapchain,
                 overlays: Vec::new(),
-                _staging_keepalive: texture.clone(),
+                _staging_keepalive: effective_tex,
             });
             cvar.notify_one();
             match &guard.last_status {
@@ -832,6 +1402,41 @@ impl OhosSwapchain {
         };
         self.frame_slot = (slot + 1) % MAX_IN_FLIGHT;
         Ok(status)
+    }
+
+    fn try_render_duo_fold(
+        &mut self,
+        queue: &CommandQueue,
+        src: &Texture,
+        angle_deg: f32,
+    ) -> Option<Texture> {
+        if self.duo_fold_init_failed {
+            return None;
+        }
+        if self.duo_fold_renderer.is_none() {
+            match DuoFoldRenderer::new(&self.device) {
+                Ok(renderer) => {
+                    self.duo_fold_renderer = Some(renderer);
+                }
+                Err(err) => {
+                    self.duo_fold_init_failed = true;
+                    eprintln!("[harmonios] duo fold 3D renderer unavailable, falling back: {err}");
+                    return None;
+                }
+            }
+        }
+        match self
+            .duo_fold_renderer
+            .as_mut()
+            .unwrap()
+            .render_fold(&self.device, queue, src, angle_deg)
+        {
+            Ok(tex) => Some(tex),
+            Err(err) => {
+                eprintln!("[harmonios] duo fold 3D render failed, falling back: {err}");
+                None
+            }
+        }
     }
 
     fn destroy_inner(&mut self) {
@@ -848,6 +1453,8 @@ impl OhosSwapchain {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+        self.duo_fold_renderer = None;
+        self.rgba_blit_renderer = None;
         for tex in &mut self.staging_textures {
             *tex = None;
         }
@@ -894,6 +1501,7 @@ impl PresentCore {
             src_image,
             src_width,
             src_height,
+            src_matches_swapchain,
             overlays,
             _staging_keepalive,
         } = job;
@@ -1035,9 +1643,11 @@ impl PresentCore {
             );
 
             let same_extent = src_width == self.extent.width && src_height == self.extent.height;
-            let flip_180 = src_width > src_height;
-            LAST_SRC_LANDSCAPE.store(flip_180, std::sync::atomic::Ordering::Release);
-            if !self.needs_blit && same_extent && !flip_180 {
+            let flip_180 = !src_matches_swapchain && src_width > src_height;
+            if !src_matches_swapchain {
+                LAST_SRC_LANDSCAPE.store(flip_180, std::sync::atomic::Ordering::Release);
+            }
+            if (src_matches_swapchain || !self.needs_blit) && same_extent && !flip_180 {
                 let region = vk::ImageCopy {
                     src_subresource: subresource_layers,
                     src_offset: vk::Offset3D::default(),
@@ -1137,13 +1747,12 @@ impl PresentCore {
                         ]
                     },
                 };
-                // Use VK_FILTER_LINEAR when scaling from render-scaled resolution to native
-                // XComponent swapchain extent; VK_FILTER_NEAREST when dimensions match 1:1.
-                let filter = if same_extent {
-                    vk::Filter::NEAREST
-                } else {
-                    vk::Filter::LINEAR
-                };
+                // Always use VK_FILTER_LINEAR for vkCmdBlitImage: at 1:1 extent linear
+                // sampling at texel centers is exact, and Huawei Maleoon (HM_GPU) fails
+                // to compile its internal VK_FILTER_NEAREST blit shader ("S0001: No
+                // matching overload for function 'clamp' found"), returning
+                // ERROR_OUT_OF_DEVICE_MEMORY from vkEndCommandBuffer.
+                let filter = vk::Filter::LINEAR;
                 vk_device.cmd_blit_image(
                     cmd,
                     src_image,
@@ -1491,10 +2100,24 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
                 }
             }
         }
-        if direct_scanout && overlays.is_empty() {
-            unsafe { swapchain.present_iosurface_direct(queue, &base_tex) }
+        // If the device is actively folding (0.5°..179.5°), render the live screen through
+        // the GPU 3D dual-quad perspective fold shader so the left half genuinely warps in 3D
+        // around the center spine while the right half stays flat and stationary.
+        let (duo_angle, _duo_posture, _duo_crease) = crate::darwin::iokit_sim::duo_state_snapshot();
+        let fold_active = duo_angle > 0.5 && duo_angle < 179.5;
+        let effective_tex = if fold_active {
+            match swapchain.try_render_duo_fold(queue, &base_tex, duo_angle) {
+                Some(folded) => folded,
+                None => base_tex,
+            }
         } else {
-            unsafe { swapchain.present_with_overlays(queue, &base_tex, &overlays) }
+            base_tex
+        };
+
+        if !fold_active && direct_scanout && overlays.is_empty() {
+            unsafe { swapchain.present_iosurface_direct(queue, &effective_tex) }
+        } else {
+            unsafe { swapchain.present_with_overlays(queue, &effective_tex, &overlays) }
         }
     })
 }
@@ -1576,6 +2199,28 @@ mod tests {
             choose_present_mode(&[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::IMMEDIATE]),
             vk::PresentModeKHR::FIFO
         );
+    }
+
+    #[test]
+    fn rgba_blit_msl_compiles_to_valid_air_and_library() {
+        let air = crate::msl_compiler::compile_msl_to_air(RGBA_BLIT_MSL)
+            .expect("RGBA_BLIT_MSL must compile to LLVM AIR v2");
+        assert!(!air.is_empty());
+        let lib = metal2vulkan::library::Library::from_air(&air)
+            .expect("RGBA_BLIT_MSL AIR must parse in metal2vulkan");
+        assert!(lib.function("rgbaBlitVert").is_ok());
+        assert!(lib.function("rgbaBlitFrag").is_ok());
+    }
+
+    #[test]
+    fn duo_fold_msl_compiles_to_valid_air_and_library() {
+        let air = crate::msl_compiler::compile_msl_to_air(DUO_FOLD_MSL)
+            .expect("DUO_FOLD_MSL must compile to LLVM AIR v2");
+        assert!(!air.is_empty());
+        let lib = metal2vulkan::library::Library::from_air(&air)
+            .expect("DUO_FOLD_MSL AIR must parse in metal2vulkan");
+        assert!(lib.function("duoFoldVert").is_ok());
+        assert!(lib.function("duoFoldFrag").is_ok());
     }
 
     #[test]
