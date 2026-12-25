@@ -79,6 +79,15 @@ struct FastSvcStubPool {
 }
 
 impl FastSvcStubPool {
+    fn from_gaps(free_gaps: Vec<(u64, u64)>, max_pages: usize) -> Self {
+        Self {
+            free_gaps,
+            pages: Vec::new(),
+            rewritten_sites: 0,
+            max_pages,
+        }
+    }
+
     fn new(c: &CacheSet, ranges: &[Range], max_pages: usize) -> Self {
         let limit = round(c.region_size).saturating_sub(PAGE);
         let mut occupied: Vec<(u64, u64)> = Vec::new();
@@ -1289,8 +1298,8 @@ pub fn pack_with_shared_text(
         // Reserve PHDR slots for fast_svc + FEAT_CSSC trampoline stub pages (and
         // ~60-80 Shared-TEXT ADRP stub chunks while staying within HarmonyOS's
         // strict 16 KiB ELF program-header table limit).
-        let stub_page_headroom: usize = if shared_text.is_some() { 96 } else { 48 };
-        let target_ranges = max_ranges.saturating_sub(stub_page_headroom).max(160);
+        let stub_page_headroom: usize = if shared_text.is_some() { 120 } else { 48 };
+        let target_ranges = max_ranges.saturating_sub(stub_page_headroom).max(140);
         ranges = match coalesce(&c, ranges.clone(), target_ranges) {
             Ok(r) => r,
             Err(_) => coalesce(&c, ranges, max_ranges)?,
@@ -1943,6 +1952,17 @@ pub fn pack_with_shared_text(
         );
 
         st_audit.stub_bytes_total = st_pool.total_stub_bytes();
+        // Capture the ~2.9 GB of remaining unmapped PrivateData VA gaps AFTER
+        // `st_pool` finishes (already excluding all RX ranges, `fast_svc_pool`
+        // pages, `all_data_const_va_ranges`, and `st_pool` chunks) so the
+        // post-Shared-TEXT CSSC pass can place 4 MiB stub chunks within +-120 MiB
+        // of EVERY subcache without ever overlapping.
+        let cssc_gaps: Vec<(u64, u64)> = st_pool
+            .remaining_free_gaps()
+            .iter()
+            .filter(|&&(s, e)| s >= c.preferred_base && e > s)
+            .map(|&(s, e)| (s - c.preferred_base, e - c.preferred_base))
+            .collect();
         let mut stub_chunks_meta = Vec::new();
         for (k, mut chunk) in st_pool.into_chunks().into_iter().enumerate() {
             if chunk.stub_count == 0 {
@@ -1981,21 +2001,6 @@ pub fn pack_with_shared_text(
         // ADRP stub gaps within +-127 MiB, while consuming leftover VA gaps
         // and PHDR slots to eliminate ARMv8.9 CSSC SIGILL traps on Kirin CPUs.
         if pac_mode == pacstrip::PacMode::Strip {
-            let mut cur_ranges: Vec<Range> = range_pieces.iter().map(|(r, _)| r.clone()).collect();
-            for p in &fast_svc_pool.pages {
-                cur_ranges.push(Range {
-                    address: c.preferred_base + p.offset,
-                    offset: p.offset,
-                    size: p.bytes.len() as u64,
-                    path: PathBuf::from("<fast-svc-trampoline>"),
-                    file_offset: 0,
-                    protection: 5,
-                    initial_protection: 5,
-                    data_offset: None,
-                    original_sha256: String::new(),
-                    packed_sha256: String::new(),
-                });
-            }
             let used_exec = range_pieces
                 .iter()
                 .filter(|(r, _)| r.data_offset.is_none())
@@ -2005,7 +2010,7 @@ pub fn pack_with_shared_text(
                 .map(|m| ((m.saturating_sub(64) / 56) as usize).saturating_sub(used_exec + 12))
                 .unwrap_or(16);
             if max_cssc_pages > 0 {
-                let mut cssc_pool = FastSvcStubPool::new(&c, &cur_ranges, max_cssc_pages);
+                let mut cssc_pool = FastSvcStubPool::from_gaps(cssc_gaps, max_cssc_pages);
                 let mut st_cssc_rewritten: usize = 0;
                 let mut st_cssc_skipped: usize = 0;
                 for (r, piece) in &mut range_pieces {

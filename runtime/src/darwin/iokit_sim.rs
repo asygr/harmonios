@@ -1752,7 +1752,7 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
             ("IOProviderClass", OsValue::str("AppleARMIODevice")),
             ("IOUserClientClass", OsValue::str("IOMobileFramebufferUserClient")),
             ("IOMFBDisplayExternal", OsValue::Bool(false)),
-            ("IOMFBDisplayRefresh", OsValue::num32(120)),
+            ("IOMFBDisplayRefresh", iomfb_display_refresh_dict(120)),
             ("NormalModeHeight", OsValue::num32(h)),
             ("NormalModeWidth", OsValue::num32(w)),
             ("DotPitch", OsValue::num32(ppi)),
@@ -2287,6 +2287,20 @@ fn prune_unbacked_display_subsystems(reg: &mut SimRegistry) {
     }
 }
 
+fn iomfb_display_refresh_dict(hz: u32) -> OsValue {
+    let rate = u64::from(hz.max(1));
+    let fixed = (1u64 << 32) / rate;
+    let ticks = 24_000_000u64 / rate;
+    OsValue::dict(vec![
+        ("displayMinRefreshInterval", OsValue::num64(fixed)),
+        ("displayMaxRefreshInterval", OsValue::num64(fixed)),
+        ("displayMinRefreshIntervalMachTime", OsValue::num64(ticks)),
+        ("displayMaxRefreshIntervalMachTime", OsValue::num64(ticks)),
+        ("displayRefreshStep", OsValue::num64(0)),
+        ("displayRefreshStepMachTime", OsValue::num64(0)),
+    ])
+}
+
 fn sync_display_timing(reg: &mut SimRegistry) {
     let metrics = render_display_metrics();
     let w = metrics.render_width;
@@ -2355,7 +2369,7 @@ fn sync_display_timing(reg: &mut SimRegistry) {
             OsValue::num32(if w > h { 0 } else { 3 }),
         );
         if hz > 0 {
-            dict_set(props, "IOMFBDisplayRefresh", OsValue::num32(hz));
+            dict_set(props, "IOMFBDisplayRefresh", iomfb_display_refresh_dict(hz));
         }
         let mut has_timing_elements = false;
         for (k, v) in props.iter_mut() {

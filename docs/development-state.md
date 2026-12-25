@@ -16,10 +16,13 @@
   - **真机实测（`v1001478`）**：`BOOT_READY` 从 `107.8s` 降至 **`70.8s`**（`-37.0s`），宿主 `sys` 占用从 `697%` 降至 `270%`，桌面与 `Settings` 滑屏恢复至稳定 **`59.9–60.4 fps`**（`dtUs p50 = 16.5–16.7ms`，`bbMs = 1.55ms/帧`，`presentUs = 0.55ms/帧`）。
 - **3. Phase ③ 进展与未竟瓶颈（按实记录）**：
   - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：补齐与 `execution_probe.cpp` 一致的 LTPO `60Hz → 120Hz` 能力探测提升（仅存在 `libnative_display_soloist.so` 时生效，兼容老 60Hz 机型）。
-  - **踩坑记录**：`iPhone19,4` 强依赖 `display_scale = 3`（`@3x`），强切 `804×1808 @2x`（`v1001479`）会导致 `backboardd` `frames=0`；启动簇从 `16` 页（256 KiB）缩小到 `4` 页（64 KiB，`v1001481`）虽将 `rebased` 减半、`MemAvail` 升至 `3.46 GB`，但 VMA 增至 `59,541` 且总启动反慢至 `82.9s`，已回退为 `16` 页。
-  - **后续继续冲刺 `<35s` 启动与 `120 fps` 的两大明确抓手**：
-    1. `iPhone19,4` 独立 `iossystm` 二进制（`off=0x14c6db308` `CNT` / `0x236fb4308` `CTZ`，位于 4 GB 共享缓存之外）仍有约 `750k` 次 CSSC `SIGILL`，需在 `iossystm` 打包侧也接入 CSSC 降级，并优化启动期 `32k` 次 `mprotect` `mmap_lock` 串行开销。
-    2. `iPhone19,4`（ProMotion VRR 机型）在 `bbMs + presentUs = 2.1ms`、`vsyncHz=120` 下仍以 `divisor=2`（`60.4 fps`）节拍提交帧，需进一步排查 `IOMobileFramebuffer` VRR/ProMotion 时序表（如 `sel=57/74/79`）或 `QuartzCore` VRR 策略以解锁 `100–120 fps`。
+  - **真机实测（`v1001484`–`v1001486` 补充）**：
+    - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)：将 `IOMFBDisplayRefresh` 从错误的 `u32(120)` 修正为 iOS 27 `QuartzCore` 要求的 6 字段 64 位 `OSDictionary`（`displayMinRefreshInterval` / `displayMaxRefreshInterval` 32.32 定点秒数 + 24 MHz Mach ticks + `displayRefreshStep=0`），`v1001484` 实测打破 60Hz 墙至 **`anim=17/65.9fps`**（`v1001486` 桌面连续滑屏 `60.0–61.2 fps`）。
+    - [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)：`stub_page_headroom` 提升至 `120`，且 `post-CSSC` 改用 `FastSvcStubPool::from_gaps(st_pool.remaining_free_gaps())` 复用 2.9 GB 未映射 `PrivateData` 空洞，**启动全程 `SIGILL_HOT` 从 `200 万+` 降至 `0` 条（<25 万）**，`0x14c6db308` / `0x236fb4308` 高偏移子缓存 `SIGILL` 全部清零。
+  - **踩坑记录**：`iPhone19,4` 只要 `render_scale != 1.0`（无论 `804×1808 @2x` 还是 `992×2230 @3x`）`backboardd` 都不发起 `SwapBegin`（`frames=0`），故保持原生 `1.0×`；启动簇缩小到 `4` 页（64 KiB，`v1001481`）虽将 `rebased` 减半、`MemAvail` 升至 `3.46 GB`，但 VMA 增至 `59,541` 且总启动反慢至 `82.9s`，已回退为 `16` 页。
+  - **后续继续冲刺 `<35s` 启动与原生 3K `120 fps` 的两大硬件/框架抓手**：
+    1. 启动期 `32k` 次 `HmDataPager::Fault` `mprotect` 串行 `mmap_lock` 仍是 `BOOT_READY = 70.8–88.5s` 的最大固定开销（后续可探索启动期批量预映射热簇以减少 `mprotect` 次数）。
+    2. 原生 3K `1272×2860 @3x`（364 万像素 × 3.4 渲染通道 = 1,250 万像素/帧）下 Maleoon 920C 在多通道液态玻璃滑屏时 GPU 同步等待 `sw = 8.9–15.5ms` 略超 `8.33ms` 120Hz 预算，需进一步优化 `metal2vulkan` 渲染通道合并或降低 `iPhone19,4` 液态玻璃离屏模糊开销。
 
 ### 2026-12-25 Shared-`__TEXT` + Private-`__DATA` AOT 引擎真机完整桌面渲染、60fps 滑屏与 **111 并发真实 iOS 进程**压测突破（`MRT-AL10` / iOS 27.3 `24C69` / `v1001467`–`v1001469`）
 
