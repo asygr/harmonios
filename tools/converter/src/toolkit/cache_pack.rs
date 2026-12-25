@@ -201,7 +201,9 @@ impl FastSvcStubPool {
         let is_reg = (insn & 0x7fe0_f000) == 0x1ac0_6000;
         let is_imm = (insn & 0x7ff0_0000) == 0x11c0_0000;
         let is_ctz = (insn & 0x7fff_fc00) == 0x5ac0_1800;
-        if !is_reg && !is_imm && !is_ctz {
+        let is_cnt = (insn & 0x7fff_fc00) == 0x5ac0_1c00;
+        let is_abs = (insn & 0x7fff_fc00) == 0x5ac0_2000;
+        if !is_reg && !is_imm && !is_ctz && !is_cnt && !is_abs {
             return None;
         }
         let sf = (insn >> 31) != 0;
@@ -222,7 +224,7 @@ impl FastSvcStubPool {
                         <= FAST_SVC_MAX_BRANCH_DIST
             });
             if page_idx.is_none() && self.pages.len() < self.max_pages {
-                page_idx = self.alloc_stub_page_near(site_off, &[0x40000, 0x10000, PAGE]);
+                page_idx = self.alloc_stub_page_near(site_off, &[0x40_0000, 0x10_0000, 0x4_0000, 0x1_0000, PAGE]);
             }
             let page = &mut self.pages[page_idx?];
             let stub_off = page.offset + page.next_slot as u64;
@@ -234,6 +236,97 @@ impl FastSvcStubPool {
             page.bytes[slot..slot + 4].copy_from_slice(&rbit.to_le_bytes());
             page.bytes[slot + 4..slot + 8].copy_from_slice(&clz.to_le_bytes());
             page.bytes[slot + 8..slot + 12].copy_from_slice(&back_b.to_le_bytes());
+            page.next_slot += stub_bytes;
+            self.rewritten_sites += 1;
+            return Some((site_b, stub_off));
+        }
+        if is_cnt {
+            // CNT <d>, <n> (scalar popcount) lowers to NEON CNT+ADDV preserving q16 & NZCV:
+            //   sub sp, sp, #16; str q16, [sp]; fmov d16/s16, xN/wN;
+            //   cnt v16.8b, v16.8b; addv b16, v16.8b; fmov wD, s16;
+            //   ldr q16, [sp]; add sp, sp, #16; b ret
+            let stub_words = 9usize;
+            let stub_bytes = stub_words * 4;
+            let ret_off = site_off.checked_add(4)?;
+            let mut page_idx = self.pages.iter().position(|p| {
+                p.next_slot + stub_bytes <= p.bytes.len()
+                    && (p.offset + p.next_slot as u64).abs_diff(site_off)
+                        <= FAST_SVC_MAX_BRANCH_DIST
+            });
+            if page_idx.is_none() && self.pages.len() < self.max_pages {
+                page_idx = self.alloc_stub_page_near(site_off, &[0x40_0000, 0x10_0000, 0x4_0000, 0x1_0000, PAGE]);
+            }
+            let page = &mut self.pages[page_idx?];
+            let stub_off = page.offset + page.next_slot as u64;
+            let site_b = encode_arm64_b(site_off, stub_off)?;
+            let back_b = encode_arm64_b(stub_off + 8 * 4, ret_off)?;
+            let fmov_in = (if sf { 0x9e67_0010u32 } else { 0x1e27_0010u32 }) | (rn << 5);
+            let words: [u32; 9] = [
+                0xd100_43ff,       // sub sp, sp, #16
+                0x3d80_03f0,       // str q16, [sp]
+                fmov_in,           // fmov d16/s16, xN/wN
+                0x0e20_5a10,       // cnt v16.8b, v16.8b
+                0x0e31_ba10,       // addv b16, v16.8b
+                0x1e26_0200 | rd,  // fmov wD, s16
+                0x3dc0_03f0,       // ldr q16, [sp]
+                0x9100_43ff,       // add sp, sp, #16
+                back_b,            // b ret
+            ];
+            let slot = page.next_slot;
+            for (i, w) in words.iter().enumerate() {
+                page.bytes[slot + i * 4..slot + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            page.next_slot += stub_bytes;
+            self.rewritten_sites += 1;
+            return Some((site_b, stub_off));
+        }
+        if is_abs {
+            // ABS <d>, <n> lowers to cmp <rn>, #0; csneg <rd>, <rn>, <rn>, pl (preserving NZCV).
+            let stub_words = 11usize;
+            let stub_bytes = stub_words * 4;
+            let ret_off = site_off.checked_add(4)?;
+            let mut page_idx = self.pages.iter().position(|p| {
+                p.next_slot + stub_bytes <= p.bytes.len()
+                    && (p.offset + p.next_slot as u64).abs_diff(site_off)
+                        <= FAST_SVC_MAX_BRANCH_DIST
+            });
+            if page_idx.is_none() && self.pages.len() < self.max_pages {
+                page_idx = self.alloc_stub_page_near(site_off, &[0x40_0000, 0x10_0000, 0x4_0000, 0x1_0000, PAGE]);
+            }
+            let page = &mut self.pages[page_idx?];
+            let stub_off = page.offset + page.next_slot as u64;
+            let site_b = encode_arm64_b(site_off, stub_off)?;
+            let back_b = encode_arm64_b(stub_off + 10 * 4, ret_off)?;
+            let mut t1 = 16u32;
+            for r in [16u32, 17, 15, 14] {
+                if r != rd && r != rn {
+                    t1 = r;
+                    break;
+                }
+            }
+            let cmp0 = (if sf { 0xf100_001fu32 } else { 0x7100_001fu32 }) | (rn << 5);
+            let csneg = (if sf { 0xda80_0400u32 } else { 0x5a80_0400u32 })
+                | (rn << 16)
+                | (5u32 << 12) // PL (N == 0, >= 0)
+                | (rn << 5)
+                | rd;
+            let words: [u32; 11] = [
+                0xd100_43ff,        // sub sp, sp, #16
+                0xf900_03e0 | t1,   // str x<t1>, [sp]
+                0xd53b_4200 | t1,   // mrs x<t1>, nzcv
+                0xf900_07e0 | t1,   // str x<t1>, [sp, #8]
+                cmp0,               // cmp <rn>, #0
+                csneg,              // csneg <rd>, <rn>, <rn>, pl
+                0xf940_07e0 | t1,   // ldr x<t1>, [sp, #8]
+                0xd51b_4200 | t1,   // msr nzcv, x<t1>
+                0xf940_03e0 | t1,   // ldr x<t1>, [sp]
+                0x9100_43ff,        // add sp, sp, #16
+                back_b,             // b ret
+            ];
+            let slot = page.next_slot;
+            for (i, w) in words.iter().enumerate() {
+                page.bytes[slot + i * 4..slot + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
             page.next_slot += stub_bytes;
             self.rewritten_sites += 1;
             return Some((site_b, stub_off));
@@ -1196,7 +1289,7 @@ pub fn pack_with_shared_text(
         // Reserve PHDR slots for fast_svc + FEAT_CSSC trampoline stub pages (and
         // ~60-80 Shared-TEXT ADRP stub chunks while staying within HarmonyOS's
         // strict 16 KiB ELF program-header table limit).
-        let stub_page_headroom: usize = if shared_text.is_some() { 80 } else { 48 };
+        let stub_page_headroom: usize = if shared_text.is_some() { 96 } else { 48 };
         let target_ranges = max_ranges.saturating_sub(stub_page_headroom).max(160);
         ranges = match coalesce(&c, ranges.clone(), target_ranges) {
             Ok(r) => r,
@@ -1323,9 +1416,16 @@ pub fn pack_with_shared_text(
         breaks.insert(c.preferred_base + o, im as u32);
     }
     let exec_range_count = ranges.iter().filter(|r| r.data_offset.is_none()).count();
-    let max_fast_svc_pages = limit
-        .map(|m| ((m.saturating_sub(64) / 56) as usize).saturating_sub(exec_range_count + 7))
-        .unwrap_or(16);
+    let max_fast_svc_pages = {
+        let raw = limit
+            .map(|m| ((m.saturating_sub(64) / 56) as usize).saturating_sub(exec_range_count + 7))
+            .unwrap_or(32);
+        if shared_text.is_some() {
+            raw.min(16)
+        } else {
+            raw
+        }
+    };
     let mut fast_svc_pool = FastSvcStubPool::new(&c, &ranges, max_fast_svc_pages);
     let mut cssc_rewritten: usize = 0;
     let mut cssc_skipped: usize = 0;
@@ -1418,36 +1518,13 @@ pub fn pack_with_shared_text(
                             format!("mrs x{reg}, tpidr_el0"),
                             format!("mov x{reg}, #0"),
                         ))
-                    } else if pac_mode == pacstrip::PacMode::Strip
+                    } else if shared_text.is_none()
+                        && pac_mode == pacstrip::PacMode::Strip
                         && ((w & 0x7fe0_f000) == 0x1ac0_6000
                             || (w & 0x7ff0_0000) == 0x11c0_0000
-                            || (w & 0x7fff_fc00) == 0x5ac0_1800)
-                        && image.as_deref().is_some_and(|p| {
-                            p.contains("CoreFoundation.framework")
-                                || p.contains("CoreServicesStore.framework")
-                                || p.contains("libsystem_malloc.dylib")
-                                || p.contains("libdispatch.dylib")
-                                || p.contains("libsystem_c.dylib")
-                                || p == "/usr/lib/dyld"
-                                || p.contains("vImage.framework")
-                                || p.contains("libcompression.dylib")
-                                || p.contains("libc++abi.dylib")
-                                || p.contains("libFontParser.dylib")
-                                || p.contains("IconServices.framework")
-                                || p.contains("CoreGraphics.framework")
-                                || p.contains("Foundation.framework")
-                                || p.contains("SpringBoardHome.framework")
-                                || p.contains("CoreSVG.framework")
-                                || p.contains("CMCapture.framework")
-                                || p.contains("QuartzCore.framework")
-                                || p.contains("libswiftCore.dylib")
-                                || p.contains("libicucore.A.dylib")
-                                || p.contains("CoreServicesInternal.framework")
-                                || p.contains("AccessibilityUtilities.framework")
-                                || p.contains("AXCoreUtilities.framework")
-                                || p.contains("CoreImage.framework")
-                                || p.contains("libobjc.A.dylib")
-                        })
+                            || (w & 0x7fff_fc00) == 0x5ac0_1800
+                            || (w & 0x7fff_fc00) == 0x5ac0_1c00
+                            || (w & 0x7fff_fc00) == 0x5ac0_2000)
                     {
                         match fast_svc_pool.alloc_cssc_stub(at - c.preferred_base, w) {
                             Some((branch_insn, stub_off)) => {
@@ -1636,6 +1713,7 @@ pub fn pack_with_shared_text(
         // 32-bit RelativeDirectPointer additions targeting PrivateData are
         // normalized from nominal 0x61... to per-process compact 0x62... pointers.
         let mut relptr_norm_ranges: Vec<(u64, u64)> = Vec::new();
+        let mut objc_text_ranges: Vec<(u64, u64)> = Vec::new();
         for img in &c.images {
             let p = img.path.as_str();
             if p.ends_with("/libswiftCore.dylib")
@@ -1646,6 +1724,14 @@ pub fn pack_with_shared_text(
                     for s in &meta.sections {
                         if s.name == "__text" && s.size > 0 {
                             relptr_norm_ranges.push((s.address, s.address + s.size));
+                        }
+                    }
+                }
+            } else if p.ends_with("/libobjc.A.dylib") {
+                if let Ok(meta) = cache::image(&c, img.address) {
+                    for s in &meta.sections {
+                        if s.name == "__text" && s.size > 0 {
+                            objc_text_ranges.push((s.address, s.address + s.size));
                         }
                     }
                 }
@@ -1672,6 +1758,34 @@ pub fn pack_with_shared_text(
             }
         }
         let mut dyld_wrapped_count = 0usize;
+
+        // Collect hot libswiftCore / libobjc entry points whose nominal `x0`/`x1`
+        // PrivateData arguments caused ~90% of SpringBoard & daemon SIGSEGVs
+        // (`swift_getTypeContextDescriptor`, `swift_conformsToProtocol2`,
+        // `objc_retain`, `objc_release`, `objc_autorelease`). Wrapping them
+        // with `alloc_nominal_arg_to_compact_stub` resolves nominal pointers in
+        // ~5 ns (1 ns fast-path for already-compact/heap pointers) instead of
+        // ~15 us SIGSEGV kernel roundtrips.
+        let mut nominal_arg_entries: Vec<(u64, u8)> = Vec::new();
+        for (dylib, sym, arg_reg) in [
+            ("/usr/lib/swift/libswiftCore.dylib", "_swift_getTypeContextDescriptor", 0u8),
+            ("/usr/lib/swift/libswiftCore.dylib", "_swift_conformsToProtocol2", 0u8),
+            ("/usr/lib/swift/libswiftCore.dylib", "_swift_conformsToProtocol", 0u8),
+            ("/usr/lib/swift/libswiftCore.dylib", "_swift_conformsToProtocolCommon", 0u8),
+            ("/usr/lib/swift/libswiftCore.dylib", "_swift_checkMetadataState", 1u8),
+            ("/usr/lib/libobjc.A.dylib", "_objc_retain", 0u8),
+            ("/usr/lib/libobjc.A.dylib", "_objc_release", 0u8),
+            ("/usr/lib/libobjc.A.dylib", "_objc_autorelease", 0u8),
+        ] {
+            if let Ok(va) = cache::code_export(&c, dylib, sym) {
+                if !nominal_arg_entries.iter().any(|&(v, _)| v == va)
+                    && !dyld_compact_arg_entries.iter().any(|&(v, _)| v == va)
+                {
+                    nominal_arg_entries.push((va, arg_reg));
+                }
+            }
+        }
+        let mut nominal_arg_wrapped_count = 0usize;
 
         for (r, piece) in &mut range_pieces {
             if r.protection & 4 == 0 || r.data_offset.is_some() {
@@ -1726,17 +1840,106 @@ pub fn pack_with_shared_text(
                     }
                 }
             }
+            for &(fn_va, arg_reg) in &nominal_arg_entries {
+                if fn_va >= r.address && fn_va + 4 <= r.address + r.size {
+                    let off = (fn_va - r.address) as usize;
+                    let orig_w = u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+                    if let Ok((branch_w, _)) =
+                        st_pool.alloc_nominal_arg_to_compact_stub(fn_va, orig_w, arg_reg)
+                    {
+                        b[off..off + 4].copy_from_slice(&branch_w.to_le_bytes());
+                        modified = true;
+                        nominal_arg_wrapped_count += 1;
+                    }
+                }
+            }
+            // Pattern-matched internal libswiftCore metadata-reader hotspots
+            // (version-independent, zero hardcoded offsets; account for ~75% of
+            // all SpringBoard SIGSEGVs during Shared-TEXT boot):
+            //   A: `mov x19, x8; ldr x8, [x0]` (`0xaa0803f3`, `0xf9400008`)
+            //   B: `mov x19, x0; ldr x8, [x0]; sub x8, x8, #0x800`
+            //      (`0xaa0003f3`, `0xf9400008`, `0xd1200108`)
+            // Patch at the `mov x19, ...` instruction so `x0` is normalized to
+            // compact BEFORE `x19` copies it (and before `ldr x8, [x0]`).
+            for &(rn_start, rn_end) in &relptr_norm_ranges {
+                let start = rn_start.max(r.address);
+                let end = (rn_end).min(r.address + r.size);
+                if end < start + 12 {
+                    continue;
+                }
+                let lo = ((start - r.address) as usize) & !3;
+                let hi = ((end - r.address) as usize) & !3;
+                let mut pos = lo;
+                while pos + 12 <= hi {
+                    let w0 = u32::from_le_bytes(b[pos..pos + 4].try_into().unwrap());
+                    let w1 = u32::from_le_bytes(b[pos + 4..pos + 8].try_into().unwrap());
+                    let w2 = u32::from_le_bytes(b[pos + 8..pos + 12].try_into().unwrap());
+                    let is_pat_a = w0 == 0xaa08_03f3 && w1 == 0xf940_0008;
+                    let is_pat_b = w0 == 0xaa00_03f3 && w1 == 0xf940_0008 && w2 == 0xd120_0108;
+                    if is_pat_a || is_pat_b {
+                        let site_va = r.address + pos as u64;
+                        if let Ok((branch_w, _)) =
+                            st_pool.alloc_nominal_arg_to_compact_stub(site_va, w0, 0)
+                        {
+                            b[pos..pos + 4].copy_from_slice(&branch_w.to_le_bytes());
+                            modified = true;
+                            nominal_arg_wrapped_count += 1;
+                            pos += 8;
+                            continue;
+                        }
+                    }
+                    pos += 4;
+                }
+            }
+            // Pattern C in libobjc.A.dylib (`add x8, x19, #0x18; cmp x0, #0;
+            // csel x8, x8, x0, eq; ldr x8, [x8]` — ~15% of SpringBoard boot
+            // SIGSEGVs). Patch `ldr x8, [x8]` with `arg_reg = 8` (flags are
+            // immediately overwritten by the following `ands x19, x8, #~3`).
+            for &(ob_start, ob_end) in &objc_text_ranges {
+                let start = ob_start.max(r.address);
+                let end = ob_end.min(r.address + r.size);
+                if end < start + 16 {
+                    continue;
+                }
+                let lo = ((start - r.address) as usize) & !3;
+                let hi = ((end - r.address) as usize) & !3;
+                let mut pos = lo;
+                while pos + 16 <= hi {
+                    let w0 = u32::from_le_bytes(b[pos..pos + 4].try_into().unwrap());
+                    let w1 = u32::from_le_bytes(b[pos + 4..pos + 8].try_into().unwrap());
+                    let w2 = u32::from_le_bytes(b[pos + 8..pos + 12].try_into().unwrap());
+                    let w3 = u32::from_le_bytes(b[pos + 12..pos + 16].try_into().unwrap());
+                    if w0 == 0x9100_6268
+                        && w1 == 0xf100_001f
+                        && w2 == 0x9a80_0108
+                        && w3 == 0xf940_0108
+                    {
+                        let site_va = r.address + (pos + 12) as u64;
+                        if let Ok((branch_w, _)) =
+                            st_pool.alloc_nominal_arg_to_compact_stub(site_va, w3, 8)
+                        {
+                            b[pos + 12..pos + 16].copy_from_slice(&branch_w.to_le_bytes());
+                            modified = true;
+                            nominal_arg_wrapped_count += 1;
+                            pos += 16;
+                            continue;
+                        }
+                    }
+                    pos += 4;
+                }
+            }
             if modified {
                 r.packed_sha256 = hash(&b);
                 write(piece, &b)?;
             }
         }
         eprintln!(
-            "Shared-TEXT relptr normalization: ranges={} rewritten={} skipped_x30_live={} dyld_swift_wrapped={}",
+            "Shared-TEXT relptr normalization: ranges={} rewritten={} skipped_x30_live={} dyld_swift_wrapped={} nominal_arg_wrapped={}",
             relptr_norm_ranges.len(),
             total_relptr_rewritten,
             total_relptr_skipped,
-            dyld_wrapped_count
+            dyld_wrapped_count,
+            nominal_arg_wrapped_count
         );
 
         st_audit.stub_bytes_total = st_pool.total_stub_bytes();
@@ -1771,6 +1974,113 @@ pub fn pack_with_shared_text(
                 },
                 piece,
             ));
+        }
+
+        // Post-Shared-TEXT best-effort global FEAT_CSSC lowering pass: runs
+        // AFTER `st_pool` so CSSC trampolines can never starve Shared-TEXT
+        // ADRP stub gaps within +-127 MiB, while consuming leftover VA gaps
+        // and PHDR slots to eliminate ARMv8.9 CSSC SIGILL traps on Kirin CPUs.
+        if pac_mode == pacstrip::PacMode::Strip {
+            let mut cur_ranges: Vec<Range> = range_pieces.iter().map(|(r, _)| r.clone()).collect();
+            for p in &fast_svc_pool.pages {
+                cur_ranges.push(Range {
+                    address: c.preferred_base + p.offset,
+                    offset: p.offset,
+                    size: p.bytes.len() as u64,
+                    path: PathBuf::from("<fast-svc-trampoline>"),
+                    file_offset: 0,
+                    protection: 5,
+                    initial_protection: 5,
+                    data_offset: None,
+                    original_sha256: String::new(),
+                    packed_sha256: String::new(),
+                });
+            }
+            let used_exec = range_pieces
+                .iter()
+                .filter(|(r, _)| r.data_offset.is_none())
+                .count()
+                + fast_svc_pool.pages.len();
+            let max_cssc_pages = limit
+                .map(|m| ((m.saturating_sub(64) / 56) as usize).saturating_sub(used_exec + 12))
+                .unwrap_or(16);
+            if max_cssc_pages > 0 {
+                let mut cssc_pool = FastSvcStubPool::new(&c, &cur_ranges, max_cssc_pages);
+                let mut st_cssc_rewritten: usize = 0;
+                let mut st_cssc_skipped: usize = 0;
+                for (r, piece) in &mut range_pieces {
+                    if r.protection & 4 == 0
+                        || r.data_offset.is_some()
+                        || r.path.to_str().is_some_and(|s| s.starts_with('<'))
+                    {
+                        continue;
+                    }
+                    let mut b = std::fs::read(&*piece).map_err(|e| e.to_string())?;
+                    let mut modified = false;
+                    for &(a, n, _) in &code {
+                        let start = a.max(r.address);
+                        let end = (a + n).min(r.address + r.size);
+                        if end <= start {
+                            continue;
+                        }
+                        let lo = ((start - r.address) as usize) & !3;
+                        let hi = ((end - r.address) as usize) & !3;
+                        let mut pos = lo;
+                        while pos + 4 <= hi {
+                            let w = u32::from_le_bytes(b[pos..pos + 4].try_into().unwrap());
+                            if (w & 0x7fe0_f000) == 0x1ac0_6000
+                                || (w & 0x7ff0_0000) == 0x11c0_0000
+                                || (w & 0x7fff_fc00) == 0x5ac0_1800
+                                || (w & 0x7fff_fc00) == 0x5ac0_1c00
+                                || (w & 0x7fff_fc00) == 0x5ac0_2000
+                            {
+                                let site_off = (r.address + pos as u64) - c.preferred_base;
+                                match cssc_pool.alloc_cssc_stub(site_off, w) {
+                                    Some((branch_insn, _)) => {
+                                        b[pos..pos + 4].copy_from_slice(&branch_insn.to_le_bytes());
+                                        modified = true;
+                                        st_cssc_rewritten += 1;
+                                    }
+                                    None => {
+                                        st_cssc_skipped += 1;
+                                    }
+                                }
+                            }
+                            pos += 4;
+                        }
+                    }
+                    if modified {
+                        r.packed_sha256 = hash(&b);
+                        write(piece, &b)?;
+                    }
+                }
+                eprintln!(
+                    "Shared-TEXT post-CSSC lowering: maxPages={max_cssc_pages} usedPages={} rewritten={st_cssc_rewritten} skipped={st_cssc_skipped}",
+                    cssc_pool.pages.len()
+                );
+                for (k, mut p) in cssc_pool.pages.into_iter().enumerate() {
+                    let used_aligned = round(p.next_slot as u64).max(PAGE) as usize;
+                    p.bytes.truncate(used_aligned);
+                    let sha = hash(&p.bytes);
+                    let piece = out.join(format!("pages-post-cssc-{k:02}.bin"));
+                    write(&piece, &p.bytes)?;
+                    range_pieces.push((
+                        Range {
+                            address: c.preferred_base + p.offset,
+                            offset: p.offset,
+                            size: p.bytes.len() as u64,
+                            path: PathBuf::from("<post-cssc-stub>"),
+                            file_offset: 0,
+                            protection: 5,
+                            initial_protection: 5,
+                            data_offset: None,
+                            original_sha256: sha.clone(),
+                            packed_sha256: sha,
+                        },
+                        piece,
+                    ));
+                }
+            }
         }
 
         let tls_delta_x18_offset = match st_opts.tls_source {

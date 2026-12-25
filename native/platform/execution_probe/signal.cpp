@@ -1422,8 +1422,70 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     }
 
     static std::atomic<uint64_t> sRedirectCount {0};
+    struct HotPcSlot {
+        std::atomic<uint64_t> pc {0};
+        std::atomic<uint64_t> hits {0};
+        std::atomic<uint32_t> insn {0};
+    };
+    constexpr size_t kHotSlots = 1024;
+    static HotPcSlot sHotPcs[kHotSlots];
+    static HotPcSlot sSbHotPcs[kHotSlots];
+    static std::atomic<uint64_t> sSbRedirectCount {0};
+    const uint64_t curPc = static_cast<uint64_t>(state.pc);
+    auto recordHot = [&](HotPcSlot *table) {
+        const size_t h = static_cast<size_t>((curPc >> 2) * 2654435761ULL) & (kHotSlots - 1U);
+        for (size_t probe = 0; probe < 16; ++probe) {
+            auto &slot = table[(h + probe) & (kHotSlots - 1U)];
+            uint64_t existing = slot.pc.load(std::memory_order_relaxed);
+            if (existing == curPc) {
+                slot.hits.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            if (existing == 0 && slot.pc.compare_exchange_strong(existing, curPc, std::memory_order_relaxed)) {
+                slot.insn.store(insn, std::memory_order_relaxed);
+                slot.hits.store(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+    };
+    const bool isSb = (!CurrentSession().customArgv.empty() &&
+        CurrentSession().customArgv[0].find("SpringBoard") != std::string::npos);
+    if (handled && curPc != 0) {
+        recordHot(sHotPcs);
+        if (isSb) {
+            recordHot(sSbHotPcs);
+            const uint64_t sbn = sSbRedirectCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((sbn % 500000ULL) == 0ULL) {
+                struct Entry { uint64_t pc; uint64_t hits; uint32_t insn; };
+                std::vector<Entry> top;
+                top.reserve(kHotSlots);
+                for (auto &slot : sSbHotPcs) {
+                    const uint64_t pc = slot.pc.load(std::memory_order_relaxed);
+                    const uint64_t hits = slot.hits.load(std::memory_order_relaxed);
+                    if (pc && hits >= 2000) top.push_back({pc, hits, slot.insn.load(std::memory_order_relaxed)});
+                }
+                std::sort(top.begin(), top.end(), [](const Entry &a, const Entry &b) { return a.hits > b.hits; });
+                std::string summary;
+                uint64_t topSum = 0;
+                for (size_t i = 0; i < std::min<size_t>(top.size(), 15); ++i) {
+                    topSum += top[i].hits;
+                    char buf[80];
+                    std::snprintf(buf, sizeof(buf), "%s0x%llx(%08x):%llu",
+                        i ? " " : "", static_cast<unsigned long long>(top[i].pc),
+                        top[i].insn, static_cast<unsigned long long>(top[i].hits));
+                    summary += buf;
+                }
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+                    "SpringBoardHotPCs n=%{public}llu top15Sum=%{public}llu(%{public}llu%%) distinct=%{public}zu top=[%{public}s]",
+                    static_cast<unsigned long long>(sbn),
+                    static_cast<unsigned long long>(topSum),
+                    static_cast<unsigned long long>(sbn ? (topSum * 100ULL / sbn) : 0ULL),
+                    top.size(), summary.c_str());
+            }
+        }
+    }
     const uint64_t n = sRedirectCount.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (!handled || n <= 5 || (n % 10000ULL) == 0ULL) {
+    if (!handled || n <= 5 || (n % 500000ULL) == 0ULL) {
         OH_LOG_Print(LOG_APP, handled ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosPager",
             "SharedTextNominalRedirect n=%{public}llu handled=%{public}d pc=0x%{public}llx insn=0x%{public}08x nominal=0x%{public}llx compact=0x%{public}llx",
             static_cast<unsigned long long>(n), int(handled),

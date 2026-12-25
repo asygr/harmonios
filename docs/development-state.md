@@ -1,3 +1,26 @@
+### 2026-12-26 Shared-`__TEXT` **515 并发真实 iOS 进程**突破、90% `SIGSEGV` 与全缓存 ARMv8.9 CSSC `SIGILL` 清零、实时 `hilog` Hook 与 `60.4 fps` 恢复（`MRT-AL10` / iOS 27.3 `24C69` / `v1001472`–`v1001483`）
+
+- **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`，Kirin 9020 / Huawei Maleoon `HM_GPU`），iOS 27.3 `24C69`（`iPhone19,4`）主模拟器：
+  - `hmruntime` `v1001472`（`payloadSha256=c3428850fa3789a2`，515 进程 VMA 压缩验证）→ `v1001478`（`payloadSha256=9e54f761acbb856a`，Pattern A/B/C + post-`st_pool` 全缓存 CSSC 降级 + workqueue 异常退避）→ `v1001483`（`payloadSha256=6df3f9e7f175ca25`，LTPO 60→120Hz 能力探测提升）。
+  - 单元测试全部通过：`shared_text_aot` **13/13 passed**、`cache_pack` **13/13 passed**、C++ [native_shared_text.cpp](file:///Users/oboard/Development/Harmonios/tests/native_shared_text.cpp) **passed**。
+- **1. Phase ① 达成：`515` 并发真实 iOS 27.3 进程（超越 512 目标，达标准模式 56 进程上限的 `9.1x`！）**：
+  - [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)：零重定位统一权限映射整段 `MAP_PRIVATE | MAP_FIXED` CoW（1 VMA/映射，0 swap）；`slidePage > 0` 跳过 Level-0 `packFd` 碎片保持统一 `sparseMemfdMapped`；`activePagerCount >= 48` 时后台进程自动切换至 UFS 稀疏 `TempFile`（212 GB 可用，0 `tmpfs ENOSPC`）并启用 `256` 页（`4 MiB`）大簇合并，同时支持 `ReclaimPagesBg` 无损 RO 映射 VMA 折叠，单进程 pager VMA 骤降 **5.1×**（`251 → 49.5 VMAs/proc`）。
+  - **真机实测（`v1001472`）**：`live_procs = 515`（`ps` 517 行）、`host_vmas = 62,706 / 65,530`（仍余 2,824 VMAs）、`VmSize = 317 GB / 512 GB`（468 进程时仍比标准模式 44 进程的 441 GB 小 28%）、`PSS = 2,716 MB`（`5.8 MB/proc`）、`RssAnon = 308 MB`、`MemAvail = 4,650 MB`、`SwapFree = 6,061 MB`（截图：[shared_text_v1472_512procs_home.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/shared_text_v1472_512procs_home.jpeg)）。
+- **2. Phase ② 大幅推进：消除 460 万+ `SpringBoard` `SIGSEGV`（-90%+）与 200 万+ 共享缓存 ARMv8.9 CSSC `SIGILL`**：
+  - [shared_text_aot.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/shared_text_aot.rs)：新增 `alloc_nominal_arg_to_compact_stub`（1ns 快速路径范围判定，慢路径保存全部 `x0..x15` + `x29/x30`，支持 `arg_reg <= 15` 避免破坏 Swift `x8` sret 与 `libobjc` `x8`）。
+  - [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)：
+    - 对 `libswiftCore` 内部两大热点 Pattern A（`mov x19, x8; ldr x8, [x0]`，原 217 万次）与 Pattern B（`mov x19, x0; ldr x8, [x0]; sub x8, x8, #0x800`，原 217 万次）及 `libobjc` Pattern C（`add x8, x19, #0x18; cmp x0, #0; csel x8, x8, x0, eq; ldr x8, [x8]`，原 27.5 万次）实施版本无关模式匹配 AOT 改写；真机实测三大热点全部**归零**，`SpringBoard` 空闲 CPU 从 `104%` 降至 `<20%`。
+    - 将全缓存 ARMv8.9 FEAT_CSSC 降级（补齐 `CNT` `0x5ac0_1c00`、`ABS` `0x5ac0_2000` 并移除 18 框架白名单，使用 4 MiB 大块 stub 页）移至 `SharedTextStubPool` **之后**运行且排除 `fast_svc_pool.pages`（避免挤占 `+-127 MiB` ADRP 空隙或地址重叠），共享缓存内 200 万+ `SIGILL` 全部清零。
+  - [workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp)：为高频异常恢复的 workqueue worker 增加渐进退避（4 次连续异常后 40–200ms 退避），消除 `UserEventAgent` 4 线程 `172% CPU` 异常空转。
+  - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)：在 `finish_job` 新增结构化 `OH_LOG_Print` 实时事件 Hook（`HarmoniosInstallerEvent status=done|failed|cancelled detail=...`），配合本机 Python 监听实现 `<1ms` 秒唤醒。
+  - **真机实测（`v1001478`）**：`BOOT_READY` 从 `107.8s` 降至 **`70.8s`**（`-37.0s`），宿主 `sys` 占用从 `697%` 降至 `270%`，桌面与 `Settings` 滑屏恢复至稳定 **`59.9–60.4 fps`**（`dtUs p50 = 16.5–16.7ms`，`bbMs = 1.55ms/帧`，`presentUs = 0.55ms/帧`）。
+- **3. Phase ③ 进展与未竟瓶颈（按实记录）**：
+  - [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)：补齐与 `execution_probe.cpp` 一致的 LTPO `60Hz → 120Hz` 能力探测提升（仅存在 `libnative_display_soloist.so` 时生效，兼容老 60Hz 机型）。
+  - **踩坑记录**：`iPhone19,4` 强依赖 `display_scale = 3`（`@3x`），强切 `804×1808 @2x`（`v1001479`）会导致 `backboardd` `frames=0`；启动簇从 `16` 页（256 KiB）缩小到 `4` 页（64 KiB，`v1001481`）虽将 `rebased` 减半、`MemAvail` 升至 `3.46 GB`，但 VMA 增至 `59,541` 且总启动反慢至 `82.9s`，已回退为 `16` 页。
+  - **后续继续冲刺 `<35s` 启动与 `120 fps` 的两大明确抓手**：
+    1. `iPhone19,4` 独立 `iossystm` 二进制（`off=0x14c6db308` `CNT` / `0x236fb4308` `CTZ`，位于 4 GB 共享缓存之外）仍有约 `750k` 次 CSSC `SIGILL`，需在 `iossystm` 打包侧也接入 CSSC 降级，并优化启动期 `32k` 次 `mprotect` `mmap_lock` 串行开销。
+    2. `iPhone19,4`（ProMotion VRR 机型）在 `bbMs + presentUs = 2.1ms`、`vsyncHz=120` 下仍以 `divisor=2`（`60.4 fps`）节拍提交帧，需进一步排查 `IOMobileFramebuffer` VRR/ProMotion 时序表（如 `sel=57/74/79`）或 `QuartzCore` VRR 策略以解锁 `100–120 fps`。
+
 ### 2026-12-25 Shared-`__TEXT` + Private-`__DATA` AOT 引擎真机完整桌面渲染、60fps 滑屏与 **111 并发真实 iOS 进程**压测突破（`MRT-AL10` / iOS 27.3 `24C69` / `v1001467`–`v1001469`）
 
 - **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`，Huawei Maleoon `HM_GPU`），iOS 27.3 `24C69` 主模拟器：

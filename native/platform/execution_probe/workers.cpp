@@ -776,6 +776,26 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                             &zero, sizeof(zero));
                     }
                 }
+                // Progressive backoff when a workqueue worker repeatedly faults
+                // (e.g. UserEventAgent throwing uncaught NSException in a loop)
+                // so it cannot peg host CPU cores at 100%+.
+                {
+                    static thread_local uint64_t lastFaultNs = 0;
+                    static thread_local uint32_t faultBurst = 0;
+                    struct timespec ts {};
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    const uint64_t nowNs = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL
+                        + static_cast<uint64_t>(ts.tv_nsec);
+                    if (lastFaultNs && (nowNs - lastFaultNs) < 5000000000ULL) {
+                        ++faultBurst;
+                    } else {
+                        faultBurst = 1;
+                    }
+                    lastFaultNs = nowNs;
+                    if (faultBurst >= 4) {
+                        usleep(std::min<uint32_t>(faultBurst, 20U) * 10000U);
+                    }
+                }
             }
             GuestWaitLeave();
         }

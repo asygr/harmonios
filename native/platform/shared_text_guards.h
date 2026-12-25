@@ -107,6 +107,30 @@ inline bool hm_try_promote_libobjc_classlist_loop(
         }
         return false;
     }
+    // Hot libobjc objc_msgSend / objc_retain / objc_release entrypoints
+    // (`ldr x16, [x0]`, 0xf9400010): x0 is the receiver `self` (static Class or
+    // NSConstantString). Promoting x0 from nominal to compact lets the callee's
+    // ivar reads run natively without re-trapping (never touch x16/x15).
+    if (insn == 0xf9400010U && rn == 0U && rt == 16U && regs[0] == faultAddr) {
+        regs[0] = compactAddr;
+        if (outPromotedBase) *outPromotedBase = true;
+        return true;
+    }
+    // Hot libobjc `[x8]` read-modify-write loop (`ldr x9, [x8]` followed shortly
+    // by `str x9, [x8]`): promote x8 to compact so the store & subsequent accesses
+    // in the same iteration run natively without 3 redundant SIGSEGVs.
+    if (insn == 0xf9400109U && rn == 8U && rt == 9U && regs[8] == faultAddr &&
+        pc + 16 <= cBase + cSpan) {
+        uint32_t look1 = 0, look2 = 0, look3 = 0;
+        std::memcpy(&look1, reinterpret_cast<const void *>(pc + 4), 4);
+        std::memcpy(&look2, reinterpret_cast<const void *>(pc + 8), 4);
+        std::memcpy(&look3, reinterpret_cast<const void *>(pc + 12), 4);
+        if (look1 == 0xf9000109U || look2 == 0xf9000109U || look3 == 0xf9000109U) {
+            regs[8] = compactAddr;
+            if (outPromotedBase) *outPromotedBase = true;
+            return true;
+        }
+    }
     // libswiftCore Metadata readers (`mov x19, x8; ldr x8, [x0]` and
     // `mov x19, x0; ldr x8, [x0]; sub x8, x8, #0x800`): x0 (and x19 in the
     // second pattern) is a pure input `const Metadata *` read at +0/+8/+0x20/+0x40.

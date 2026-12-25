@@ -797,6 +797,35 @@ impl OhosInstallerEngine {
         }
     }
 
+    fn emit_hilog_event(status: &str, detail: &str) {
+        #[cfg(target_env = "ohos")]
+        {
+            use std::ffi::CString;
+            extern "C" {
+                fn OH_LOG_Print(
+                    log_type: u32,
+                    level: u32,
+                    domain: u32,
+                    tag: *const std::os::raw::c_char,
+                    fmt: *const std::os::raw::c_char,
+                    ...
+                ) -> std::os::raw::c_int;
+            }
+            let tag = CString::new("HarmoniosInstallerEvent").unwrap();
+            let fmt = CString::new("status=%{public}s detail=%{public}s").unwrap();
+            let st = CString::new(status.replace('\0', " ")).unwrap();
+            let dt = CString::new(detail.replace('\0', " ").chars().take(400).collect::<String>()).unwrap();
+            let level: u32 = if status == "failed" { 6 } else { 4 }; // LOG_ERROR=6, LOG_INFO=4
+            unsafe {
+                OH_LOG_Print(0, level, 0x484d, tag.as_ptr(), fmt.as_ptr(), st.as_ptr(), dt.as_ptr());
+            }
+        }
+        #[cfg(not(target_env = "ohos"))]
+        {
+            let _ = (status, detail);
+        }
+    }
+
     fn finish_job(&self, res: Result<String, String>) {
         let was_cancelled = self.job_cancel.load(Ordering::SeqCst);
         let cli_payload = if let Ok(mut job) = self.job.lock() {
@@ -809,6 +838,7 @@ impl OhosInstallerEngine {
                     job.progress = 100;
                     job.stage = msg.clone();
                     job.logs.push_back(format!("[100%] {msg}"));
+                    Self::emit_hilog_event("done", &msg);
                 }
                 Err(err) if was_cancelled || err == CANCELLED_ERR || err.contains(CANCELLED_ERR) => {
                     job.ok = false;
@@ -816,6 +846,7 @@ impl OhosInstallerEngine {
                     job.error = CANCELLED_ERR.to_string();
                     job.stage = "已取消安装".to_string();
                     job.logs.push_back("[CANCELLED] 任务已取消".to_string());
+                    Self::emit_hilog_event("cancelled", CANCELLED_ERR);
                 }
                 Err(err) => {
                     job.ok = false;
@@ -823,6 +854,7 @@ impl OhosInstallerEngine {
                     job.error = err.clone();
                     job.stage = format!("失败: {err}");
                     job.logs.push_back(format!("[ERROR] {err}"));
+                    Self::emit_hilog_event("failed", &err);
                 }
             }
             Self::capture_cli_status(&job)

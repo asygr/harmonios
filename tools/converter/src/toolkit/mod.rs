@@ -798,7 +798,7 @@ pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Resul
             .or_else(|| summary.rootfs_member.clone())
             .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
 
-        emit_progress(8, "正在直连挂载 SystemOS（零 6 GB 临时镜像）...");
+        emit_progress(8, "正在直连挂载 SystemOS...");
         let (mut sys_reader, sys_tmp_dmg) = ipsw_fs::ApfsReader::open_ipsw_member(
             ipsw_path,
             &sys_member,

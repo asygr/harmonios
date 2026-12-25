@@ -633,8 +633,8 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
         BackingModeStr(cfg.backingMode),
         ReclaimModeStr(cfg.reclaimMode),
         static_cast<unsigned long long>((cfg.clusterPages * PAGE) >> 10));
-    if (round == 1 || round == 2 || round == 4) {
-        LogSelfVmaBreakdown(round == 1 ? "round1" : (round == 2 ? "round2" : "round4"));
+    if (round == 1 || round == 2 || round == 4 || (round % 8) == 0) {
+        LogSelfVmaBreakdown(round == 1 ? "round1" : (round == 2 ? "round2" : (round == 4 ? "round4" : "periodic")));
     }
     if (round == 3 || round == 6) {
         std::ifstream in("/proc/self/smaps");
@@ -950,6 +950,33 @@ size_t HmDataPager::ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, 
                 if (allRoZeroRebase && anyLoaded) {
                     runs.push_back({MappingRuntimeBase(m), static_cast<size_t>(m.size), true});
                     continue;
+                }
+            }
+
+            // VMA + backing-store collapse for cold background Shared-TEXT RO mappings:
+            // Read-only rebased mappings (`(m.maximum & PROT_WRITE) == 0`) are 100%
+            // deterministic and can be re-materialized on demand in Fault().
+            // Collapsing fragmented RW/RO islands back to 1 single PROT_NONE VMA +
+            // punching the backing hole frees both kernel VMAs (critical for 512-proc
+            // scaling under 65,530 vm.max_map_count) and tmpfs/memfd RAM.
+            if (sharedTextMode_ && !isForeground_.load(std::memory_order_relaxed) &&
+                advice == MADV_PAGEOUT && m.isPrivateData && (m.maximum & PROT_WRITE) == 0 &&
+                m.sparseMemfdMapped && backingFd_ >= 0 && CachedSelfVmaCount() >= 20000) {
+                bool anyLoaded = false;
+                for (size_t i = 0; i < total; ++i) {
+                    if (m.loaded[i] != 0) { anyLoaded = true; break; }
+                }
+                if (anyLoaded) {
+                    uint8_t *rtBase = MappingRuntimeBase(m);
+                    if (rtBase && mprotect(rtBase, static_cast<size_t>(m.size), PROT_NONE) == 0) {
+#if defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+                        (void)fallocate(backingFd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                            static_cast<off_t>(m.start), static_cast<off_t>(m.size));
+#endif
+                        std::fill(mappings_[mIdx].loaded.begin(), mappings_[mIdx].loaded.end(), 0);
+                        plannedBytes += static_cast<size_t>(m.size);
+                        continue;
+                    }
                 }
             }
 
@@ -1533,9 +1560,20 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
     }
 
     // Foreground & boot-critical processes use atomic in-memory `memfd_create`
-    // (zero flash open/pwrite/unlink I/O, 100% atomic multi-thread PTE swap),
-    // while background daemons stay on disk-backed `tmpfile` for low-RSS reclaim.
-    if (!ephemeralAnon_ && !isForeground_.load(std::memory_order_relaxed) && cfg.backingMode == HmPagerBackingMode::TempFile && !dirCopy.empty()) {
+    // (zero flash open/pwrite/unlink I/O, 100% atomic multi-thread PTE swap).
+    // Background daemons beyond the first 8 active pagers use disk-backed
+    // sparse `tmpfile` in gBackingDir (212+ GB free UFS, 0 tmpfs ENOSPC,
+    // 0 VmSwap) so we can coalesce 4 MiB clusters and scale to 512+ procs.
+    size_t activePagerCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(gPagersMutex);
+        activePagerCount = gActivePagers.size();
+    }
+    const bool highProcTempFile = !isForeground_.load(std::memory_order_relaxed) &&
+        !dirCopy.empty() &&
+        (cfg.backingMode == HmPagerBackingMode::TempFile ||
+         activePagerCount >= 48);
+    if (!ephemeralAnon_ && highProcTempFile) {
         const uint64_t seq = gBackingFileSeq.fetch_add(1, std::memory_order_relaxed) + 1;
         char nameBuf[96];
         std::snprintf(nameBuf, sizeof(nameBuf), "/hm_pager_%d_%llu.bin",
@@ -1544,11 +1582,12 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
         int tfd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (tfd >= 0) {
             if (ftruncate(tfd, static_cast<off_t>(span_)) == 0) {
+                (void)unlink(path.c_str()); // Auto-reclaim blocks on exit/SIGKILL.
                 backingFd_ = tfd;
                 backingIsTempFile_ = true;
                 backingSparse_ = true;
                 backingSize_ = span_;
-                backingPath_ = std::move(path);
+                backingPath_.clear();
             } else {
                 close(tfd);
                 unlink(path.c_str());
@@ -1949,20 +1988,23 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
 
     uint8_t * const mRuntimeBase = MappingRuntimeBase(m);
 
-    // Whole-mapping lazy load for zero-rebase pure read-only mappings:
+    // Whole-mapping lazy load for zero-rebase uniform-permission mappings:
     // Untouched mappings consume 0 VMAs; once touched, map the whole mapping in
-    // ONE single `packFd` VMA with 0 disk writes and 4 KiB hardware demand paging.
-    if (m.slidePage == 0 && targetPerm == PROT_READ && packFd >= 0 && !verifyCrc) {
-        bool allUnloadedRo = true;
+    // ONE single `packFd` MAP_PRIVATE VMA with 0 disk writes and 4 KiB hardware
+    // demand paging (CoW for RW: untouched pages share kernel page cache with 0
+    // RssAnon/VmSwap). Eliminates per-cluster VMA splitting for 512-proc scaling.
+    if (m.slidePage == 0 && (targetPerm == PROT_READ || (isSharedTextPrivate && targetPerm == (PROT_READ | PROT_WRITE))) &&
+        packFd >= 0 && !verifyCrc) {
+        bool allUnloadedSamePerm = true;
         for (size_t i = 0; i < totalPages; ++i) {
-            if (m.loaded[i] != 0 || m.permissions[i] != PROT_READ) {
-                allUnloadedRo = false;
+            if (m.loaded[i] != 0 || m.permissions[i] != targetPerm) {
+                allUnloadedSamePerm = false;
                 break;
             }
         }
-        if (allUnloadedRo) {
+        if (allUnloadedSamePerm) {
             void *mappedAddr = mmap(mRuntimeBase, static_cast<size_t>(m.size),
-                PROT_READ, MAP_PRIVATE | MAP_FIXED, packFd, static_cast<off_t>(m.dataOffset));
+                targetPerm, MAP_PRIVATE | MAP_FIXED, packFd, static_cast<off_t>(m.dataOffset));
             if (mappedAddr != MAP_FAILED) {
                 std::fill(m.loaded.begin(), m.loaded.end(), 2);
                 ++sharedCleanClusters_;
@@ -1985,12 +2027,14 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
         }
     }
 
-    // In Shared-TEXT mode, Level-0 clean clusters use zero-cost MAP_PRIVATE packFd
-    // and Level-1 rebased clusters use sparse memfd + sparseMprotect; 16 pages
-    // (256 KiB) keeps total VMAs low (~20-25k at 45 procs) to support 100+ procs
-    // under Linux's 65,530 max_map_count ceiling while keeping RssAnon minimal.
+    // In Shared-TEXT mode:
+    // - Background TempFile pagers (#49..#512) use 256-page (4 MiB) coalesced
+    //   clusters so each touched private mapping consumes ~1-2 VMAs instead of
+    //   15-30 VMAs, slashing pager VMAs to ~25-49/proc for 512+ proc scaling.
+    // - Boot/foreground memfd pagers (#1..#48) use 16-page (256 KiB) clusters
+    //   (32 for <=512 KiB) for optimal VMA count (~34k) and boot speed (~70s).
     const uint64_t kClusterPages = isSharedTextPrivate
-        ? 16ULL
+        ? (backingIsTempFile_ ? 256ULL : ((totalPages <= 32) ? 32ULL : 16ULL))
         : ((totalPages <= 32) ? 32ULL : std::clamp<uint64_t>(clusterPages_, 1, kMaxClusterPages));
 
     const uint64_t alignedStart = index & ~(kClusterPages - 1);
@@ -2042,11 +2086,15 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     }
 
     // Level 0: Direct file-backed MAP_PRIVATE | MAP_FIXED mapping for clean clusters.
-    // Safe for Shared-TEXT private slots too: MAP_PRIVATE is copy-on-write per slot
-    // and shares clean pages in the kernel page cache across all 100+ processes
-    // with 0 bytes of RssAnon/VmSwap until actually written.
+    // For Shared-TEXT private mappings that have slidePage > 0 and a sparse memfd,
+    // skip per-cluster Level-0 packFd islands so the entire mapping stays inside
+    // ONE sparseMemfdMapped VMA (instead of fragmenting into alternating packFd
+    // and memfd VMAs that block sparseMprotect coalescing).
+    const bool keepUnifiedSparseMemfd = isSharedTextPrivate && m.slidePage > 0 &&
+        backingFd_ >= 0 && backingSparse_ &&
+        GetGlobalConfig().sparseMprotect;
     bool mappedSharedClean = false;
-    if (!anyRebased && !m.sparseMemfdMapped && packFd >= 0 && !verifyCrc) {
+    if (!anyRebased && !m.sparseMemfdMapped && !keepUnifiedSparseMemfd && packFd >= 0 && !verifyCrc) {
         const off_t packOff = static_cast<off_t>(m.dataOffset + clusterStart * PAGE);
         void *mappedAddr = mmap(clusterAddr, static_cast<size_t>(clusterBytes),
             targetPerm, MAP_PRIVATE | MAP_FIXED, packFd, packOff);
@@ -2190,7 +2238,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                 }
             }
             if (prepOk) {
-                const bool useSparseMprot = backingSparse_ && !backingIsTempFile_ &&
+                const bool useSparseMprot = backingSparse_ &&
                     GetGlobalConfig().sparseMprotect;
                 if (useSparseMprot && !m.sparseMemfdMapped) {
                     bool anyLoaded = false;

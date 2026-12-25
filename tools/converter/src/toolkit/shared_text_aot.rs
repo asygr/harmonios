@@ -1748,6 +1748,144 @@ impl SharedTextStubPool {
         chunk.stub_count += 1;
         Ok((site_b, stub_pc))
     }
+
+    /// Allocate a stub for a function entry point at `site_pc` (`orig_first_insn`)
+    /// that normalizes `X<arg_reg>` (`arg_reg <= 3`) from a nominal `sharedTextBase`
+    /// PrivateData pointer (`[x18, #0xfd8]..+[x18, #0xfe0]`) to its per-process
+    /// compact `privateDataBase` pointer via `[x18, #0xff8]`
+    /// (`hm_shared_text_nominal_to_compact_ptr`), then executes `orig_first_insn`
+    /// and branches back to `site_pc + 4`.
+    ///
+    /// Fast path for already-compact or heap pointers is 5 inline instructions
+    /// (~1 ns) with zero calls; nominal pointers resolve in ~5 ns instead of a
+    /// ~15 us SIGSEGV kernel roundtrip (3,000x faster). Used to wrap hot
+    /// `libswiftCore` (`swift_getTypeContextDescriptor`, `swift_conformsToProtocol2`)
+    /// and `libobjc` (`objc_retain`, `objc_release`, `objc_autorelease`) entries.
+    pub fn alloc_nominal_arg_to_compact_stub(
+        &mut self,
+        site_pc: u64,
+        orig_first_insn: u32,
+        arg_reg: u8,
+    ) -> Result<(u32, u64), String> {
+        if arg_reg > 15 {
+            return Err(format!("shared_text_aot: unsupported arg_reg=x{arg_reg}"));
+        }
+        let chained_b_target = if (orig_first_insn & 0xfc00_0000) == 0x1400_0000 {
+            let imm26 = ((orig_first_insn & 0x03ff_ffff) as i32) << 6 >> 6;
+            site_pc.checked_add_signed((imm26 as i64) * 4)
+        } else {
+            None
+        };
+        let is_pc_rel = (chained_b_target.is_none() && (orig_first_insn & 0x7c00_0000) == 0x1400_0000)
+            || (orig_first_insn & 0x7e00_0000) == 0x3400_0000
+            || (orig_first_insn & 0x7e00_0000) == 0x3600_0000
+            || (orig_first_insn & 0xff00_0010) == 0x5400_0000
+            || (orig_first_insn & 0x1f00_0000) == 0x1000_0000
+            || (orig_first_insn & 0x3b00_0000) == 0x1800_0000;
+        if is_pc_rel {
+            return Err(format!(
+                "shared_text_aot: refusing to relocate PC-relative entry insn {orig_first_insn:#010x}"
+            ));
+        }
+        // 30 words if chained B, 31 words otherwise.
+        // Preserves ALL caller-saved GPRs x0..x15 + x29/x30 on the slow path so
+        // mid-function sites (including Swift `x8` sret and `libobjc` `x8`) are
+        // completely safe across `hm_shared_text_nominal_to_compact_ptr`:
+        //  0: ldr  x16, [x18, #0xfd8]       (nominal_lo)
+        //  1: sub  x16, x<a>, x16
+        //  2: ldr  x17, [x18, #0xfe0]       (nominal_span)
+        //  3: cmp  x16, x17
+        //  4: b.hs .Lskip (+25 -> word 29)  (fast path: already compact/heap/null)
+        //  5: stp  x0, x1, [sp, #-144]!
+        //  6..13: stp x2..x15, x29/x30
+        // 14: mov  x0, x<a>
+        // 15: ldr  x1, [x18, #0xfe8]        (guest handle)
+        // 16: ldr  x16, [x18, #0xff8]       (hm_shared_text_nominal_to_compact_ptr)
+        // 17: cbz  x16, .Lrestore (+3 -> word 20)
+        // 18: blr  x16
+        // 19: str  x0, [sp, #(a*8)]
+        // 20..28: ldp x29/x30, x14..x0, [sp], #144
+        // 29: orig_first_insn (or chained B)
+        // 30: b site_pc+4 (omitted if chained B)
+        let stub_sz: usize = if chained_b_target.is_some() { 30 * 4 } else { 31 * 4 };
+        let mut chunk_idx = self.chunks.iter().position(|c| {
+            if c.next_offset + stub_sz > c.bytes.len() {
+                return false;
+            }
+            let stub_pc = c.vmaddr + c.next_offset as u64;
+            let ret_pc = stub_pc + (stub_sz as u64 - 4);
+            let exit_target = chained_b_target.unwrap_or(site_pc + 4);
+            stub_pc.abs_diff(site_pc) <= self.max_branch_dist
+                && ret_pc.abs_diff(exit_target) <= self.max_branch_dist
+                && encode_b(site_pc, stub_pc).is_some()
+                && encode_b(ret_pc, exit_target).is_some()
+        });
+        if chunk_idx.is_none() {
+            chunk_idx = self.alloc_chunk_near(
+                site_pc,
+                &[0x4_0000, 0x1_0000, CACHE_PAGE_SIZE],
+            );
+        }
+        let idx = chunk_idx.ok_or_else(|| {
+            format!("shared_text_aot: no nominal-arg stub chunk within +-128MiB of {site_pc:#x}")
+        })?;
+        let chunk = &mut self.chunks[idx];
+        let stub_pc = chunk.vmaddr + chunk.next_offset as u64;
+        let site_b = encode_b(site_pc, stub_pc).ok_or_else(|| {
+            format!("shared_text_aot: nominal-arg stub at {stub_pc:#x} out of range from {site_pc:#x}")
+        })?;
+        let a = arg_reg as u32;
+        let mut words: Vec<u32> = vec![
+            0xf947_ee50,                 // ldr  x16, [x18, #0xfd8]
+            0xcb10_0010 | (a << 5),      // sub  x16, x<a>, x16
+            0xf947_f251,                 // ldr  x17, [x18, #0xfe0]
+            0xeb11_021f,                 // cmp  x16, x17
+            0x5400_0322,                 // b.hs .Lskip (+25)
+            0xa9b7_07e0,                 // stp  x0, x1, [sp, #-144]!
+            0xa901_0fe2,                 // stp  x2, x3, [sp, #16]
+            0xa902_17e4,                 // stp  x4, x5, [sp, #32]
+            0xa903_1fe6,                 // stp  x6, x7, [sp, #48]
+            0xa904_27e8,                 // stp  x8, x9, [sp, #64]
+            0xa905_2fea,                 // stp  x10, x11, [sp, #80]
+            0xa906_37ec,                 // stp  x12, x13, [sp, #96]
+            0xa907_3fee,                 // stp  x14, x15, [sp, #112]
+            0xa908_7bfd,                 // stp  x29, x30, [sp, #128]
+            0xaa00_03e0 | (a << 16),     // mov  x0, x<a>
+            0xf947_f641,                 // ldr  x1, [x18, #0xfe8]
+            0xf947_fe50,                 // ldr  x16, [x18, #0xff8]
+            0xb400_0070,                 // cbz  x16, .Lrestore (+3)
+            0xd63f_0200,                 // blr  x16
+            0xf900_03e0 | (a << 10),     // str  x0, [sp, #(a*8)]
+            0xa948_7bfd,                 // ldp  x29, x30, [sp, #128]
+            0xa947_3fee,                 // ldp  x14, x15, [sp, #112]
+            0xa946_37ec,                 // ldp  x12, x13, [sp, #96]
+            0xa945_2fea,                 // ldp  x10, x11, [sp, #80]
+            0xa944_27e8,                 // ldp  x8, x9, [sp, #64]
+            0xa943_1fe6,                 // ldp  x6, x7, [sp, #48]
+            0xa942_17e4,                 // ldp  x4, x5, [sp, #32]
+            0xa941_0fe2,                 // ldp  x2, x3, [sp, #16]
+            0xa8c9_07e0,                 // ldp  x0, x1, [sp], #144
+        ];
+        if let Some(target) = chained_b_target {
+            let chain_b = encode_b(stub_pc + 29 * 4, target).ok_or_else(|| {
+                format!("shared_text_aot: nominal-arg chained B to {target:#x} out of range")
+            })?;
+            words.push(chain_b);
+        } else {
+            let ret_b = encode_b(stub_pc + 30 * 4, site_pc + 4).ok_or_else(|| {
+                format!("shared_text_aot: nominal-arg return branch from {:#x} out of range", stub_pc + 30 * 4)
+            })?;
+            words.push(orig_first_insn);
+            words.push(ret_b);
+        }
+        let slot = chunk.next_offset;
+        for (i, w) in words.iter().enumerate() {
+            chunk.bytes[slot + i * 4..slot + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        chunk.next_offset += stub_sz;
+        chunk.stub_count += 1;
+        Ok((site_b, stub_pc))
+    }
 }
 
 /// Rewrite Swift/ObjC `RelativeDirectPointer` `LDRSW/LDURSW + ADD(S)` pairs in a
@@ -3217,5 +3355,60 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(decode_b_target(stub_pc2 + 13 * 4, chain_w), Some(adrp_stub_va));
+    }
+
+    #[test]
+    fn nominal_arg_to_compact_stub_encoding_and_pc_rel_rejection() {
+        let base = 0x1_8000_0000u64;
+        let site_pc = base + 0x10_0000;
+        let gap = (base + 0x20_0000, base + 0x24_0000);
+        let mut pool = SharedTextStubPool::new(
+            vec![gap],
+            SharedTextTlsSource::X18Offset(DEFAULT_OHOS_X18_DATA_DELTA_OFFSET),
+            SharedTextStubMode::SafeSpill,
+            8,
+        )
+        .unwrap();
+
+        let adrp = encode_adrp(8, site_pc, base + 0x2000_0000).unwrap();
+        assert!(pool.alloc_nominal_arg_to_compact_stub(site_pc, adrp, 0).is_err());
+        assert!(pool.alloc_nominal_arg_to_compact_stub(site_pc, 0xd503_201f, 16).is_err());
+
+        // Valid entry for x0 (`swift_getTypeContextDescriptor` / Pattern A/B)
+        let (site_b, stub_pc) = pool
+            .alloc_nominal_arg_to_compact_stub(site_pc, 0xd503_201f, 0)
+            .unwrap();
+        assert_eq!(decode_b_target(site_pc, site_b), Some(stub_pc));
+        let chunk = &pool.chunks()[0];
+        let off = (stub_pc - chunk.vmaddr) as usize;
+        let w = |i: usize| u32::from_le_bytes(chunk.bytes[off + i * 4..off + i * 4 + 4].try_into().unwrap());
+        assert_eq!(w(0), 0xf947_ee50); // ldr x16, [x18, #0xfd8]
+        assert_eq!(w(1), 0xcb10_0010); // sub x16, x0, x16
+        assert_eq!(w(2), 0xf947_f251); // ldr x17, [x18, #0xfe0]
+        assert_eq!(w(3), 0xeb11_021f); // cmp x16, x17
+        assert_eq!(w(4), 0x5400_0322); // b.hs +25 -> word 29
+        assert_eq!(w(5), 0xa9b7_07e0); // stp x0, x1, [sp, #-144]!
+        assert_eq!(w(9), 0xa904_27e8); // stp x8, x9, [sp, #64]
+        assert_eq!(w(14), 0xaa00_03e0); // mov x0, x0
+        assert_eq!(w(15), 0xf947_f641); // ldr x1, [x18, #0xfe8]
+        assert_eq!(w(16), 0xf947_fe50); // ldr x16, [x18, #0xff8]
+        assert_eq!(w(18), 0xd63f_0200); // blr x16
+        assert_eq!(w(19), 0xf900_03e0); // str x0, [sp, #0]
+        assert_eq!(w(28), 0xa8c9_07e0); // ldp x0, x1, [sp], #144
+        assert_eq!(w(29), 0xd503_201f); // orig NOP
+        assert_eq!(decode_b_target(stub_pc + 30 * 4, w(30)), Some(site_pc + 4));
+
+        // Valid mid-function site for x8 (Pattern C `ldr x8, [x8]` in libobjc)
+        let (site_b8, stub_pc8) = pool
+            .alloc_nominal_arg_to_compact_stub(site_pc + 8, 0xf940_0108, 8)
+            .unwrap();
+        assert_eq!(decode_b_target(site_pc + 8, site_b8), Some(stub_pc8));
+        let chunk = &pool.chunks()[0];
+        let off8 = (stub_pc8 - chunk.vmaddr) as usize;
+        let w8 = |i: usize| u32::from_le_bytes(chunk.bytes[off8 + i * 4..off8 + i * 4 + 4].try_into().unwrap());
+        assert_eq!(w8(1), 0xcb10_0110); // sub x16, x8, x16
+        assert_eq!(w8(14), 0xaa08_03e0); // mov x0, x8
+        assert_eq!(w8(19), 0xf900_23e0); // str x0, [sp, #64]
+        assert_eq!(w8(29), 0xf940_0108); // orig ldr x8, [x8]
     }
 }

@@ -3292,7 +3292,18 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         const uint32_t panelW = cfg.width ? cfg.width : 1284;
         const uint32_t panelH = cfg.height ? cfg.height : 2778;
         const uint32_t panelPpi = cfg.ppi ? cfg.ppi : 458;
-        const uint32_t panelHz = cfg.refreshHz ? cfg.refreshHz : 120;
+        uint32_t panelHz = cfg.refreshHz ? cfg.refreshHz : 120;
+        // HarmonyOS LTPO panels often report 60Hz while idle at launch (e.g.
+        // via `aa start` or after Installer finishes). Match execution_probe.cpp:
+        // promote 60Hz -> 120Hz when libnative_display_soloist.so is present so
+        // CA_HEARTBEAT_RATE and IOMobileFramebuffer SyncRate never lock at 60Hz.
+        if (panelHz == 60) {
+            if (void *soloist = dlopen("libnative_display_soloist.so", RTLD_LAZY | RTLD_LOCAL)) {
+                panelHz = 120;
+                dlclose(soloist);
+            }
+        }
+        sim.config.refreshHz = panelHz;
 
         hm_vpm_reset_for_boot();
         SyncVaSlotCapacityToRust(hm_query_va_slot_capacity());
