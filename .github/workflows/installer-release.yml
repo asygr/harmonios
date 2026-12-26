@@ -226,9 +226,25 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Prepare release notes
+        run: |
+          HAP_FILE="$(basename "$(ls -1 release-assets/Installer-*-unsigned.hap | head -n 1)")"
+          test -n "$HAP_FILE"
+          HAP_URL="https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/${HAP_FILE}"
+          cat > release-notes.md <<EOF
+          > [!IMPORTANT]
+          > **For regular users / 普通用户**：直接下载并安装 HarmonyOS 安装器 HAP（[\`${HAP_FILE}\`](${HAP_URL})）即可。
+
+          | Artifact | Download |
+          |---|---|
+          | **Installer HAP** | [\`${HAP_FILE}\`](${HAP_URL}) |
+          | **SHA256 Checksum** | [\`SHA256SUMS-installer.txt\`](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/SHA256SUMS-installer.txt) |
+          EOF
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
+          body_path: release-notes.md
           generate_release_notes: true
           draft: false
