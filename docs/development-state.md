@@ -1,15 +1,19 @@
-### 2026-12-26 修复安装器 `no stub gap`、400 万次 `iconservicesagent` CSSC `SIGILL`、`iPhone18,2` 缩放失真与 `BOOT_READY` 首帧口径（`v1001487`）
+### 2026-12-26 watchOS Shared-`__TEXT` 提速与崩溃定位、安装器 `no stub gap` 兜底及 1× 缩放修复（`v1001487`–`v1001492`）
 
-- **部署状态（`MRT-AL10` `10.0.0.140:37269`）**：
-  - `ohos-installer`：`Installer-1001487-signed.hap` 已签名并安装。
-  - `harmonios`：`payloadSha256=024fb9f0d55da7a7`（原 `abf9c39edf174f5b`）。
-  - `hmruntime`：`payloadSha256=54b75136cd56fc05`（原 `b856951f1d08ce64`）。
-  - 单元测试全绿：`iokit_sim` `render_scale_computes_balanced_1080p_and_performance_tiers_and_updates_iomfb`（1/1）、`shared_text_aot`（13/13）、`cache_pack`（13/13）。
-- **四项根因与修复**：
-  1. **安装器报错 `shared_text_aot: no stub gap within +-127MiB of 0x1d8d77800`**：[shared_text_aot.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/shared_text_aot.rs) 原先 `alloc_chunk_near` 按 16 MiB 贪心切块，前 49 块实际仅用 28 MB 却提前吞掉 `±127 MiB` 内的 VA 空洞；现将单块上限收敛至 2 MiB，并新增 `reclaim_unused_chunk_tails()` 在无空洞时自动回收已分配块的未使用页对齐尾部合并回 `free_gaps`（也在 post-CSSC 前调用）。
-  2. **文件夹 10 秒卡顿、图标灰白与 10 fps 掉帧**：真机 `hilog` 实证 `iconservicesagent` 4 线程在 `off=0x2557ca4c`/`0x2557ca54`（ARMv8.9 `UMAX`）触发 **4,000,001+ 次 `SIGILL_HOT`**，导致 `SpringBoard` 打开文件夹被 `SimXpcWait >=3s -> iconservicesagent` 阻塞；根因是 [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs) `alloc_cssc_stub` 的 `SMAX`/`UMAX`/`SMIN`/`UMIN` 分支仍只分配 256 KiB（`0x40000`）页，提前耗尽 `max_cssc_pages`。已改为 **4 MiB**（`0x40_0000`，容量提升 16×）。待使用 `v1001487` 安装器重建 `ioscache` 后即可真机验证清零。
-  3. **屏幕缩放比例不对（`iPhone18,2` 变成 `804×1808 @2x` 拉伸模糊）**：[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) `default_render_scale_for_panel` 此前把 3K 屏强缩为 `804×1808 @2x`，与 `iPhone18,2` 的 `ArtworkDeviceSubType=2868`（`@3x`）错配；现默认恢复原生 `1.0×`（`1272×2860 @3x`，`460 ppi`），仍保留 `HM_SIM_RENDER_SCALE` 显式档位覆盖。
-  4. **`BOOT_READY` 计时失真（黑屏 46s 后才出首帧）**：[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 原先仅凭 `springBoardReady` 在 `frames=0` 时就提前收起加载页并打 `BOOT_READY`；现改为必须 `springBoardReady && frames > 0` 才完成启动。
+- **部署与验证状态（`MRT-AL10` `10.0.0.140:37269`）**：
+  - `ohos-installer`：`Installer-1001492-signed.hap`；`harmonios`：`payloadSha256=024fb9f0d55da7a7`；`hmruntime`：`v1001492`。
+  - 单元测试全绿：`iokit_sim` 缩放单测（1/1）、`shared_text_aot`（13/13）、`cache_pack`（13/13）、C++ [native_shared_text.cpp](file:///Users/oboard/Development/Harmonios/tests/native_shared_text.cpp)（passed）。
+- **已验证修复**：
+  1. **安装器 `no stub gap within +-127MiB` 根治**（[shared_text_aot.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/shared_text_aot.rs)）：单块上限收敛至 2 MiB + `reclaim_unused_chunk_tails()` + 对超 `254 MiB` 连续映射无空洞的高偏移 `ADRP`/`relptr` 安全回退至运行时 `SharedTextNominalRedirect`，不再中止安装。
+  2. **4 MiB CSSC 降级 + Pattern D/E**（[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)）：`SMAX`/`UMAX`/`SMIN`/`UMIN` stub 页从 `256 KiB` 扩至 `4 MiB`（16×）；新增 watchOS/iOS `libswiftCore` Pattern D & E（`Metadata::getKind()`），重建 `hmc_e663` 后 watchOS 首帧（白苹果）从 `128s` 降至 **`20.1s`**，`SIGILL_HOT=0`，`Carousel` 缺页请求从 `362 万` 降至 `26.2 万`（-14×）。
+  3. **watchOS Shared-TEXT 运行时三项修复**（[shared_text_guards.h](file:///Users/oboard/Development/Harmonios/native/platform/shared_text_guards.h)、[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)、[signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)）：
+     - `hm_try_promote_libobjc_classlist_loop` 兼容 watchOS `add x21, x22, x27, lsl #3`（`0x8b1b0ed5`），消除启动期 1,250 万次 `libobjc` 陷入。
+     - `hm_try_redirect_shared_text_shifted_pc` 按实时寄存器提示（`x16/x17/x0/x8/x9`）精确匹配所属 `privateDataRange` delta，消除缓存内非可执行页 shifted-PC 误跳。
+     - 新增 `InstallSharedTextClassClusterAllocGuard`，在 `NSDictionary`/`NSArray`/`NSSet`/`NSString`/`NSData` 的 `+allocWithZone:` 归一化外部 AOT bundle 传入的名义 `Class` 指针，消除 `AccessibilitySettingsLoader` 的 `NSMutableDictionary` 抽象类 `NSInvalidArgumentException`。
+  4. **屏幕缩放与 `BOOT_READY` 口径**（[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)、[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)）：默认恢复原生 `1.0×`（`1272×2860 @3x`），实机验证 `iPhone18,2` 桌面比例清晰正常；`BOOT_READY` 改为必须 `springBoardReady && frames > 0`。
+- **踩坑与待续项（按实记录）**：
+  - Shared-TEXT 启动期 `memfd` 簇大小从 `16` 页放大到 `64` 页会令 `rebased` 膨胀并把单次 `Fault()` 从 `1.4 ms` 拖慢到 `13.6 ms`，已回退为 `16` 页。
+  - 用户已暂停本轮 `/goal` 调整战略方向；待续项包括主模拟器 `ioscache` 重建后图标/文件夹/帧率复测、watchOS `Carousel` `libobjc` `cache+0x40dcd4` `brk #1` 及 iPhone Duo（`vms/ios-mxzx1hqb/ios-root`）完整复测。
 
 ### 2026-12-26 Shared-`__TEXT` **515 并发真实 iOS 进程**突破、90% `SIGSEGV` 与全缓存 ARMv8.9 CSSC `SIGILL` 清零、实时 `hilog` Hook 与 `60.4 fps` 恢复（`MRT-AL10` / iOS 27.3 `24C69` / `v1001472`–`v1001483`）
 
