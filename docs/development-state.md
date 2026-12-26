@@ -1,3 +1,16 @@
+### 2026-12-26 修复安装器 `no stub gap`、400 万次 `iconservicesagent` CSSC `SIGILL`、`iPhone18,2` 缩放失真与 `BOOT_READY` 首帧口径（`v1001487`）
+
+- **部署状态（`MRT-AL10` `10.0.0.140:37269`）**：
+  - `ohos-installer`：`Installer-1001487-signed.hap` 已签名并安装。
+  - `harmonios`：`payloadSha256=024fb9f0d55da7a7`（原 `abf9c39edf174f5b`）。
+  - `hmruntime`：`payloadSha256=54b75136cd56fc05`（原 `b856951f1d08ce64`）。
+  - 单元测试全绿：`iokit_sim` `render_scale_computes_balanced_1080p_and_performance_tiers_and_updates_iomfb`（1/1）、`shared_text_aot`（13/13）、`cache_pack`（13/13）。
+- **四项根因与修复**：
+  1. **安装器报错 `shared_text_aot: no stub gap within +-127MiB of 0x1d8d77800`**：[shared_text_aot.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/shared_text_aot.rs) 原先 `alloc_chunk_near` 按 16 MiB 贪心切块，前 49 块实际仅用 28 MB 却提前吞掉 `±127 MiB` 内的 VA 空洞；现将单块上限收敛至 2 MiB，并新增 `reclaim_unused_chunk_tails()` 在无空洞时自动回收已分配块的未使用页对齐尾部合并回 `free_gaps`（也在 post-CSSC 前调用）。
+  2. **文件夹 10 秒卡顿、图标灰白与 10 fps 掉帧**：真机 `hilog` 实证 `iconservicesagent` 4 线程在 `off=0x2557ca4c`/`0x2557ca54`（ARMv8.9 `UMAX`）触发 **4,000,001+ 次 `SIGILL_HOT`**，导致 `SpringBoard` 打开文件夹被 `SimXpcWait >=3s -> iconservicesagent` 阻塞；根因是 [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs) `alloc_cssc_stub` 的 `SMAX`/`UMAX`/`SMIN`/`UMIN` 分支仍只分配 256 KiB（`0x40000`）页，提前耗尽 `max_cssc_pages`。已改为 **4 MiB**（`0x40_0000`，容量提升 16×）。待使用 `v1001487` 安装器重建 `ioscache` 后即可真机验证清零。
+  3. **屏幕缩放比例不对（`iPhone18,2` 变成 `804×1808 @2x` 拉伸模糊）**：[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) `default_render_scale_for_panel` 此前把 3K 屏强缩为 `804×1808 @2x`，与 `iPhone18,2` 的 `ArtworkDeviceSubType=2868`（`@3x`）错配；现默认恢复原生 `1.0×`（`1272×2860 @3x`，`460 ppi`），仍保留 `HM_SIM_RENDER_SCALE` 显式档位覆盖。
+  4. **`BOOT_READY` 计时失真（黑屏 46s 后才出首帧）**：[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 原先仅凭 `springBoardReady` 在 `frames=0` 时就提前收起加载页并打 `BOOT_READY`；现改为必须 `springBoardReady && frames > 0` 才完成启动。
+
 ### 2026-12-26 Shared-`__TEXT` **515 并发真实 iOS 进程**突破、90% `SIGSEGV` 与全缓存 ARMv8.9 CSSC `SIGILL` 清零、实时 `hilog` Hook 与 `60.4 fps` 恢复（`MRT-AL10` / iOS 27.3 `24C69` / `v1001472`–`v1001483`）
 
 - **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`，Kirin 9020 / Huawei Maleoon `HM_GPU`），iOS 27.3 `24C69`（`iPhone19,4`）主模拟器：

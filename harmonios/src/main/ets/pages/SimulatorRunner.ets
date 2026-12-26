@@ -1727,7 +1727,7 @@ struct SimulatorRunner {
         }
         this.recordRecentExits(snap);
         const hasSbReadyField = typeof snap.springBoardReady === 'boolean';
-        const sbReady = hasSbReadyField ? Boolean(snap.springBoardReady) : (frames > 0);
+        const sbReady = hasSbReadyField ? (Boolean(snap.springBoardReady) && frames > 0) : (frames > 0);
         if (sbReady) {
           if (!this.firstFramePresented) {
             this.firstFramePresented = true;

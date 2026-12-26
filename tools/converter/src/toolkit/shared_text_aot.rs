@@ -1329,11 +1329,44 @@ impl SharedTextStubPool {
         self.chunks.iter().map(|c| c.next_offset).sum()
     }
 
-    fn alloc_chunk_near(&mut self, site_pc: u64, preferred_sizes: &[u64]) -> Option<usize> {
-        if self.chunks.len() >= self.max_chunks {
-            return None;
+    pub fn reclaim_unused_chunk_tails(&mut self) -> bool {
+        let mut reclaimed = false;
+        for c in &mut self.chunks {
+            let used_aligned = ((c.next_offset as u64)
+                .saturating_add(CACHE_PAGE_SIZE - 1)
+                & !(CACHE_PAGE_SIZE - 1))
+                .max(CACHE_PAGE_SIZE) as usize;
+            if used_aligned < c.bytes.len() {
+                let tail_start = c.vmaddr + used_aligned as u64;
+                let tail_end = c.vmaddr + c.bytes.len() as u64;
+                c.bytes.truncate(used_aligned);
+                self.free_gaps.push((tail_start, tail_end));
+                reclaimed = true;
+            }
         }
+        if reclaimed {
+            self.free_gaps.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.free_gaps.len());
+            for (s, e) in self.free_gaps.drain(..) {
+                if let Some(last) = merged.last_mut() {
+                    if s <= last.1 {
+                        last.1 = last.1.max(e);
+                        continue;
+                    }
+                }
+                merged.push((s, e));
+            }
+            self.free_gaps = merged;
+        }
+        reclaimed
+    }
+
+    fn alloc_chunk_near_once(&mut self, site_pc: u64, preferred_sizes: &[u64]) -> Option<usize> {
+        let has_compact = preferred_sizes.iter().any(|&s| s <= 0x20_0000);
         for &sz in preferred_sizes {
+            if has_compact && sz > 0x20_0000 {
+                continue;
+            }
             let mut best: Option<(usize, u64, u64)> = None;
             for (i, &(gs, ge)) in self.free_gaps.iter().enumerate() {
                 if ge.saturating_sub(gs) < sz {
@@ -1372,6 +1405,19 @@ impl SharedTextStubPool {
                 ));
                 return Some(self.chunks.len() - 1);
             }
+        }
+        None
+    }
+
+    fn alloc_chunk_near(&mut self, site_pc: u64, preferred_sizes: &[u64]) -> Option<usize> {
+        if self.chunks.len() >= self.max_chunks {
+            return None;
+        }
+        if let Some(idx) = self.alloc_chunk_near_once(site_pc, preferred_sizes) {
+            return Some(idx);
+        }
+        if self.reclaim_unused_chunk_tails() {
+            return self.alloc_chunk_near_once(site_pc, preferred_sizes);
         }
         None
     }

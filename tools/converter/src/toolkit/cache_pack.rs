@@ -363,7 +363,7 @@ impl FastSvcStubPool {
                 && (p.offset + p.next_slot as u64).abs_diff(site_off) <= FAST_SVC_MAX_BRANCH_DIST
         });
         if page_idx.is_none() && self.pages.len() < self.max_pages {
-            page_idx = self.alloc_stub_page_near(site_off, &[0x40000, 0x10000, PAGE]);
+            page_idx = self.alloc_stub_page_near(site_off, &[0x40_0000, 0x10_0000, 0x4_0000, 0x1_0000, PAGE]);
         }
         let page = &mut self.pages[page_idx?];
         let stub_off = page.offset + page.next_slot as u64;
@@ -1952,6 +1952,7 @@ pub fn pack_with_shared_text(
         );
 
         st_audit.stub_bytes_total = st_pool.total_stub_bytes();
+        st_pool.reclaim_unused_chunk_tails();
         // Capture the ~2.9 GB of remaining unmapped PrivateData VA gaps AFTER
         // `st_pool` finishes (already excluding all RX ranges, `fast_svc_pool`
         // pages, `all_data_const_va_ranges`, and `st_pool` chunks) so the

@@ -509,20 +509,14 @@ pub fn compute_scaled_framebuffer_dims(
     }
 }
 
-/// Smart default scale factor for the host panel: target 804 px short side
-/// (`402 pt @2x`, exact `iPhone17,1` logical width >= `375 pt`) on >= 2.8M px
-/// panels so `STUIStatusBarVisualProvider_DynamicSplit` keeps the top-left
-/// status bar clock and widgets intact while cutting pixel fillrate by 2.25x
-/// vs `@3x` (pushing Maleoon 920C 20-pass Liquid Glass swipes into the 120Hz
-/// frame budget) and linearly upscaling via `vkCmdBlitImage`.
-pub fn default_render_scale_for_panel(native_w: u32, native_h: u32) -> f32 {
-    let pixels = u64::from(native_w) * u64::from(native_h);
-    let short_side = native_w.min(native_h);
-    if pixels >= 2_800_000 && short_side > 804 {
-        (804.0 / short_side as f32).clamp(0.50, 1.0)
-    } else {
-        1.0
-    }
+/// Default scale factor for the host panel: render at native 1.0x resolution
+/// (`@3x` on 3K panels) so `MobileGestalt` (`ArtworkDeviceSubType`),
+/// `SpringBoardHome`, and `UIKit` layout metrics match the physical screen 1:1
+/// without `@2x`/`@3x` artwork mismatch or oversized UI scaling.
+/// Callers can still opt into downscaled rendering via `HM_SIM_RENDER_SCALE`
+/// (`"balanced"`, `"2x"`, `"performance"`, or a float) or `set_display_render_scale`.
+pub fn default_render_scale_for_panel(_native_w: u32, _native_h: u32) -> f32 {
+    1.0
 }
 
 /// Parse `HM_SIM_RENDER_SCALE` env string (`"native"`, `"balanced"`, `"1080p"`, `"2x"`,
@@ -8271,22 +8265,21 @@ mod tests {
 
     #[test]
     fn render_scale_computes_balanced_1080p_and_performance_tiers_and_updates_iomfb() {
-        // MRT-AL10 3K panel (~1260x2800 @ 460ppi) targets 804px (402pt @2x)
+        // Default panel scale is native 1.0x (@3x on 3K panels) so UI scaling matches 1:1
         let default_scale = default_render_scale_for_panel(1260, 2800);
-        assert!(default_scale < 0.66 && default_scale > 0.62);
-        let balanced = compute_scaled_framebuffer_dims(1260, 2800, 460, default_scale);
-        assert_eq!(balanced.render_width, 804);
-        assert_eq!(balanced.render_height, 1786);
-        assert_eq!(balanced.display_scale, 2);
-        assert_eq!(balanced.render_width % 2, 0);
-        assert_eq!(balanced.render_height % 2, 0);
-        // Sub-1125px widths must drop to @2x so logical width never squeezes < 375pt
+        assert_eq!(default_scale, 1.0);
+        let native = compute_scaled_framebuffer_dims(1260, 2800, 460, default_scale);
+        assert_eq!(native.render_width, 1260);
+        assert_eq!(native.render_height, 2800);
+        assert_eq!(native.display_scale, 3);
+        assert_eq!(native.effective_ppi, 460);
+        // Sub-1125px explicit downscale drops to @2x so logical width never squeezes < 375pt
         let narrow = compute_scaled_framebuffer_dims(1260, 2800, 460, 1080.0 / 1260.0);
         assert_eq!(narrow.render_width, 1080);
         assert_eq!(narrow.display_scale, 2);
         // Physical width in mm stays consistent with proportional effective PPI
         let native_mm = 1260.0 * 25.4 / 460.0;
-        let scaled_mm = balanced.render_width as f32 * 25.4 / balanced.effective_ppi as f32;
+        let scaled_mm = narrow.render_width as f32 * 25.4 / narrow.effective_ppi as f32;
         assert!((native_mm - scaled_mm).abs() < 0.3);
 
         // Performance tier (0.65x) drops to 2x display scale and cuts pixel count by >55%
