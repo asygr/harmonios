@@ -155,15 +155,25 @@ inline bool hm_try_promote_libobjc_classlist_loop(
                 return true;
             }
         }
-        if (prev == 0x910643fdU && pc + 8 <= cBase + cSpan) { // add x29, sp, #0x190
+        if (pc + 8 <= cBase + cSpan) {
             uint32_t next = 0;
             std::memcpy(&next, reinterpret_cast<const void *>(pc + 4), 4);
-            if (next == 0xf11ffd1fU) { // cmp x8, #0x7ff
-                // Promote x0 in Swift _conformsToProtocol prologue so follow-up
-                // class/metadata reads avoid redundant SIGSEGVs.
+            // Swift Metadata::getKind() / _conformsToProtocol / isClassObject checks
+            // (`ldr x8, [x0]` followed by `cmp x8, #0x7ff` / `cmp x8, #0x200` /
+            // `sub x8, x8, #1; cmp x8, #0x7fe`): x0 is a pure input `const Metadata *`.
+            if (next == 0xf11ffd1fU || next == 0xf108011fU) {
                 regs[0] = compactAddr;
                 if (outPromotedBase) *outPromotedBase = true;
                 return true;
+            }
+            if (next == 0xd1000508U && pc + 12 <= cBase + cSpan) {
+                uint32_t next2 = 0;
+                std::memcpy(&next2, reinterpret_cast<const void *>(pc + 8), 4);
+                if (next2 == 0xf11ff91fU) {
+                    regs[0] = compactAddr;
+                    if (outPromotedBase) *outPromotedBase = true;
+                    return true;
+                }
             }
         }
         return false;
@@ -173,7 +183,9 @@ inline bool hm_try_promote_libobjc_classlist_loop(
     }
     uint32_t prev = 0;
     std::memcpy(&prev, reinterpret_cast<const void *>(pc - 4), 4);
-    if (prev != 0x8b3b6ed5U) { // add x21, x22, x27, uxtx #3
+    // Match both iOS 27 (`add x21, x22, x27, uxtx #3` = 0x8b3b6ed5) and
+    // watchOS 27 (`add x21, x22, x27, lsl #3` = 0x8b1b0ed5) classlist loops.
+    if (prev != 0x8b3b6ed5U && prev != 0x8b1b0ed5U) {
         return false;
     }
     const uint64_t rnVal = regs[21];
@@ -201,11 +213,14 @@ inline bool hm_try_promote_libobjc_classlist_loop(
 }
 
 // Handles instruction-fetch SIGSEGV in Shared-TEXT mode when a 32-bit
-// RelativeDirectPointer stored inside compacted PrivateData (`privateDataBase`)
-// points back into `__TEXT` (`sharedTextBase`): adding the relative offset to the
-// compacted base produces `nominal_code_addr + (compact_base - nominal_base)`.
-// Subtracts each unique `(compact - nominal)` delta from `faultPc` and returns
-// the first candidate that lands inside an executable Shared-TEXT range.
+// RelativeDirectPointer (or objc_msgSend preoptimized cache_t relative IMP)
+// stored inside compacted PrivateData (`privateDataBase`) points back into
+// `__TEXT` (`sharedTextBase`): adding the relative offset to the compacted base
+// produces `nominal_code_addr + (compact_base - nominal_base)`.
+// First checks the exact `(compact - nominal)` delta of any hint register
+// (e.g. `x16`, `x0`, `x8`, `x17`) that points into a compacted PrivateData range
+// (safe even when `faultPc` lands on a non-executable page inside `cacheSpan`).
+// For out-of-cache `faultPc`, falls back to scanning all unique PrivateData deltas.
 template <typename IsExecFn>
 inline bool hm_try_redirect_shared_text_shifted_pc(
     uint64_t faultPc,
@@ -215,12 +230,46 @@ inline bool hm_try_redirect_shared_text_shifted_pc(
     uint64_t nominalDataOffset,
     const HmSharedTextLayout &layout,
     IsExecFn &&isExec,
-    uint64_t &outTargetPc) {
+    uint64_t &outTargetPc,
+    const uint64_t *hintPtrs = nullptr,
+    size_t hintCount = 0) {
     outTargetPc = 0;
     if (!layout.enabled || !cacheBase || !privateDataBase || (faultPc & 3ULL) != 0) {
         return false;
     }
-    if (faultPc >= cacheBase && faultPc < cacheBase + cacheSpan) {
+    const bool inCacheSpan = (faultPc >= cacheBase && faultPc < cacheBase + cacheSpan);
+    if (inCacheSpan && isExec(faultPc)) {
+        return false;
+    }
+    // 1. Exact-range hint pass: if a live register (e.g. x16 Class* in objc_msgSend)
+    // lies inside a compacted PrivateData range, subtract that exact range's delta.
+    if (hintPtrs && hintCount > 0) {
+        for (size_t hi = 0; hi < hintCount; ++hi) {
+            const uint64_t ptr = hintPtrs[hi] & 0x0000ffffffffffffULL;
+            if (ptr < privateDataBase) continue;
+            for (const auto &pr : layout.privateDataRanges) {
+                const uint64_t prCompact = pr.hasCompactOffset
+                    ? pr.compactOffset
+                    : (pr.start >= nominalDataOffset ? (pr.start - nominalDataOffset) : 0);
+                const uint64_t compactStart = privateDataBase + prCompact;
+                const uint64_t prLen = pr.end > pr.start ? (pr.end - pr.start) : 0;
+                if (ptr >= compactStart && ptr < compactStart + prLen) {
+                    const uint64_t nominalStart = cacheBase + pr.start;
+                    const uint64_t delta = compactStart - nominalStart;
+                    const uint64_t candidateMinus = faultPc - delta;
+                    if (candidateMinus >= cacheBase && candidateMinus + 4 <= cacheBase + cacheSpan &&
+                        isExec(candidateMinus)) {
+                        outTargetPc = candidateMinus;
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // For in-cache non-exec faults, never guess across unrelated subcache deltas
+    // (which could collide with a random __TEXT epilogue); only exact hint matches apply.
+    if (inCacheSpan) {
         return false;
     }
     uint64_t lastDelta = UINT64_MAX;

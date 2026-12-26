@@ -1308,7 +1308,7 @@ bool hm_cache_is_exec_addr(const HmCacheImage *image, uint64_t address)
     return false;
 }
 
-bool hm_cache_try_redirect_shared_text_shifted_pc(const HmCacheImage *image, uint64_t faultAddr, uint64_t &outTargetPc)
+bool hm_cache_try_redirect_shared_text_shifted_pc(const HmCacheImage *image, uint64_t faultAddr, uint64_t &outTargetPc, const uint64_t *hintPtrs, size_t hintCount)
 {
     if (!image || !image->base || !image->privateDataBase ||
         !image->memory || !image->memory->sharedTextLayout) {
@@ -1324,7 +1324,9 @@ bool hm_cache_try_redirect_shared_text_shifted_pc(const HmCacheImage *image, uin
         [image](uint64_t cand) {
             return hm_cache_is_exec_addr(image, cand);
         },
-        outTargetPc);
+        outTargetPc,
+        hintPtrs,
+        hintCount);
 }
 
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address)

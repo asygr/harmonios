@@ -1885,7 +1885,16 @@ pub fn pack_with_shared_text(
                     let w2 = u32::from_le_bytes(b[pos + 8..pos + 12].try_into().unwrap());
                     let is_pat_a = w0 == 0xaa08_03f3 && w1 == 0xf940_0008;
                     let is_pat_b = w0 == 0xaa00_03f3 && w1 == 0xf940_0008 && w2 == 0xd120_0108;
-                    if is_pat_a || is_pat_b {
+                    // Pattern D (watchOS 27 libswiftCore Metadata::getKind:
+                    // `mov x16, #0; ldr x8, [x0]; cmp x8, #0x7ff`, 6M+ Carousel SIGSEGVs)
+                    // and Pattern E (`ldr x8, [x0]` followed by `cmp x8, #0x200` /
+                    // `cmp x8, #0x7ff` / `sub x8, x8, #1; cmp x8, #0x7fe`).
+                    let is_pat_d = w0 == 0xd280_0010 && w1 == 0xf940_0008 && w2 == 0xf11f_fd1f;
+                    let is_pat_e = w0 == 0xf940_0008
+                        && (w1 == 0xf108_011f
+                            || w1 == 0xf11f_fd1f
+                            || (w1 == 0xd100_0508 && w2 == 0xf11f_f91f));
+                    if is_pat_a || is_pat_b || is_pat_d || is_pat_e {
                         let site_va = r.address + pos as u64;
                         if let Ok((branch_w, _)) =
                             st_pool.alloc_nominal_arg_to_compact_stub(site_va, w0, 0)
@@ -1893,7 +1902,7 @@ pub fn pack_with_shared_text(
                             b[pos..pos + 4].copy_from_slice(&branch_w.to_le_bytes());
                             modified = true;
                             nominal_arg_wrapped_count += 1;
-                            pos += 8;
+                            pos += if is_pat_e { 4 } else { 8 };
                             continue;
                         }
                     }

@@ -82,7 +82,7 @@ std::string hm_prepare_cache_dynamic_data(HmCacheImage &image);
 std::string hm_prepare_cache_data(HmCacheImage &image);
 bool hm_cache_exec_fault(const HmCacheImage *image, uint64_t address);
 bool hm_cache_is_exec_addr(const HmCacheImage *image, uint64_t address);
-bool hm_cache_try_redirect_shared_text_shifted_pc(const HmCacheImage *image, uint64_t faultAddr, uint64_t &outTargetPc);
+bool hm_cache_try_redirect_shared_text_shifted_pc(const HmCacheImage *image, uint64_t faultAddr, uint64_t &outTargetPc, const uint64_t *hintPtrs = nullptr, size_t hintCount = 0);
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address);
 bool hm_cache_translate_shared_text_private_addr(const HmCacheImage *image, uint64_t nominalAddr, uint64_t &compactAddr);
 extern "C" uint64_t hm_shared_text_translate_ptr(uint64_t nominalAddr, const HmCacheImage *cache) noexcept;

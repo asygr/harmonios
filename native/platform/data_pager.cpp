@@ -2032,7 +2032,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     //   clusters so each touched private mapping consumes ~1-2 VMAs instead of
     //   15-30 VMAs, slashing pager VMAs to ~25-49/proc for 512+ proc scaling.
     // - Boot/foreground memfd pagers (#1..#48) use 16-page (256 KiB) clusters
-    //   (32 for <=512 KiB) for optimal VMA count (~34k) and boot speed (~70s).
+    //   (32 for <=512 KiB) for optimal rebase/pwrite latency (~1.4ms vs 13.6ms at 64p).
     const uint64_t kClusterPages = isSharedTextPrivate
         ? (backingIsTempFile_ ? 256ULL : ((totalPages <= 32) ? 32ULL : 16ULL))
         : ((totalPages <= 32) ? 32ULL : std::clamp<uint64_t>(clusterPages_, 1, kMaxClusterPages));

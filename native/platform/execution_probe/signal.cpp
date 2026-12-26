@@ -1694,8 +1694,11 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         auto &st = static_cast<ucontext_t *>(context)->uc_mcontext;
         const uint64_t faultAddr = reinterpret_cast<uintptr_t>(info->si_addr);
         uint64_t targetPc = 0;
+        const uint64_t hintPtrs[5] = {
+            st.regs[16], st.regs[17], st.regs[0], st.regs[8], st.regs[9]
+        };
         if (st.pc == faultAddr &&
-            hm_cache_try_redirect_shared_text_shifted_pc(activeGuest, faultAddr, targetPc)) {
+            hm_cache_try_redirect_shared_text_shifted_pc(activeGuest, faultAddr, targetPc, hintPtrs, 5)) {
             static std::atomic<uint64_t> sShiftedPcRedirects {0};
             const uint64_t rn = sShiftedPcRedirects.fetch_add(1, std::memory_order_relaxed) + 1;
             if (rn <= 10) {

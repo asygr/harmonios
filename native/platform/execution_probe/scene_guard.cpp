@@ -1370,6 +1370,69 @@ void *HookSharedTextBundleForClass(void *self, void *sel, void *cls)
     return nullptr;
 }
 
+using AllocWithZoneImp = void *(*)(void *, void *, void *);
+std::atomic<AllocWithZoneImp> gOrigDictAllocWithZone {nullptr};
+std::atomic<AllocWithZoneImp> gOrigArrayAllocWithZone {nullptr};
+std::atomic<AllocWithZoneImp> gOrigSetAllocWithZone {nullptr};
+std::atomic<AllocWithZoneImp> gOrigStringAllocWithZone {nullptr};
+std::atomic<AllocWithZoneImp> gOrigDataAllocWithZone {nullptr};
+
+template <std::atomic<AllocWithZoneImp> *OrigSlot>
+void *HookSharedTextClassClusterAllocWithZone(void *self, void *sel, void *zone)
+{
+    GuestX18Guard x18Guard;
+    if (self && activeGuest && activeGuest->sharedTextMode) {
+        const uint64_t translated = hm_shared_text_translate_ptr(
+            reinterpret_cast<uint64_t>(self), activeGuest);
+        if (translated) {
+            self = reinterpret_cast<void *>(translated);
+        }
+    }
+    const auto orig = OrigSlot->load(std::memory_order_acquire);
+    if (!orig) return nullptr;
+    SyncCurrentGuestX18();
+    return orig(self, sel, zone);
+}
+
+void InstallSharedTextClassClusterAllocGuard(GuestSceneCalls &calls)
+{
+    if (!activeGuest || !activeGuest->sharedTextMode) return;
+    const uint64_t pid = CurrentSession().logicalPid;
+    static std::mutex sMu;
+    static std::unordered_set<uint64_t> sInstalledPids;
+    {
+        std::lock_guard<std::mutex> lock(sMu);
+        if (!sInstalledPids.insert(pid).second) return;
+    }
+    struct Entry {
+        const char *name;
+        void *hook;
+        std::atomic<AllocWithZoneImp> *slot;
+    };
+    const Entry entries[] = {
+        {"NSDictionary", reinterpret_cast<void *>(&HookSharedTextClassClusterAllocWithZone<&gOrigDictAllocWithZone>), &gOrigDictAllocWithZone},
+        {"NSArray", reinterpret_cast<void *>(&HookSharedTextClassClusterAllocWithZone<&gOrigArrayAllocWithZone>), &gOrigArrayAllocWithZone},
+        {"NSSet", reinterpret_cast<void *>(&HookSharedTextClassClusterAllocWithZone<&gOrigSetAllocWithZone>), &gOrigSetAllocWithZone},
+        {"NSString", reinterpret_cast<void *>(&HookSharedTextClassClusterAllocWithZone<&gOrigStringAllocWithZone>), &gOrigStringAllocWithZone},
+        {"NSData", reinterpret_cast<void *>(&HookSharedTextClassClusterAllocWithZone<&gOrigDataAllocWithZone>), &gOrigDataAllocWithZone},
+    };
+    int installed = 0;
+    for (const auto &e : entries) {
+        void *cls = calls.getClass(e.name);
+        if (!cls) continue;
+        void *orig = hm::probe::kits::SwizzleClassMethod(calls, cls, "allocWithZone:", e.hook);
+        if (orig && orig != e.hook) {
+            e.slot->store(reinterpret_cast<AllocWithZoneImp>(orig), std::memory_order_release);
+            ++installed;
+        }
+    }
+    if (installed > 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "Installed SharedText class-cluster allocWithZone guard (n=%{public}d) on pid=%{public}llu",
+            installed, static_cast<unsigned long long>(pid));
+    }
+}
+
 void InstallSharedTextBundleForClassGuard(GuestSceneCalls &calls)
 {
     if (!activeGuest || !activeGuest->sharedTextMode) return;
@@ -1586,6 +1649,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 GuestSceneCalls ccCalls;
                 CacheGuestStubSelectors(ccCalls);
                 InstallSharedTextBundleForClassGuard(ccCalls);
+                InstallSharedTextClassClusterAllocGuard(ccCalls);
                 if (!profile.has(hm::probe::kProfBackboard)) {
                     const int ciSwizzled = InstallCoreImageSoftwareGuard(ccCalls);
                     if (ciSwizzled > 0) {
@@ -1688,11 +1752,18 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     // NWebDelegate::InitializeCef crashes the host main thread and
                     // Safari/WebKit internals rely on native WebPageProxy invariants.
                 }
-                if (guestExe.find("/SpringBoard") != std::string::npos) {
+                const bool isSpringBoardExe = guestExe.find("/SpringBoard") != std::string::npos;
+                const bool isCarouselExe = guestExe.find("/Carousel") != std::string::npos;
+                if (isSpringBoardExe || isCarouselExe) {
+                    // Re-arm exception observer after Foundation/UIKit initialization
+                    // (which overwrites objc_setExceptionPreprocessor during startup).
+                    CurrentSession().exceptionObserverInstalled = false;
                     InstallExceptionObserver();
                     InstallSharedTextArrayBoundsGuard(ccCalls);
                     InstallSharedTextPlaceholderSetGuard(ccCalls);
                     InstallSharedTextColorEffectGuard(ccCalls);
+                }
+                if (isSpringBoardExe) {
                     InstallSystemApertureDiag(ccCalls);
                     InstallAperturePreferenceGuard(ccCalls);
                     InstallSecureIndicatorLayerGuard(ccCalls);
