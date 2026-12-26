@@ -2010,14 +2010,16 @@ pub fn rewrite_relptrs_chunked(
     for (idx, orig_insn, rd) in add_targets {
         let off = idx * 4;
         let pc = text_vmaddr + off as u64;
-        let (site_branch, _stub_pc) = if is_x30_dead_after_adrp(text_bytes, idx) {
-            pool.alloc_relptr_norm_stub(pc, orig_insn, rd)?
+        let alloc_res = if is_x30_dead_after_adrp(text_bytes, idx) {
+            pool.alloc_relptr_norm_stub(pc, orig_insn, rd)
         } else {
             b_fallback += 1;
-            pool.alloc_relptr_norm_b_stub(pc, orig_insn, rd)?
+            pool.alloc_relptr_norm_b_stub(pc, orig_insn, rd)
         };
-        text_bytes[off..off + 4].copy_from_slice(&site_branch.to_le_bytes());
-        rewritten += 1;
+        if let Ok((site_branch, _stub_pc)) = alloc_res {
+            text_bytes[off..off + 4].copy_from_slice(&site_branch.to_le_bytes());
+            rewritten += 1;
+        }
     }
     Ok((rewritten, b_fallback))
 }
@@ -2060,14 +2062,25 @@ pub fn rewrite_text_chunked(
                     let effective_target = layout
                         .remap_private_target(target_page)
                         .unwrap_or(target_page);
-                    let (site_branch, _stub_pc) =
+                    let alloc_res =
                         if rd != 30 && is_x30_dead_after_adrp(text_bytes, idx) {
-                            pool.alloc_adrp_bl_stub(pc, rd, effective_target)?
+                            pool.alloc_adrp_bl_stub(pc, rd, effective_target)
                         } else {
-                            pool.alloc_adrp_stub(pc, rd, effective_target)?
+                            pool.alloc_adrp_stub(pc, rd, effective_target)
                         };
-                    text_bytes[off..off + 4].copy_from_slice(&site_branch.to_le_bytes());
-                    stats.rewritten_adrp_count += 1;
+                    match alloc_res {
+                        Ok((site_branch, _stub_pc)) => {
+                            text_bytes[off..off + 4].copy_from_slice(&site_branch.to_le_bytes());
+                            stats.rewritten_adrp_count += 1;
+                        }
+                        Err(_) => {
+                            // Some iOS subcaches have >254 MiB of contiguous
+                            // mapped VA with no unmapped gap within +-127 MiB.
+                            // Leave the original ADRP intact so runtime
+                            // SharedTextNominalRedirect handles any access.
+                            stats.kept_text_adrp_count += 1;
+                        }
+                    }
                 }
                 RelocationDomain::SharedText | RelocationDomain::External => {
                     stats.kept_text_adrp_count += 1;
