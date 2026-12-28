@@ -31,7 +31,8 @@ use metal2vulkan_runtime::{
     BlitCommandEncoder, BlitOption, Buffer, ClearColor, CommandBuffer, CommandBufferStatus,
     CommandQueue, ComputeCommandEncoder, ComputePipelineState, CpuCacheMode, DepthStencilState,
     Device, DeviceOptions, Function, FunctionDescriptor as RuntimeFunctionDescriptor,
-    HazardTrackingMode, Library, LoadAction, Origin, PipelineOptions, PrivateCount, Region,
+    HazardTrackingMode, Heap, HeapDescriptor, HeapType, HostMemory, Library, LoadAction, Origin,
+    PipelineOptions, PrivateCount, Region,
     RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, ResourceOptions, SamplerState,
     SamplerStateOptions, ScissorRect, ShaderCacheOptions, Size, StorageMode, StoreAction,
     StoreActionOptions, Texture, TextureDescriptor, Viewport,
@@ -1183,15 +1184,17 @@ fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture, tex_h
             return;
         }
     }
+    let is_compressed = pixel_format_block_height(texture.pixel_format()) > 1;
     let seed = crate::iosurface::table().surface_seed(surface_id);
-    if seed <= 1 {
+    if !is_compressed && seed <= 1 {
         return;
     }
+    let effective_seed = seed.max(1);
     {
         let seeds = iosurface_cpu_seeds()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if seeds.get(&surface_id).copied().unwrap_or(0) >= seed {
+        if seeds.get(&surface_id).copied().unwrap_or(0) >= effective_seed {
             return;
         }
     }
@@ -1216,9 +1219,18 @@ fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture, tex_h
                 detected_glass = detect_glass_sentinel_2x2(pixels, props.bytes_per_row as usize);
             }
             let region = Region::new_2d(0, 0, props.width, props.height);
-            texture
-                .replace_region(region, 0, 0, &pixels[..needed], props.bytes_per_row, 0)
-                .is_ok()
+            match texture.replace_region(region, 0, 0, &pixels[..needed], props.bytes_per_row, 0) {
+                Ok(()) => true,
+                Err(e) => {
+                    if is_compressed {
+                        eprintln!(
+                            "IOSurface ASTC upload failed id={surface_id} {}x{} fmt={:?} bpr={} needed={} pix={} err={e}",
+                            props.width, props.height, texture.pixel_format(), props.bytes_per_row, needed, pixels.len()
+                        );
+                    }
+                    false
+                }
+            }
         })
         .unwrap_or(false);
     if detected_glass != 0 {
@@ -1234,7 +1246,7 @@ fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture, tex_h
         iosurface_cpu_seeds()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(surface_id, seed);
+            .insert(surface_id, effective_seed);
     }
 }
 
@@ -1512,9 +1524,16 @@ pub(crate) fn apply_unverified_extension_workarounds(options: &mut DeviceOptions
         return;
     }
 
+    if std::env::var_os("HM_VULKAN_DISABLE_PUSH_DESCRIPTOR")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        options
+            .withheld_extensions
+            .insert(VkExtension::KhrPushDescriptor);
+    }
+
     for ext in [
-        // Maleoon 935 unverified extensions
-        VkExtension::KhrPushDescriptor,
+        // Maleoon 935 unverified extensions (VK_KHR_push_descriptor verified on Maleoon 920C)
         VkExtension::KhrDynamicRenderingLocalRead,
         VkExtension::KhrShaderMaximalReconvergence,
         VkExtension::KhrShaderQuadControl,
@@ -4560,6 +4579,222 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_texture_ex2(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_new_heap(
+    device: u64,
+    size: u64,
+    heap_type: u64,
+    storage_mode: u64,
+    address_ptr: u64,
+) -> u64 {
+    protect(0, || {
+        if size == 0 {
+            return Err("heap size must be nonzero".into());
+        }
+        let dev = unsafe { handle_ref::<Device>(device, "device")? };
+        let ht = match heap_type {
+            1 => HeapType::Placement,
+            _ => HeapType::Automatic,
+        };
+        let sm = if address_ptr != 0 {
+            StorageMode::Shared
+        } else if storage_mode == 2 {
+            StorageMode::Private
+        } else {
+            StorageMode::Shared
+        };
+        let opts = ResourceOptions::new(
+            sm,
+            CpuCacheMode::DefaultCache,
+            HazardTrackingMode::Default,
+        );
+        let desc = HeapDescriptor::new(ht, size, opts);
+        let heap = if let Some(ptr) = std::ptr::NonNull::new(address_ptr as *mut u8) {
+            let mem = HostMemory::new(ptr).with_import_gate(Arc::new(|_| false));
+            unsafe { dev.new_heap_with_bytes_no_copy(mem, &desc, None, None) }
+                .map_err(|e| e.to_string())?
+        } else {
+            dev.new_heap(&desc).map_err(|e| e.to_string())?
+        };
+        Ok(owned_handle(heap))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_heap_new_texture(
+    heap: u64,
+    width: u64,
+    height: u64,
+    depth: u64,
+    mipmap_level_count: u64,
+    array_length: u64,
+    sample_count: u64,
+    texture_type: u64,
+    usage: u32,
+    pixel_format: u64,
+    swizzle: u32,
+    offset: u64,
+    has_offset: u32,
+) -> u64 {
+    protect(0, || {
+        if width == 0 || height == 0 || depth == 0 {
+            return Err("heap texture dimensions must be nonzero".into());
+        }
+        let heap_ref = unsafe { handle_ref::<Heap>(heap, "heap")? };
+        let raw_fmt = u32::try_from(pixel_format).map_err(|e| e.to_string())?;
+        let pf = PixelFormat::try_from(raw_fmt).map_err(|e| e.to_string())?;
+        let usage = TextureUsage::try_from(usage).map_err(|e| e.to_string())?;
+        let tex_type = TextureType::try_from(u32::try_from(texture_type).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut descriptor = TextureDescriptor::texture_2d(
+            pf,
+            width,
+            height,
+            mipmap_level_count > 1,
+        );
+        descriptor.texture_type = tex_type;
+        descriptor.depth = depth;
+        descriptor.mipmap_level_count = mipmap_level_count.max(1);
+        descriptor.array_length = array_length.max(1);
+        descriptor.sample_count = sample_count.max(1);
+        descriptor.usage = usage;
+        descriptor.swizzle = decode_swizzle(swizzle)?;
+        descriptor.resource_options = ResourceOptions::new(
+            heap_ref.storage_mode(),
+            CpuCacheMode::DefaultCache,
+            HazardTrackingMode::Default,
+        );
+        let tex = if has_offset != 0 {
+            heap_ref.new_texture_at_offset(&descriptor, offset)
+        } else {
+            heap_ref.new_texture(&descriptor)
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(owned_handle(tex))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_heap_new_buffer(
+    heap: u64,
+    length: u64,
+    options: u64,
+    offset: u64,
+    has_offset: u32,
+) -> u64 {
+    protect(0, || {
+        let heap_ref = unsafe { handle_ref::<Heap>(heap, "heap")? };
+        let _ = options;
+        let opts = ResourceOptions::new(
+            heap_ref.storage_mode(),
+            CpuCacheMode::DefaultCache,
+            HazardTrackingMode::Default,
+        );
+        let buf = if has_offset != 0 {
+            heap_ref.new_buffer_at_offset(length, opts, offset)
+        } else {
+            heap_ref.new_buffer(length, opts)
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(owned_handle(buf))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_heap_size(heap: u64) -> u64 {
+    protect(0, || Ok(unsafe { handle_ref::<Heap>(heap, "heap")? }.size()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_heap_used_size(heap: u64) -> u64 {
+    protect(0, || Ok(unsafe { handle_ref::<Heap>(heap, "heap")? }.used_size()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_heap_max_available_size(heap: u64, alignment: u64) -> u64 {
+    protect(0, || {
+        unsafe { handle_ref::<Heap>(heap, "heap")? }
+            .max_available_size(alignment)
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_heap_release(heap: u64) {
+    protect((), || {
+        unsafe { release_handle::<Heap>(heap) };
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_heap_texture_size_and_align(
+    device: u64,
+    width: u64,
+    height: u64,
+    depth: u64,
+    mipmap_level_count: u64,
+    array_length: u64,
+    sample_count: u64,
+    texture_type: u64,
+    usage: u32,
+    pixel_format: u64,
+    storage_mode: u64,
+    swizzle: u32,
+    out_size: *mut u64,
+    out_align: *mut u64,
+) -> bool {
+    protect(false, || {
+        let dev = unsafe { handle_ref::<Device>(device, "device")? };
+        let raw_fmt = u32::try_from(pixel_format).map_err(|e| e.to_string())?;
+        let pf = PixelFormat::try_from(raw_fmt).map_err(|e| e.to_string())?;
+        let usage = TextureUsage::try_from(usage).map_err(|e| e.to_string())?;
+        let tex_type = TextureType::try_from(u32::try_from(texture_type).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut descriptor = TextureDescriptor::texture_2d(pf, width.max(1), height.max(1), mipmap_level_count > 1);
+        descriptor.texture_type = tex_type;
+        descriptor.depth = depth.max(1);
+        descriptor.mipmap_level_count = mipmap_level_count.max(1);
+        descriptor.array_length = array_length.max(1);
+        descriptor.sample_count = sample_count.max(1);
+        descriptor.usage = usage;
+        descriptor.swizzle = decode_swizzle(swizzle)?;
+        let sm = if storage_mode == 2 { StorageMode::Private } else { StorageMode::Shared };
+        descriptor.resource_options = ResourceOptions::new(sm, CpuCacheMode::DefaultCache, HazardTrackingMode::Default);
+        let sa = dev.heap_texture_size_and_align(&descriptor).map_err(|e| e.to_string())?;
+        if !out_size.is_null() {
+            unsafe { *out_size = sa.size };
+        }
+        if !out_align.is_null() {
+            unsafe { *out_align = sa.align };
+        }
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_heap_buffer_size_and_align(
+    device: u64,
+    length: u64,
+    options: u64,
+    out_size: *mut u64,
+    out_align: *mut u64,
+) -> bool {
+    protect(false, || {
+        let dev = unsafe { handle_ref::<Device>(device, "device")? };
+        let sm = if ((options >> 4) & 0xf) == 2 { StorageMode::Private } else { StorageMode::Shared };
+        let opts = ResourceOptions::new(sm, CpuCacheMode::DefaultCache, HazardTrackingMode::Default);
+        let sa = dev.heap_buffer_size_and_align(length, opts);
+        if !out_size.is_null() {
+            unsafe { *out_size = sa.size };
+        }
+        if !out_align.is_null() {
+            unsafe { *out_align = sa.align };
+        }
+        Ok(true)
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_new_texture_ex(
     device: u64,
     width: u64,
@@ -6152,8 +6387,23 @@ pub unsafe extern "C" fn hm_metal_objc_work_counts_delta(
         .render_log_commits_by_program
         .saturating_sub(p.render_log_commits_by_program);
     let d_wt = cur.render_log_waits.saturating_sub(p.render_log_waits);
+    let d_p0 = cur
+        .draws_pushing_set_zero
+        .saturating_sub(p.draws_pushing_set_zero);
+    let d_s0r = cur
+        .set_zero_sets_reused
+        .saturating_sub(p.set_zero_sets_reused);
+    let d_s0f = cur
+        .set_zero_sets_found
+        .saturating_sub(p.set_zero_sets_found);
+    let d_sh = cur
+        .draw_shapes_reused
+        .saturating_sub(p.draw_shapes_reused);
+    let d_nt = cur
+        .commands_noted_as_before
+        .saturating_sub(p.commands_noted_as_before);
     let text = format!(
-        "inl={d_inl} ni(dc={d_dc} att={d_att} lay={d_lay} act={d_act} drw={d_drw}) end(t={d_et} p={d_ep}) com(t={d_ct} p={d_cp}) w={d_wt}"
+        "inl={d_inl} ni(dc={d_dc} att={d_att} lay={d_lay} act={d_act} drw={d_drw}) p0={d_p0} s0={d_s0r}/{d_s0f} sh={d_sh} nt={d_nt} w={d_wt}"
     );
     let bytes = text.as_bytes();
     let n = bytes.len().min(cap - 1);
@@ -6866,5 +7116,6 @@ fragment float4 fragMain(
             );
         }
         assert!(validated.extensions.contains(&VkExtension::KhrMaintenance5));
+        assert!(validated.extensions.contains(&VkExtension::KhrPushDescriptor));
     }
 }

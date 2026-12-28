@@ -197,6 +197,8 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "dasd",
         tier: 2,
         env_var: "HM_NATIVE_DASD",
+        // Real dasd deadlocks in BiomeStorage (com.apple.biome.access.user)
+        // before checking in com.apple.duetactivityscheduler, stalling chronod.
         default_enabled: true,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.duetactivityscheduler",
@@ -250,7 +252,10 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "mobiletimerd",
         tier: 2,
         env_var: "HM_NATIVE_MOBILETIMERD",
-        default_enabled: false,
+        // Keep real mobiletimerd on watchOS (NanoTimer), but park on iOS so
+        // remindd -> calaccessd -> CalendarWidgetExtension does not block on
+        // com.apple.MobileTimer.alarmserver during widget timeline reloads.
+        default_enabled: true,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.MobileTimer.alarmserver",
         mach_services: &[
@@ -305,6 +310,32 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         ],
         launchd_labels: &["com.apple.appprotectiond"],
     },
+    NativeServiceSpec {
+        id: "setstoreupdateservice",
+        tier: 2,
+        env_var: "HM_NATIVE_SETSTOREUPDATESERVICE",
+        // Cascade / IntelligencePlatform SetStore daemon is not run in VPM;
+        // calaccessd and remindd block synchronously on com.apple.SetStoreUpdateService
+        // during CalendarWidgetExtension timeline reloads unless it is parked.
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.SetStoreUpdateService",
+        mach_services: &["com.apple.SetStoreUpdateService"],
+        launchd_labels: &["com.apple.SetStoreUpdateService"],
+    },
+    NativeServiceSpec {
+        id: "remindd",
+        tier: 2,
+        env_var: "HM_NATIVE_REMINDD",
+        // calaccessd synchronously queries com.apple.remindd during Calendar
+        // widget timeline reloads; real remindd never checks in com.apple.remindd
+        // in VPM, stalling CalendarWidgetExtension until ChronodWidgetExtensionWatchdog.
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.remindd",
+        mach_services: &["com.apple.remindd"],
+        launchd_labels: &["com.apple.remindd"],
+    },
 ];
 
 /// Legacy master switch kept for compatibility (`set_native_tier1_interception`).
@@ -339,7 +370,9 @@ fn is_spec_index_enabled(idx: usize) -> bool {
     if let Some(override_val) = cached_env_overrides()[idx] {
         return override_val;
     }
-    if spec.id == "nanoregistry" && crate::darwin::sysctl::is_watchos() {
+    if (spec.id == "nanoregistry" || spec.id == "mobiletimerd")
+        && crate::darwin::sysctl::is_watchos()
+    {
         return false;
     }
     if spec.tier == 1 && LEGACY_TIER1_OVERRIDE.load(Ordering::Acquire) {
@@ -360,7 +393,9 @@ pub fn is_spec_enabled(spec: &NativeServiceSpec) -> bool {
     if let Ok(val) = std::env::var(spec.env_var) {
         return !matches!(val.trim(), "0" | "false" | "off" | "no" | "FALSE");
     }
-    if spec.id == "nanoregistry" && crate::darwin::sysctl::is_watchos() {
+    if (spec.id == "nanoregistry" || spec.id == "mobiletimerd")
+        && crate::darwin::sysctl::is_watchos()
+    {
         return false;
     }
     if spec.tier == 1 && LEGACY_TIER1_OVERRIDE.load(Ordering::Acquire) {
@@ -408,6 +443,8 @@ pub fn resolve_mach_service(name: &str) -> Option<(&'static str, NativeServiceRo
         | "com.apple.appprotectiond.guard"
         | "com.apple.appprotectiond.extensioninfo"
         | "com.apple.appprotectiond.viewsubjectinfo" => 18,
+        "com.apple.SetStoreUpdateService" => 19,
+        "com.apple.remindd" => 20,
         _ => return None,
     };
     let spec = &NATIVE_SERVICE_PROFILES[idx];

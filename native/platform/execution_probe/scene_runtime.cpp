@@ -701,9 +701,21 @@ bool GuestWidgetExtListenerShouldAccept(void *self, void *sel, void *listener, v
     return accepted;
 }
 
-static void *gOrigCHSIntentRefIntent = nullptr;
-static void *gOrigCHSIntentRefTypedIntent = nullptr;
-static void *gOrigCHSWidgetIntent = nullptr;
+struct WidgetExtSiriKitOrigImps {
+    void *intentRefIntent = nullptr;
+    void *intentRefTypedIntent = nullptr;
+    void *widgetIntent = nullptr;
+};
+static std::mutex gWidgetExtSiriKitOrigMutex;
+static std::unordered_map<const void *, WidgetExtSiriKitOrigImps> gWidgetExtSiriKitOrigBySession;
+
+static WidgetExtSiriKitOrigImps GetWidgetExtSiriKitOrigImps()
+{
+    const void *key = &CurrentSession();
+    std::lock_guard<std::mutex> lock(gWidgetExtSiriKitOrigMutex);
+    auto it = gWidgetExtSiriKitOrigBySession.find(key);
+    return it != gWidgetExtSiriKitOrigBySession.end() ? it->second : WidgetExtSiriKitOrigImps{};
+}
 
 static void *ResolveSiriKitIntentInAppex(GuestSceneCalls &calls, void *rawIntent)
 {
@@ -746,7 +758,8 @@ static void *HookCHSIntentRefIntent(void *self, void *sel)
 {
     GuestX18Guard guard;
     using Fn = void *(*)(void *, void *);
-    void *raw = gOrigCHSIntentRefIntent ? reinterpret_cast<Fn>(gOrigCHSIntentRefIntent)(self, sel) : nullptr;
+    void *orig = GetWidgetExtSiriKitOrigImps().intentRefIntent;
+    void *raw = orig ? reinterpret_cast<Fn>(orig)(self, sel) : nullptr;
     GuestSceneCalls calls;
     return ResolveSiriKitIntentInAppex(calls, raw);
 }
@@ -755,7 +768,8 @@ static void *HookCHSIntentRefTypedIntent(void *self, void *sel)
 {
     GuestX18Guard guard;
     using Fn = void *(*)(void *, void *);
-    void *raw = gOrigCHSIntentRefTypedIntent ? reinterpret_cast<Fn>(gOrigCHSIntentRefTypedIntent)(self, sel) : nullptr;
+    void *orig = GetWidgetExtSiriKitOrigImps().intentRefTypedIntent;
+    void *raw = orig ? reinterpret_cast<Fn>(orig)(self, sel) : nullptr;
     GuestSceneCalls calls;
     return ResolveSiriKitIntentInAppex(calls, raw);
 }
@@ -764,12 +778,13 @@ static void *HookCHSWidgetIntent(void *self, void *sel)
 {
     GuestX18Guard guard;
     using Fn = void *(*)(void *, void *);
-    void *raw = gOrigCHSWidgetIntent ? reinterpret_cast<Fn>(gOrigCHSWidgetIntent)(self, sel) : nullptr;
+    void *orig = GetWidgetExtSiriKitOrigImps().widgetIntent;
+    void *raw = orig ? reinterpret_cast<Fn>(orig)(self, sel) : nullptr;
     GuestSceneCalls calls;
     return ResolveSiriKitIntentInAppex(calls, raw);
 }
 
-static void InstallWidgetExtSiriKitIntentBridge(GuestSceneCalls &calls)
+void InstallWidgetExtSiriKitIntentBridge(GuestSceneCalls &calls)
 {
     using GetMethod = void *(*)(void *, void *);
     using SetImplementation = void *(*)(void *, void *);
@@ -777,25 +792,29 @@ static void InstallWidgetExtSiriKitIntentBridge(GuestSceneCalls &calls)
     const auto setImplementation = reinterpret_cast<SetImplementation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
     if (!getMethod || !setImplementation) return;
 
+    const void *sessionKey = &CurrentSession();
+    WidgetExtSiriKitOrigImps imps = GetWidgetExtSiriKitOrigImps();
     if (void *refCls = calls.getClass("CHSIntentReference")) {
         if (void *m = getMethod(refCls, calls.selector("intent"))) {
             SyncCurrentGuestX18();
             void *prev = setImplementation(m, reinterpret_cast<void *>(HookCHSIntentRefIntent));
-            if (prev && prev != reinterpret_cast<void *>(HookCHSIntentRefIntent)) gOrigCHSIntentRefIntent = prev;
+            if (prev && prev != reinterpret_cast<void *>(HookCHSIntentRefIntent)) imps.intentRefIntent = prev;
         }
         if (void *m = getMethod(refCls, calls.selector("_typedIntent"))) {
             SyncCurrentGuestX18();
             void *prev = setImplementation(m, reinterpret_cast<void *>(HookCHSIntentRefTypedIntent));
-            if (prev && prev != reinterpret_cast<void *>(HookCHSIntentRefTypedIntent)) gOrigCHSIntentRefTypedIntent = prev;
+            if (prev && prev != reinterpret_cast<void *>(HookCHSIntentRefTypedIntent)) imps.intentRefTypedIntent = prev;
         }
     }
     if (void *wCls = calls.getClass("CHSWidget")) {
         if (void *m = getMethod(wCls, calls.selector("intent"))) {
             SyncCurrentGuestX18();
             void *prev = setImplementation(m, reinterpret_cast<void *>(HookCHSWidgetIntent));
-            if (prev && prev != reinterpret_cast<void *>(HookCHSWidgetIntent)) gOrigCHSWidgetIntent = prev;
+            if (prev && prev != reinterpret_cast<void *>(HookCHSWidgetIntent)) imps.widgetIntent = prev;
         }
     }
+    std::lock_guard<std::mutex> lock(gWidgetExtSiriKitOrigMutex);
+    gWidgetExtSiriKitOrigBySession[sessionKey] = imps;
 }
 
 void GuestWidgetExtensionStartMachListener(void *selfObj, void *sel)

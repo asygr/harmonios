@@ -1,3 +1,30 @@
+### 2026-12-29 普通 iPhone 模拟器实时桌面小组件修复（天气 + 日历）与主屏滑动渲染管线优化（`v1001670`）
+
+- **根因定位**：
+  1. **小组件白卡（`CHSErrorDomain Code=1050 "timelineReloadFailed"`）**：[containermanager.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/containermanager.rs) `ensure_container_dirs` 仅创建 `Library/Documents/tmp`，未创建 `SystemData` 目录，导致 `ChronoKit` 校验 `PluginKitPlugin/<bundleId>/SystemData (exists=false)` 后直接将所有小组件判为 `isSupported=false` 并中止归档。
+  2. **日历小组件扩展崩溃与时间线超时**：
+     - [scene_runtime.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_runtime.cpp) `InstallWidgetExtSiriKitIntentBridge` 使用 3 个进程全局 `static` 指针保存 `CHSIntentReference`/`CHSWidget` 原始 IMP，多 `.appex` 并发时 `CalendarWidgetExtension` 跨进程跳转进 `WeatherWidget` 的 `dyld_shared_cache` 触发 `SIGTRAP`。
+     - `calaccessd` 在日历时间线重载期间同步阻塞在未运行的 `com.apple.SetStoreUpdateService`、`com.apple.remindd` 与 iOS 侧无响应的 `com.apple.MobileTimer.alarmserver`，触发 25s `ChronodWidgetExtensionWatchdog`。
+     - `chronod` 内 `_DASScheduler` 钩子强行调用 `-[_DASScheduler runActivities:]` 触发未捕获 `NSException`，引发 `SpringBoard` 启动期 XPC 死锁。
+  3. **主屏左右滑动 GPU/CPU 热点**：
+     - `LoadAction::DontCare` + `StoreAction::Store` 通道此前退回二级命令缓冲；`TextureShared::usage_shadow_copies()` 每 draw 加互斥锁；`DescriptorArena::allocate` 逐个调用 `vkAllocateDescriptorSets`；`binding::write_sets` 每 draw 零初始化 16 槽栈数组；`setScissorRect:` / `setBlendColor:` / `setStencilReferenceValue:` 误递增 `Versioned<EncoderState>` 版本，导致 `ShapeMemo` 命中率仅 22%（`ph[0]` 占 `draw_resident` 51% 耗时）；Swapchain 仅申请 3 图导致 `MAX_IN_FLIGHT=3` 在 `vkAcquireNextImageKHR` 阻塞 `~2.75 ms`。
+- **改动**：
+  1. **小组件链路**：
+     - [containermanager.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/containermanager.rs)：`ensure_container_dirs` 补齐 `/SystemData`。
+     - [scene_runtime.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_runtime.cpp)：将 `CHSIntentReference`/`CHSWidget` 原始 IMP 改为按 `&CurrentSession()` 隔离的每会话表。
+     - [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)：移除 `chronod` 中易抛异常的 `_DASScheduler` 钩子，仅保留 `NSUserDefaults` 的 `widgetKitDeveloperModeEnabled = YES`。
+     - [profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs)：将 `com.apple.SetStoreUpdateService`、`com.apple.remindd` 以及非 watchOS 平台的 `com.apple.mobiletimerd`（watchOS 仍保留真实 `mobiletimerd`）路由为 `Parked`。
+  2. **Vulkan / Metal2Vulkan 渲染热路径**：
+     - `external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/`：[inline_first.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render/inline_first.rs) 允许全屏 `DontCare`+`Store` 走内联通道；[texture.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs)/[shadow.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/shadow.rs) 无锁 `has_usage_shadow` 原子快路径；[descriptor_arena.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/descriptor_arena.rs) 按 layout 16x 批量分配 `VkDescriptorSet`；[binding.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/binding.rs) `write_sets` 用 `MaybeUninit` 消除未用槽位零初始化、`LastSetZero` 按已填槽位扫描；[versioned.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/versioned.rs)/[render.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render.rs)/[draw_shape.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/render/draw_shape.rs) 将 `scissor`/`blendColor`/`stencilRef` 与 `ShapeMemo` 版本解耦并扩容至 8 槽。
+     - [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)：`MAX_IN_FLIGHT = 3` 且 Swapchain 申请 `min_image_count + 2`（至少 4 张，受 `max_image_count` 约束）。
+     - [metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)：`VK_KHR_push_descriptor` 改为按 GPU 能力探测门控（保留 `HM_VULKAN_DISABLE_PUSH_DESCRIPTOR=1` 开关；Maleoon 920C 未声明该扩展自动回退 `DescriptorSet`）。
+- **真机验证（`MRT-AL10` / 普通 `iPhone` `ios-root` `renderScale=0.67` / `v1001670` / `hmruntime payloadSha256: 2969ac24c23a5dd6`）**：
+  - **实时桌面小组件**：干净冷启动（无临时诊断日志与 plist）后，主屏直接渲染出真实 **天气小组件**（蓝色渐变卡片「天气不可用」）与 **日历小组件**（「29 | 廿一 | 周二 | 今天无日程」），0 崩溃。
+  - **主屏滑动帧率（`SimFps1s`）**：
+    - `ni(dc=0 att=0 lay=0 act=0 drw=0)`（100% 内联 RenderPass，0 二级命令缓冲）；`ShapeMemo` 命中率由 `22%` 提升至 **`73%–78%`**；`presentUs p50 = 0.74 ms`。
+    - 轻量动画峰值 **`116.7–117.5 FPS`**（`dtUs p50 = 8.30–8.49 ms`）；带双实时小组件的 Page 1 ↔ Page 2 持续左右滑动稳态 **`63–74.4 FPS`**（`dtUs p50 = 10.7–12.3 ms`，`bbMs = 5.5 ms/f`，单 draw `~50 µs`）。
+    - **待继续优化项**：Maleoon 920C 不支持 `VK_KHR_push_descriptor`（`p0=0`），重负载 75–100 draw/帧仍需每帧 ~60 次 `vkUpdateDescriptorSets` + `settle_draw`，距稳态锁满 120 FPS（`8.31 ms/f`）还差约 `2.4 ms/f` CPU 预算。
+
 ### 2026-12-28 冷启动大幅提速：`iPhone Duo`（`iPhone19,4` / `24C69`）全量 `FEAT_CSSC` AOT 重写 + 启动期去抖动（`BOOT_READY 17.67s`）
 
 - **根因定位**：

@@ -44,7 +44,7 @@ const PLATFORM_SURFACE_EXT: &str = "VK_KHR_android_surface";
 #[cfg(not(target_os = "android"))]
 const PLATFORM_SURFACE_EXT: &str = "VK_OHOS_surface";
 
-const MAX_IN_FLIGHT: usize = 2;
+const MAX_IN_FLIGHT: usize = 3;
 const ACQUIRE_TIMEOUT_NS: u64 = 100_000_000; // 100ms
 const FENCE_TIMEOUT_NS: u64 = 2_000_000_000; // 2s
 
@@ -155,7 +155,9 @@ fn choose_extent(
 }
 
 fn choose_image_count(caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
-    let desired = caps.min_image_count.saturating_add(1).max(3);
+    // Request 4 images (clamped to max_image_count) so MAX_IN_FLIGHT=3 never
+    // stalls in vkAcquireNextImageKHR waiting for RenderService's front buffer.
+    let desired = caps.min_image_count.saturating_add(2).max(4);
     if caps.max_image_count > 0 {
         desired.min(caps.max_image_count)
     } else {

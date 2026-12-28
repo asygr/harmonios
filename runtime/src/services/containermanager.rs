@@ -162,7 +162,7 @@ impl ContainerManagerService {
 
         let is_pipe = msg_id == XPC_PIPE_REQUEST;
         if parsed.class != 1 {
-            let mut stack_buf = [0u8; 4096];
+            let mut stack_buf = [0u8; 8192];
             if let Some(len) = Self::build_reply(
                 &mut stack_buf,
                 reply_port,
@@ -257,12 +257,13 @@ impl ContainerManagerService {
     }
 
     fn ensure_container_dirs(process: &Process, base_dir: &[u8], full_path: &[u8]) {
-        const SUBDIRS: [&[u8]; 5] = [
+        const SUBDIRS: [&[u8]; 6] = [
             b"/Library",
             b"/Library/Caches",
             b"/Library/Preferences",
             b"/Documents",
             b"/tmp",
+            b"/SystemData",
         ];
         let ios_root = crate::darwin::vpm_proc::ios_root();
         if !ios_root.is_empty() {
@@ -748,6 +749,26 @@ impl ContainerManagerService {
                 builder.put_raw_value(b"ReplyContainerTokens", &tokens_buf[..tokens_len])?;
             }
         } else {
+            // Top-level keys expected by `container_xpc_decode_container_object`
+            // (used by `container_create_or_lookup_app_group_path_by_app_group_identifier`
+            // and `container_create_or_lookup_for_current_user` on iOS 27.3).
+            builder.put_uint64(b"ReplyClass", class)?;
+            builder.put_string(b"ReplyIdentifier", identifier)?;
+            builder.put_string(b"ReplyUniquePathComponent", &uuid_str)?;
+            if !persona.is_empty() {
+                builder.put_string(b"ReplyPersonaUniqueString", persona)?;
+            }
+            builder.put_uint64(b"ReplyUID", 501)?;
+            builder.put_bool(b"ReplyTransient", false)?;
+            builder.put_uint64(b"ContainerClass", class)?;
+            builder.put_string(b"ContainerIdentifier", identifier)?;
+            builder.put_uuid(b"ContainerUUID", &uuid)?;
+            builder.put_string(b"ContainerUniquePathComponent", &uuid_str)?;
+            if !persona.is_empty() {
+                builder.put_string(b"ContainerPersonaUniqueString", persona)?;
+            }
+            builder.put_uint64(b"ContainerUID", 501)?;
+
             let mut meta_dict_buf = [0u8; 1024];
             let mut mdict = XpcDictValueBuilder::new(&mut meta_dict_buf)?;
             mdict.put_string(b"ContainerMetadataPath", path)?;
@@ -762,6 +783,9 @@ impl ContainerManagerService {
             cdict.put_string(b"ContainerIdentifier", identifier)?;
             cdict.put_uuid(b"ContainerUUID", &uuid)?;
             cdict.put_string(b"ContainerUniquePathComponent", &uuid_str)?;
+            if !persona.is_empty() {
+                cdict.put_string(b"ContainerPersonaUniqueString", persona)?;
+            }
             cdict.put_uint64(b"ContainerUID", 501)?;
             cdict.put_string(b"ContainerMetadataPath", path)?;
             cdict.put_bool(b"ContainerMetadataExisted", true)?;
@@ -775,6 +799,8 @@ impl ContainerManagerService {
             arr.push_raw_value(&container_dict_buf[..cdict_len])?;
             let arr_len = arr.finish();
 
+            builder.put_raw_value(b"ContainerMetadata", &meta_dict_buf[..mdict_len])?;
+            builder.put_raw_value(b"ReplyContainer", &container_dict_buf[..cdict_len])?;
             builder.put_raw_value(b"ReplyContainersArray", &arr_buf[..arr_len])?;
         }
         builder.finish()
@@ -978,6 +1004,14 @@ mod tests {
         assert_eq!(path.kind, XPC_TYPE_STRING);
         assert_eq!(
             path.body.strip_suffix(b"\0").unwrap(),
+            b"/HarmoniosData/GroupContainers/group.com.apple.notes"
+        );
+        let top_meta = XpcDecoder::dictionary_get(root, b"ContainerMetadata")
+            .expect("top-level ContainerMetadata");
+        let top_meta_path = XpcDecoder::dictionary_get(top_meta, b"ContainerMetadataPath")
+            .expect("ContainerMetadataPath");
+        assert_eq!(
+            top_meta_path.body.strip_suffix(b"\0").unwrap(),
             b"/HarmoniosData/GroupContainers/group.com.apple.notes"
         );
         let arr = XpcDecoder::dictionary_get(root, b"ReplyContainersArray")

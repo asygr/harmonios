@@ -2,6 +2,7 @@
 #include "probe_agent.h"
 #include <chrono>
 #include "jsvm_bridge.h"
+#include "kit_bridges.h"
 #include "process_profile.h"
 #include "scene.h"
 #include "webkit_bridge.h"
@@ -1017,6 +1018,44 @@ void *HookCIContextWithMTLDeviceOptions(void *self, void *, void *, void *option
 // screenType 31 (D76 cover) but (125.33, 36.67) pt for screenType 32 (D77 inner). On real
 // hardware `sb_thisDeviceDisplayShape` caches screenType 31 at boot on the cover display;
 // when cold-booting unfolded we remap 32 -> 31 so `AxisAlignableSplit2007` matches natively.
+// Force PosterUIFoundation on-disk snapshots (`PUIImageOnDiskFormat`) to use PNG
+// instead of Apple-proprietary pre-twiddled ATX (`astc`), which QuartzCore/ImageIO
+// fails to display on non-AGX Vulkan GPUs (leaving PosterBoard/SpringBoard black).
+static void InstallPosterPngSnapshotGuard(GuestSceneCalls &calls)
+{
+    void *cls = calls.getClass("PUIImageOnDiskFormat");
+    if (!cls) return;
+    using GetClassMethodFn = void *(*)(void *, void *);
+    using GetImpFn = void *(*)(void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getClassMethod = reinterpret_cast<GetClassMethodFn>(GuestObjcRuntimeSymbol("_class_getClassMethod"));
+    const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getClassMethod || !getImp || !setImp) return;
+    void *pngSel = calls.selector("png");
+    if (!pngSel) return;
+    SyncCurrentGuestX18();
+    void *pngMethod = getClassMethod(cls, pngSel);
+    void *pngImp = pngMethod ? getImp(pngMethod) : nullptr;
+    if (!pngImp) return;
+    int swizzled = 0;
+    for (const char *name : {"defaultFormat", "defaultATX", "atxWithBlockSize:twiddling:"}) {
+        void *sel = calls.selector(name);
+        if (!sel) continue;
+        SyncCurrentGuestX18();
+        void *m = getClassMethod(cls, sel);
+        if (m) {
+            setImp(m, pngImp);
+            ++swizzled;
+        }
+    }
+    if (swizzled > 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+            "Installed PUIImageOnDiskFormat PNG snapshot guard pid=%{public}llu swizzled=%{public}d",
+            static_cast<unsigned long long>(CurrentSession().logicalPid), swizzled);
+    }
+}
+
 static void InstallDuoInnerDisplayShapeGuard(GuestSceneCalls &calls)
 {
     if (!hm_iokit_is_iphone_duo()) return;
@@ -1273,6 +1312,62 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         dnsOk ? 1 : 0, urlOk ? 1 : 0,
                         static_cast<unsigned long long>(CurrentSession().logicalPid),
                         guestExe.c_str());
+                } else if (guestExe.find("/chronod") != std::string::npos) {
+                    // Enable widgetKitDeveloperModeEnabled in com.apple.chrono defaults so
+                    // ChronoCore's _DuetBudgetServiceImpl bypasses dasd budget gating
+                    // (since dasd is not running in VPM).
+                    auto *outerProbe = activeProbe;
+                    sigjmp_buf innerDasJump;
+                    if (sigsetjmp(innerDasJump, 1) == 0) {
+                        activeProbe = &innerDasJump;
+                        GuestSceneCalls dasCalls;
+                        void *msgSend = reinterpret_cast<void *>(GuestObjcRuntimeSymbol("_objc_msgSend"));
+                        if (msgSend) {
+                            SyncCurrentGuestX18();
+                            if (void *udCls = dasCalls.getClass("NSUserDefaults")) {
+                                using MsgObj0Fn = void *(*)(void *, void *);
+                                using MsgObj1Fn = void *(*)(void *, void *, void *);
+                                using MsgSetBoolFn = void (*)(void *, void *, uint8_t, void *);
+                                void *nsStrCls = dasCalls.getClass("NSString");
+                                void *selStr = dasCalls.selector("stringWithUTF8String:");
+                                void *selSetBool = dasCalls.selector("setBool:forKey:");
+                                void *keyObj = nsStrCls
+                                    ? reinterpret_cast<MsgObj1Fn>(msgSend)(nsStrCls, selStr, const_cast<char *>("widgetKitDeveloperModeEnabled"))
+                                    : nullptr;
+                                if (keyObj) {
+                                    if (void *stdUd = reinterpret_cast<MsgObj0Fn>(msgSend)(udCls, dasCalls.selector("standardUserDefaults"))) {
+                                        reinterpret_cast<MsgSetBoolFn>(msgSend)(stdUd, selSetBool, 1, keyObj);
+                                    }
+                                    void *suiteStr = reinterpret_cast<MsgObj1Fn>(msgSend)(nsStrCls, selStr, const_cast<char *>("com.apple.chrono"));
+                                    if (suiteStr) {
+                                        if (void *allocUd = reinterpret_cast<MsgObj0Fn>(msgSend)(udCls, dasCalls.selector("alloc"))) {
+                                            if (void *suiteUd = reinterpret_cast<MsgObj1Fn>(msgSend)(allocUd, dasCalls.selector("initWithSuiteName:"), suiteStr)) {
+                                                reinterpret_cast<MsgSetBoolFn>(msgSend)(suiteUd, selSetBool, 1, keyObj);
+                                            }
+                                        }
+                                    }
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDas",
+                                        "Enabled widgetKitDeveloperModeEnabled in chronod defaults");
+                                }
+                            }
+                        }
+                    } else {
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosDas",
+                            "sigjmp during chronod widgetKitDeveloperModeEnabled setup");
+                    }
+                    activeProbe = outerProbe;
+                } else if (CurrentSession().isWidgetExtension.load(std::memory_order_acquire) &&
+                           !profile.has(hm::probe::kProfWallpaperPosterAppex)) {
+                    GuestSceneCalls extCalls;
+                    CacheGuestStubSelectors(extCalls);
+                    InstallGuestAppGroupContainerFallback(extCalls);
+                    hm::probe::EnsureHeadlessWidgetKitBridgesInstalled(extCalls);
+                    InstallWidgetExtSiriKitIntentBridge(extCalls);
+                    InstallExceptionObserver();
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWidgetExt",
+                        "Installed WidgetKit .appex bridges for simulator pid=%{public}llu exe=%{public}s",
+                        static_cast<unsigned long long>(CurrentSession().logicalPid),
+                        guestExe.c_str());
                 } else {
                 bool ok = false;
                 const char *err = "";
@@ -1292,6 +1387,9 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     "Registered shared Vulkan MTLDevice for pid=%{public}llu ok=%{public}d err=%{public}s",
                     static_cast<unsigned long long>(CurrentSession().logicalPid), ok ? 1 : 0,
                     err ? err : "");
+                if (!ok) {
+                    CurrentSession().simMetalDeviceRegistered.store(false, std::memory_order_release);
+                }
                 if (profile.has(hm::probe::kProfBackboard)) {
                     CurrentSession().exceptionObserverInstalled = false;
                     InstallExceptionObserver();
@@ -1422,6 +1520,9 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 }
                 if (isUserApp) {
                     InstallGuestAppGroupContainerFallback(ccCalls);
+                }
+                if (isSpringBoard || guestExe.find("Poster") != std::string::npos) {
+                    InstallPosterPngSnapshotGuard(ccCalls);
                 }
                 if (isWeatherWidgetOrDaemon || (isUserApp && (linkedKits & kLinkedNetwork))) {
                     const bool dnsOk = hm::probe::kits::InstallDnsKit(ccCalls);
