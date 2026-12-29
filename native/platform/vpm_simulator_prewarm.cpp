@@ -169,6 +169,27 @@ float ParseJsonFloatField(const std::string &raw, const char *key, float default
     return parsed;
 }
 
+uint32_t ParseJsonUintField(const std::string &raw, const char *key, uint32_t defaultVal)
+{
+    const std::string needle = std::string("\"") + key + "\"";
+    const size_t pos = raw.find(needle);
+    if (pos == std::string::npos) return defaultVal;
+    const size_t colon = raw.find(':', pos + needle.size());
+    if (colon == std::string::npos) return defaultVal;
+    size_t valPos = colon + 1;
+    while (valPos < raw.size() &&
+           (raw[valPos] == ' ' || raw[valPos] == '\t' || raw[valPos] == '\n' || raw[valPos] == '\r')) {
+        ++valPos;
+    }
+    if (valPos >= raw.size() || raw[valPos] == '-') return defaultVal;
+    char *endPtr = nullptr;
+    const unsigned long parsed = std::strtoul(raw.c_str() + valPos, &endPtr, 10);
+    if (endPtr == raw.c_str() + valPos || parsed == 0 || parsed > 65535UL) {
+        return defaultVal;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
 
 void EnsureDirRecursive(const std::string &dirPath)
 {

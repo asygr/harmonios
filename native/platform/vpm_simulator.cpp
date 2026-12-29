@@ -122,14 +122,32 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 sim.booting = false;
                 return;
             }
-            const uint32_t earlyPanelW = sim.config.width ? sim.config.width : 1284;
-            const uint32_t earlyPanelH = sim.config.height ? sim.config.height : 2778;
+            uint32_t earlyPanelW = sim.config.width ? sim.config.width : 1284;
+            uint32_t earlyPanelH = sim.config.height ? sim.config.height : 2778;
             const uint32_t earlyPanelPpi = sim.config.ppi ? sim.config.ppi : 458;
             const uint32_t earlyPanelHz = sim.config.refreshHz ? sim.config.refreshHz : 120;
             // Seed active panel geometry AND renderScale from features.json BEFORE
             // `hm_vpm_prune_uncompiled_launchd_jobs` runs `seed_simulator_boot_preferences`,
             // so `.mg_cache_mode_v1` reflects the actual scaled resolution and `@2x`/`@3x`
             // backing scale instead of defaulting to 1.0x @3x.
+            float earlyRenderScale = 0.0f;
+            {
+                std::ifstream featCfg(sim.config.iosRoot + "/System/Library/Caches/harmonios/features.json");
+                if (featCfg.is_open()) {
+                    std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
+                    earlyRenderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
+                    const bool customResEnabled = ParseJsonBoolField(raw, "customResolutionEnabled", false);
+                    if (customResEnabled) {
+                        const uint32_t customW = ParseJsonUintField(raw, "customWidth", 0);
+                        const uint32_t customH = ParseJsonUintField(raw, "customHeight", 0);
+                        if (customW >= 320 && customW <= 4096 && customH >= 320 && customH <= 4096) {
+                            earlyPanelW = customW;
+                            earlyPanelH = customH;
+                            earlyRenderScale = 1.0f;
+                        }
+                    }
+                }
+            }
             hm_iokit_set_root_and_panel(
                 sim.config.iosRoot.c_str(),
                 sim.config.iosRoot.size(),
@@ -137,20 +155,12 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 earlyPanelH,
                 earlyPanelPpi,
                 earlyPanelHz);
-            {
-                float earlyRenderScale = 0.0f;
-                std::ifstream featCfg(sim.config.iosRoot + "/System/Library/Caches/harmonios/features.json");
-                if (featCfg.is_open()) {
-                    std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
-                    earlyRenderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
-                }
-                if ((earlyPanelW <= 512 && earlyPanelH <= 512) ||
-                    (earlyPanelW == 1398 && earlyPanelH == 2034) ||
-                    (earlyPanelW == 2853 && earlyPanelH == 2007)) {
-                    earlyRenderScale = 1.0f;
-                }
-                hm_sim_set_display_render_scale(earlyRenderScale);
+            if ((earlyPanelW <= 512 && earlyPanelH <= 512) ||
+                (earlyPanelW == 1398 && earlyPanelH == 2034) ||
+                (earlyPanelW == 2853 && earlyPanelH == 2007)) {
+                earlyRenderScale = 1.0f;
             }
+            hm_sim_set_display_render_scale(earlyRenderScale);
             const uint32_t prunedJobs = hm_vpm_prune_uncompiled_launchd_jobs(sim.config.iosRoot.c_str());
             if (prunedJobs > 0) {
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
@@ -228,10 +238,41 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             hm_set_shared_cache_overlay_library(overlayPath.c_str());
         }
 
-        const uint32_t panelW = cfg.width ? cfg.width : 1284;
-        const uint32_t panelH = cfg.height ? cfg.height : 2778;
+        uint32_t panelW = cfg.width ? cfg.width : 1284;
+        uint32_t panelH = cfg.height ? cfg.height : 2778;
         const uint32_t panelPpi = cfg.ppi ? cfg.ppi : 458;
         const uint32_t panelHz = cfg.refreshHz ? cfg.refreshHz : 120;
+
+        bool wallpaperEnabled = false;
+        bool widgetsEnabled = false;
+        bool customResEnabled = false;
+        uint32_t customW = 0;
+        uint32_t customH = 0;
+        // Older profiles omit renderScale. Zero restores the runtime default
+        // for this machine (native 1.0x for Duo / Watch, exact @2x 2/3 for
+        // >=1080px phones), even after a previous override.
+        float renderScale = 0.0f;
+        {
+            std::ifstream featCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/features.json");
+            if (featCfg.is_open()) {
+                std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
+                wallpaperEnabled = ParseJsonBoolField(raw, "wallpaperEnabled", false);
+                widgetsEnabled = ParseJsonBoolField(raw, "widgetsEnabled", false);
+                renderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
+                customResEnabled = ParseJsonBoolField(raw, "customResolutionEnabled", false);
+                if (customResEnabled) {
+                    customW = ParseJsonUintField(raw, "customWidth", 0);
+                    customH = ParseJsonUintField(raw, "customHeight", 0);
+                    if (customW >= 320 && customW <= 4096 && customH >= 320 && customH <= 4096) {
+                        panelW = customW;
+                        panelH = customH;
+                        renderScale = 1.0f;
+                    } else {
+                        customResEnabled = false;
+                    }
+                }
+            }
+        }
 
         hm_vpm_reset_for_boot();
         hm_iokit_set_root_and_panel(
@@ -261,21 +302,6 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 sileoBootEnabled = ParseJsonBoolField(raw, "sileoEnabled", false);
             }
         }
-        bool wallpaperEnabled = false;
-        bool widgetsEnabled = false;
-        // Older profiles omit renderScale. Zero restores the runtime default
-        // for this machine (native 1.0x for Duo / Watch, exact @2x 2/3 for
-        // >=1080px phones), even after a previous override.
-        float renderScale = 0.0f;
-        {
-            std::ifstream featCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/features.json");
-            if (featCfg.is_open()) {
-                std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
-                wallpaperEnabled = ParseJsonBoolField(raw, "wallpaperEnabled", false);
-                widgetsEnabled = ParseJsonBoolField(raw, "widgetsEnabled", false);
-                renderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
-            }
-        }
         if ((panelW <= 512 && panelH <= 512) ||
             (panelW == 1398 && panelH == 2034) ||
             (panelW == 2853 && panelH == 2007)) {
@@ -286,8 +312,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         sim.wallpaperEnabled = wallpaperEnabled;
         sim.widgetsEnabled = widgetsEnabled;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-            "SimFeatures: wallpaper=%{public}d widgets=%{public}d renderScale=%{public}.2f",
-            wallpaperEnabled ? 1 : 0, widgetsEnabled ? 1 : 0, renderScale);
+            "SimFeatures: wallpaper=%{public}d widgets=%{public}d renderScale=%{public}.2f customRes=%{public}d (%{public}ux%{public}u)",
+            wallpaperEnabled ? 1 : 0, widgetsEnabled ? 1 : 0, renderScale,
+            customResEnabled ? 1 : 0, panelW, panelH);
         launchdJob.envp = {
             sileoBootEnabled
                 ? "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/sbin:/sbin:/usr/bin:/bin"

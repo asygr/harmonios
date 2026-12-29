@@ -253,6 +253,7 @@ std::vector<std::string> ParseJsonStringArray(const char *raw);
 std::string ExtractJsonField(const std::string &json, const std::string &key, size_t startPos = 0, size_t endLimit = std::string::npos);
 bool ParseJsonBoolField(const std::string &raw, const char *key, bool defaultVal);
 float ParseJsonFloatField(const std::string &raw, const char *key, float defaultVal);
+uint32_t ParseJsonUintField(const std::string &raw, const char *key, uint32_t defaultVal);
 void EnsureDirRecursive(const std::string &dirPath);
 bool UnpackPendingIosRootTar(
     const std::string &hostFilesDir,

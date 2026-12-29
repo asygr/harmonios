@@ -272,6 +272,9 @@ pub extern "C" fn hm_ohos_inst_set_feature_flags(
     render_scale: f32,
     assistive_touch_enabled: bool,
     reduce_transparency: bool,
+    custom_resolution_enabled: bool,
+    custom_width: u32,
+    custom_height: u32,
 ) -> *mut c_char {
     let model = cstr(device_model);
     match OhosInstallerEngine::get().and_then(|eng| {
@@ -282,6 +285,9 @@ pub extern "C" fn hm_ohos_inst_set_feature_flags(
             render_scale,
             assistive_touch_enabled,
             reduce_transparency,
+            custom_resolution_enabled,
+            custom_width,
+            custom_height,
         )
     }) {
         Ok(flags) => ok_json(serde_json::to_value(flags).unwrap_or_default()),

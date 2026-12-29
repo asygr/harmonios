@@ -1,8 +1,8 @@
 use super::util::{decode_base64_loose, parse_bm_dump, parse_df_k_avail};
 use super::{
-    default_render_scale, normalize_render_scale, CachedDiskStatus, DeviceStatus,
-    InstalledGuestItem, InstallerSnapshot, JobStatus, OhosInstallerEngine, SimFeatureFlags,
-    DEFAULT_VERSION_CODE,
+    default_render_scale, normalize_custom_dimension, normalize_render_scale, CachedDiskStatus,
+    DeviceStatus, InstalledGuestItem, InstallerSnapshot, JobStatus, OhosInstallerEngine,
+    SimFeatureFlags, DEFAULT_VERSION_CODE,
 };
 use crate::jailbreak::{self, JailbreakStatus, SILEO_BUNDLE_ID};
 use harmonios_converter::toolkit::hap_repack::{
@@ -731,6 +731,9 @@ impl OhosInstallerEngine {
             render_scale,
             assistive_touch_enabled,
             reduce_transparency,
+            custom_resolution_enabled,
+            custom_width,
+            custom_height,
         ) = self
             .persisted
             .lock()
@@ -745,6 +748,9 @@ impl OhosInstallerEngine {
                     normalize_render_scale(p.render_scale),
                     p.assistive_touch_enabled,
                     p.reduce_transparency,
+                    p.custom_resolution_enabled,
+                    normalize_custom_dimension(p.custom_width),
+                    normalize_custom_dimension(p.custom_height),
                 )
             })
             .unwrap_or((
@@ -756,6 +762,9 @@ impl OhosInstallerEngine {
                 default_render_scale(),
                 true,
                 false,
+                false,
+                0,
+                0,
             ));
         let dl_dir = jailbreak::downloads_dir(&self.files_dir);
         let dl_ready = jailbreak::downloads_ready(&dl_dir);
@@ -796,6 +805,9 @@ impl OhosInstallerEngine {
                 render_scale,
                 assistive_touch_enabled,
                 reduce_transparency,
+                custom_resolution_enabled,
+                custom_width,
+                custom_height,
             },
             job,
         }

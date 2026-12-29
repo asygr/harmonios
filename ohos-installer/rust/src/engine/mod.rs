@@ -37,6 +37,14 @@ fn normalize_render_scale(scale: f32) -> f32 {
     }
 }
 
+fn normalize_custom_dimension(v: u32) -> u32 {
+    if v == 0 {
+        0
+    } else {
+        v.clamp(320, 4096)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
@@ -70,6 +78,12 @@ pub struct PersistedState {
     #[serde(default)]
     pub reduce_transparency: bool,
     #[serde(default)]
+    pub custom_resolution_enabled: bool,
+    #[serde(default)]
+    pub custom_width: u32,
+    #[serde(default)]
+    pub custom_height: u32,
+    #[serde(default)]
     pub active_vm_root_rel: String,
     #[serde(default)]
     pub active_vm_os_type: String,
@@ -94,6 +108,12 @@ pub struct SimFeatureFlags {
     pub assistive_touch_enabled: bool,
     #[serde(default)]
     pub reduce_transparency: bool,
+    #[serde(default)]
+    pub custom_resolution_enabled: bool,
+    #[serde(default)]
+    pub custom_width: u32,
+    #[serde(default)]
+    pub custom_height: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

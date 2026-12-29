@@ -147,6 +147,8 @@ struct Index {
   @State devicePickerVisible: boolean = false;
   @State displaySettingsVisible: boolean = false;
   @State lastNonNativeScale: number = 0.67;
+  @State customResWidthText: string = '';
+  @State customResHeightText: string = '';
   private navStack: NavPathStack = new NavPathStack();
   @State deviceCategoryFilter: 'all' | DeviceCategory = 'all';
   @State hostScreenW: number = 1272;
@@ -1749,7 +1751,10 @@ struct Index {
         curModel,
         curScale,
         nextAssistive,
-        nextReduceTransparency
+        nextReduceTransparency,
+        this.isCustomResolutionEnabled(),
+        this.customResolutionWidth(),
+        this.customResolutionHeight()
       );
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
@@ -1794,7 +1799,38 @@ struct Index {
     return Math.round(ratio * 100) / 100;
   }
 
+  private isCustomResolutionEnabled(): boolean {
+    if (this.isTvInstance()) return false;
+    return this.snapshot?.features?.customResolutionEnabled ?? false;
+  }
+
+  private customResolutionWidth(): number {
+    const raw = this.snapshot?.features?.customWidth ?? 0;
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+  }
+
+  private customResolutionHeight(): number {
+    const raw = this.snapshot?.features?.customHeight ?? 0;
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+  }
+
+  private syncCustomResolutionDraft(): void {
+    const preset = findDevicePreset(this.activeVmDeviceModel());
+    const cw = this.customResolutionWidth();
+    const ch = this.customResolutionHeight();
+    this.customResWidthText = String(cw > 0 ? cw : preset.width);
+    this.customResHeightText = String(ch > 0 ? ch : preset.height);
+  }
+
   private displaySettingsSummary(): string {
+    if (this.isCustomResolutionEnabled()) {
+      const cw = this.customResolutionWidth();
+      const ch = this.customResolutionHeight();
+      if (cw > 0 && ch > 0) {
+        const label = `自定义 ${cw}×${ch}`;
+        return this.snapshot?.features?.reduceTransparency ? `${label} · 降透` : label;
+      }
+    }
     const scale = this.currentRenderScale();
     let scaleLabel: string;
     if (scale >= 0.99) {
@@ -1813,6 +1849,13 @@ struct Index {
   }
 
   private activeTargetResolutionSummary(): string {
+    if (this.isCustomResolutionEnabled()) {
+      const cw = this.customResolutionWidth();
+      const ch = this.customResolutionHeight();
+      if (cw > 0 && ch > 0) {
+        return `${cw} × ${ch} px（自定义）`;
+      }
+    }
     const preset = findDevicePreset(this.activeVmDeviceModel());
     const scale = this.currentRenderScale();
     const outW = Math.round(preset.width * scale);
@@ -1834,7 +1877,82 @@ struct Index {
     if (cur < 0.99) {
       this.lastNonNativeScale = cur;
     }
+    this.syncCustomResolutionDraft();
     this.navStack.pushPathByName('display', null);
+  }
+
+  private async saveCustomResolution(enabled: boolean, width: number, height: number): Promise<void> {
+    if (!this.snapshot || this.featuresSaving) {
+      return;
+    }
+    const curWallpaper = this.snapshot.features?.wallpaperEnabled ?? false;
+    const curWidgets = this.snapshot.features?.widgetsEnabled ?? false;
+    const curModel = this.snapshot.features?.deviceModel ?? DEFAULT_DEVICE_MODEL;
+    const curScale = this.currentRenderScale();
+    const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
+    const curReduceTransparency = this.snapshot.features?.reduceTransparency ?? false;
+    this.featuresSaving = true;
+    try {
+      await setFeatureFlags(
+        curWallpaper,
+        curWidgets,
+        curModel,
+        curScale,
+        curAssistive,
+        curReduceTransparency,
+        enabled,
+        width,
+        height
+      );
+      await this.refreshSnapshotNow();
+      this.showToast(this.tr($r('app.string.features_saved_toast')));
+    } catch (err) {
+      await this.refreshSnapshotNow();
+      this.showToast(this.tr($r('app.string.features_save_failed'), String(err)));
+    } finally {
+      this.featuresSaving = false;
+    }
+  }
+
+  private onToggleCustomResolution(enabled: boolean): void {
+    if (!this.snapshot || this.featuresSaving) {
+      return;
+    }
+    if (enabled === this.isCustomResolutionEnabled()) {
+      return;
+    }
+    if (enabled) {
+      const preset = findDevicePreset(this.activeVmDeviceModel());
+      this.customResWidthText = String(preset.width);
+      this.customResHeightText = String(preset.height);
+      this.saveCustomResolution(true, preset.width, preset.height);
+    } else {
+      const cw = this.customResolutionWidth();
+      const ch = this.customResolutionHeight();
+      this.saveCustomResolution(false, cw, ch);
+    }
+  }
+
+  private onApplyCustomResolution(): void {
+    if (!this.snapshot || this.featuresSaving) {
+      return;
+    }
+    const w = Math.round(Number(this.customResWidthText.trim()));
+    const h = Math.round(Number(this.customResHeightText.trim()));
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 320 || w > 4096 || h < 320 || h > 4096) {
+      this.showToast(this.tr($r('app.string.features_custom_resolution_invalid')));
+      return;
+    }
+    this.customResWidthText = String(w);
+    this.customResHeightText = String(h);
+    this.saveCustomResolution(true, w, h);
+  }
+
+  private onResetCustomResolutionToModel(): void {
+    const preset = findDevicePreset(this.activeVmDeviceModel());
+    this.customResWidthText = String(preset.width);
+    this.customResHeightText = String(preset.height);
+    this.saveCustomResolution(true, preset.width, preset.height);
   }
 
   private onToggleScalingEnabled(enabled: boolean): void {
@@ -1851,6 +1969,9 @@ struct Index {
   }
 
   private renderScaleHint(scale: number): string {
+    if (this.isCustomResolutionEnabled()) {
+      return '已开启自定义分辨率，缩放比例暂不生效';
+    }
     if (Math.abs(scale - 0.5) < 0.05) {
       return '宽高各 0.5×（约 1/4 像素，省电优先）· 重启模拟器后生效';
     }
@@ -1886,7 +2007,10 @@ struct Index {
         curModel,
         scale,
         curAssistive,
-        curReduceTransparency
+        curReduceTransparency,
+        this.isCustomResolutionEnabled(),
+        this.customResolutionWidth(),
+        this.customResolutionHeight()
       );
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
@@ -1934,7 +2058,17 @@ struct Index {
     try {
       const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
       const curReduceTransparency = this.snapshot.features?.reduceTransparency ?? false;
-      await setFeatureFlags(curWallpaper, curWidgets, model, curScale, curAssistive, curReduceTransparency);
+      await setFeatureFlags(
+        curWallpaper,
+        curWidgets,
+        model,
+        curScale,
+        curAssistive,
+        curReduceTransparency,
+        this.isCustomResolutionEnabled(),
+        this.customResolutionWidth(),
+        this.customResolutionHeight()
+      );
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
     } catch (err) {
@@ -2012,7 +2146,7 @@ struct Index {
                 isOn: this.isScalingEnabled()
               })
                 .selectedColor($r('sys.color.ohos_id_color_emphasize'))
-                .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false) && !this.isCustomResolutionEnabled())
                 .onChange((isOn: boolean) => {
                   this.onToggleScalingEnabled(isOn);
                 })
@@ -2042,7 +2176,7 @@ struct Index {
                       : $r('app.color.inset_background')
                   )
                   .borderRadius(10)
-                  .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                  .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false) && !this.isCustomResolutionEnabled())
                   .onClick(() => {
                     this.onSelectRenderScale(0.5);
                   })
@@ -2059,7 +2193,7 @@ struct Index {
                       : $r('app.color.inset_background')
                   )
                   .borderRadius(10)
-                  .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                  .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false) && !this.isCustomResolutionEnabled())
                   .onClick(() => {
                     this.onSelectRenderScale(0.67);
                   })
@@ -2076,7 +2210,7 @@ struct Index {
                       : $r('app.color.inset_background')
                   )
                   .borderRadius(10)
-                  .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                  .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false) && !this.isCustomResolutionEnabled())
                   .onClick(() => {
                     this.onSelectRenderScale(1.0);
                   })
@@ -2096,6 +2230,129 @@ struct Index {
               .width('100%')
             }
             .width('100%')
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.card_background'))
+
+          // 自定义分辨率
+          Column({ space: 12 }) {
+            Row({ space: 12 }) {
+              Column({ space: 3 }) {
+                Text($r('app.string.features_custom_resolution_title'))
+                  .fontSize(15)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_primary'))
+                Text($r('app.string.features_custom_resolution_desc'))
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_secondary'))
+                  .lineHeight(17)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Toggle({
+                type: ToggleType.Switch,
+                isOn: this.isCustomResolutionEnabled()
+              })
+                .selectedColor($r('sys.color.ohos_id_color_emphasize'))
+                .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false) && !this.isTvInstance())
+                .onChange((isOn: boolean) => {
+                  this.onToggleCustomResolution(isOn);
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            if (this.isCustomResolutionEnabled()) {
+              Divider().color($r('app.color.border_subtle'))
+
+              Row({ space: 8 }) {
+                Column({ space: 4 }) {
+                  Text($r('app.string.features_custom_resolution_width'))
+                    .fontSize(12)
+                    .fontColor($r('app.color.text_secondary'))
+                  TextInput({
+                    text: this.customResWidthText,
+                    placeholder: String(findDevicePreset(this.activeVmDeviceModel()).width)
+                  })
+                    .type(InputType.Number)
+                    .height(38)
+                    .fontSize(14)
+                    .backgroundColor($r('app.color.inset_background'))
+                    .borderRadius(10)
+                    .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                    .onChange((val: string) => {
+                      this.customResWidthText = val.replace(/[^0-9]/g, '');
+                    })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Text('×')
+                  .fontSize(16)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_secondary'))
+                  .margin({ top: 18 })
+
+                Column({ space: 4 }) {
+                  Text($r('app.string.features_custom_resolution_height'))
+                    .fontSize(12)
+                    .fontColor($r('app.color.text_secondary'))
+                  TextInput({
+                    text: this.customResHeightText,
+                    placeholder: String(findDevicePreset(this.activeVmDeviceModel()).height)
+                  })
+                    .type(InputType.Number)
+                    .height(38)
+                    .fontSize(14)
+                    .backgroundColor($r('app.color.inset_background'))
+                    .borderRadius(10)
+                    .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                    .onChange((val: string) => {
+                      this.customResHeightText = val.replace(/[^0-9]/g, '');
+                    })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              Row({ space: 8 }) {
+                Button($r('app.string.features_custom_resolution_reset'))
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12.5)
+                  .fontColor($r('app.color.text_primary'))
+                  .backgroundColor($r('app.color.inset_background'))
+                  .borderRadius(10)
+                  .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                  .onClick(() => {
+                    this.onResetCustomResolutionToModel();
+                  })
+
+                Button($r('app.string.features_custom_resolution_apply'))
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#FFFFFF')
+                  .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+                  .borderRadius(10)
+                  .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                  .onClick(() => {
+                    this.onApplyCustomResolution();
+                  })
+              }
+              .width('100%')
+
+              Text($r('app.string.features_custom_resolution_hint'))
+                .fontSize(12)
+                .fontColor($r('app.color.text_secondary'))
+                .width('100%')
+            }
           }
           .width('100%')
           .padding(14)
@@ -2582,7 +2839,10 @@ struct Index {
           targetModel,
           this.currentRenderScale(),
           curAssistive,
-          curReduceTransparency
+          curReduceTransparency,
+          this.isCustomResolutionEnabled(),
+          this.customResolutionWidth(),
+          this.customResolutionHeight()
         );
       }
       await launchApp('harmonios', 'HarmoniosAbility');

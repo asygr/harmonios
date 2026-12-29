@@ -1,6 +1,6 @@
 use super::{
-    normalize_render_scale, DeviceStatus, OhosInstallerEngine, SimFeatureFlags,
-    DEFAULT_TARGET_BUNDLE,
+    normalize_custom_dimension, normalize_render_scale, DeviceStatus, OhosInstallerEngine,
+    SimFeatureFlags, DEFAULT_TARGET_BUNDLE,
 };
 use crate::jailbreak::{self, JailbreakBootConfig, SILEO_BUNDLE_ID};
 use harmonios_converter::toolkit::is_ioscache_so_current;
@@ -468,9 +468,15 @@ impl OhosInstallerEngine {
         render_scale: f32,
         assistive_touch_enabled: bool,
         reduce_transparency: bool,
+        custom_resolution_enabled: bool,
+        custom_width: u32,
+        custom_height: u32,
     ) -> Result<SimFeatureFlags, String> {
         let model = device_model.trim().to_string();
         let scale = normalize_render_scale(render_scale);
+        let cw = normalize_custom_dimension(custom_width);
+        let ch = normalize_custom_dimension(custom_height);
+        let custom_on = custom_resolution_enabled && cw > 0 && ch > 0;
         let bundle = {
             let mut p = self
                 .persisted
@@ -482,6 +488,9 @@ impl OhosInstallerEngine {
             p.render_scale = scale;
             p.assistive_touch_enabled = assistive_touch_enabled;
             p.reduce_transparency = reduce_transparency;
+            p.custom_resolution_enabled = custom_on;
+            p.custom_width = cw;
+            p.custom_height = ch;
             if p.target_bundle.is_empty() {
                 DEFAULT_TARGET_BUNDLE.to_string()
             } else {
@@ -504,6 +513,9 @@ impl OhosInstallerEngine {
             render_scale: scale,
             assistive_touch_enabled,
             reduce_transparency,
+            custom_resolution_enabled: custom_on,
+            custom_width: cw,
+            custom_height: ch,
         };
         if connected && !addr.is_empty() {
             self.sync_feature_flags_to_device(&addr, &bundle, &flags)?;

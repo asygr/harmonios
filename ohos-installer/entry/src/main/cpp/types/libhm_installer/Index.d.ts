@@ -17,6 +17,6 @@ export const exportRecentLogs: (outDir?: string) => Promise<string>;
 export const setSileoEnabled: (enabled: boolean) => string;
 export const setTweaksEnabled: (enabled: boolean) => string;
 export const importSileoDeb: (debPath: string) => string;
-export const setFeatureFlags: (wallpaperEnabled: boolean, widgetsEnabled: boolean, deviceModel?: string, renderScale?: number, assistiveTouchEnabled?: boolean, reduceTransparency?: boolean) => Promise<string>;
+export const setFeatureFlags: (wallpaperEnabled: boolean, widgetsEnabled: boolean, deviceModel?: string, renderScale?: number, assistiveTouchEnabled?: boolean, reduceTransparency?: boolean, customResolutionEnabled?: boolean, customWidth?: number, customHeight?: number) => Promise<string>;
 export const setActiveVm: (rootDir: string, osType?: string) => Promise<string>;
 export const removeVmData: (rootDir: string) => Promise<string>;
