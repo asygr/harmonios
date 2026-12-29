@@ -410,6 +410,9 @@ pub fn build_stack_full(
         ("CA_DISABLE_COMPRESSED_CG_IMAGES", "1"),
         ("CA_DISABLE_COMPUTE_BLUR", "1"),
         ("CA_DISABLE_BACKDROP_COMPUTE", "1"),
+        ("CA_DISABLE_COMPUTE_COPY_BASE_MIP", "1"),
+        ("CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR", "1"),
+        ("CA_VIBRANT_CLAMP_LIMIT", "1"),
         ("RB_DISABLE_GPU", "1"),
         ("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
     ] {

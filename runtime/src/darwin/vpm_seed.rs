@@ -639,6 +639,17 @@ fn has_non_black_poster_home_snapshot(prb_store: &Path) -> bool {
         return false;
     };
     for ver in ver_dirs.flatten() {
+        let switcher_idx = ver.path().join("PRPosterRoleLockScreen-switcher-index.json");
+        if switcher_idx
+            .metadata()
+            .map(|m| m.len() > 256)
+            .unwrap_or(false)
+            && std::fs::read_to_string(&switcher_idx)
+                .map(|s| s.contains("com.apple.MercuryPoster") && s.contains("Snapshot.pks"))
+                .unwrap_or(false)
+        {
+            return true;
+        }
         let ext_dir = ver.path().join("Extensions");
         let Ok(exts) = std::fs::read_dir(&ext_dir) else {
             continue;
@@ -663,7 +674,9 @@ fn has_non_black_poster_home_snapshot(prb_store: &Path) -> bool {
                     let mut saw_meta = false;
                     for f in files.flatten() {
                         let fname = f.file_name().to_string_lossy().into_owned();
-                        if fname.starts_with("RuntimeSnapshot-") && fname.ends_with("-home.atx") {
+                        if fname.starts_with("RuntimeSnapshot-")
+                            && (fname.ends_with("-home.atx") || fname.ends_with("-home.png"))
+                        {
                             if f.metadata().map(|m| m.len() > 4096).unwrap_or(false) {
                                 has_atx = true;
                             }

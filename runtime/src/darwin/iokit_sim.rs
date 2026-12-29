@@ -61,7 +61,6 @@ pub type AudioInputControlCallback =
 /// Host callback invoked when virtual `IOAudioEngineInput` reads captured PCM S16LE frames.
 pub type AudioInputReadCallback = extern "C" fn(out_ptr: *mut u8, cap_bytes: usize) -> i32;
 
-const WRAPPED_KEY_MAGIC: u32 = 0x574b_4449; // 'IDKW'
 const HID_EVENT_SERVICE_CLIENT_TYPE: u32 = 0x6573_7563; // 'esuc'
 const HID_FAST_PATH_CLIENT_TYPE: u32 = 2;
 const HID_QUEUE_BYTES: u64 = 0x10000;
@@ -1613,6 +1612,7 @@ fn ensure_registry_loaded() {
 
     let mut loaded_from_file = false;
     if let Some(root_dir) = reg.ios_root.clone() {
+        super::aks::init_master_key(&root_dir);
         super::sysctl::load_identity_from_ios_root(&root_dir);
         let id_path = root_dir.join("System/Library/Caches/harmonios/identity");
         if let Ok(text) = std::fs::read_to_string(&id_path) {
@@ -2013,8 +2013,7 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         (
             "display-corner-radius",
             if crate::darwin::sysctl::is_iphone_duo() {
-                // Outer cover display: 59 pt corner radius (matches iDroid's
-                // island_phones.inc); inner unfolded display: 55 pt.
+                // Outer cover display: 59 pt corner radius; inner unfolded display: 55 pt.
                 let corner_pt = if PANEL_WIDTH.load(Ordering::Acquire)
                     <= PANEL_HEIGHT.load(Ordering::Acquire)
                 {
@@ -2292,6 +2291,7 @@ fn post_process_registry(reg: &mut SimRegistry) {
     add_backlight_service(reg);
     add_audio_services(reg);
     add_bluetooth_service(reg);
+    ensure_credential_manager(reg);
     add_smc(reg);
     add_haptics(reg);
     add_camera_services(reg);
@@ -2943,7 +2943,6 @@ fn add_virtual_services(reg: &mut SimRegistry) {
     }
     if tv.is_some() || super::sysctl::is_watchos() {
         // Strip phone-only motion HID services from pre-built watchOS registries
-        // (matching iDroid fwprep/registry.go: a watch only publishes touchscreen + buttons).
         const WATCH_DROP_HID_NAMES: &[&str] = &[
             "orientation",
             "accel",
@@ -3287,7 +3286,7 @@ fn add_network_stack(reg: &mut SimRegistry) {
 }
 
 fn add_backlight_service(reg: &mut SimRegistry) {
-    // Match iDroid `registry.go`: watchOS uses OLED + BacklightServices directly
+    // watchOS uses OLED + BacklightServices directly
     // rather than an LCD `AppleARMBacklight` service node.
     if super::sysctl::is_watchos() {
         return;
@@ -3540,6 +3539,35 @@ fn detect_bt_hw_identifiers(ios_root: Option<&Path>) -> (u32, String, String, St
         }
     }
     (0x4387, "C2".to_string(), "Oakley".to_string(), "USI".to_string())
+}
+
+fn ensure_credential_manager(reg: &mut SimRegistry) {
+    if reg.nodes.iter().any(|n| n.cls == "AppleCredentialManager") {
+        return;
+    }
+    let parent_idx = reg
+        .nodes
+        .iter()
+        .position(|n| n.name == "IOService" || n.parent.is_none())
+        .unwrap_or(0);
+    let acm_id = max_entry_id(reg) + 1;
+    let acm_idx = reg.nodes.len();
+    reg.nodes.push(RegNode {
+        name: "AppleCredentialManager".to_string(),
+        cls: "AppleCredentialManager".to_string(),
+        chain: vec![
+            "AppleCredentialManager".to_string(),
+            "IOService".to_string(),
+            "IORegistryEntry".to_string(),
+            "OSObject".to_string(),
+        ],
+        id: acm_id,
+        planes: PLANE_IO_SERVICE,
+        props: OsValue::dict(vec![("IOClass", OsValue::str("AppleCredentialManager"))]),
+        parent: Some(parent_idx),
+        children: Vec::new(),
+    });
+    reg.nodes[parent_idx].children.push(acm_idx);
 }
 
 fn add_bluetooth_service(reg: &mut SimRegistry) {
@@ -5323,6 +5351,7 @@ fn accepting_user_client(cls: &str) -> bool {
             | "IOKitDiagnostics"
             | "AppleSEPManager"
             | "AppleKeyStore"
+            | "AppleCredentialManager"
             | "IOPMrootDomain"
             | "IOMobileFramebufferShim"
             | "IOHIDSystem"
@@ -7753,40 +7782,46 @@ fn serve_iokit_request(
             } else if cls == "AppleKeyStore" && selector == 7 && scalar_out >= 1 {
                 // `aks_get_lock_state`: no passcode (2) | unlocked since boot (4).
                 oscal[0] = 2 | 4;
-            } else if cls == "AppleKeyStore"
-                && selector == 10
-                && !inband.is_empty()
-                && inband.len() <= 64
-            {
-                // `aks_wrap_key`
-                if inband_out < 8 + inband.len() {
-                    out.ret = K_IO_RETURN_NO_SPACE;
-                    return Some(out);
-                }
+            } else if cls == "AppleKeyStore" && selector == 10 {
+                // `aks_wrap_key(handle, class, [flags]; inband=key) -> wrapped key, class`
+                // RFC 3394 AES-256-KW / RFC 5649 AES-256-KWP bound to (handle, class).
+                let handle = scalars.first().copied().unwrap_or(0) as i32;
                 let key_cls = scalars.get(1).copied().unwrap_or(0) as u32;
-                inband_out = 8 + inband.len();
-                obytes.resize(inband_out, 0);
-                obytes[0..4].copy_from_slice(&WRAPPED_KEY_MAGIC.to_le_bytes());
-                obytes[4..8].copy_from_slice(&key_cls.to_le_bytes());
-                obytes[8..].copy_from_slice(&inband);
-                if scalar_out >= 1 {
-                    oscal[0] = key_cls as u64;
+                match super::aks::wrap_key(handle, key_cls, &inband) {
+                    Ok(wrapped) => {
+                        if inband_out < wrapped.len() {
+                            out.ret = K_IO_RETURN_NO_SPACE;
+                            return Some(out);
+                        }
+                        inband_out = wrapped.len();
+                        obytes.set_from_slice(&wrapped);
+                        if scalar_out >= 1 {
+                            oscal[0] = key_cls as u64;
+                        }
+                    }
+                    Err(code) => {
+                        out.ret = code;
+                        return Some(out);
+                    }
                 }
             } else if cls == "AppleKeyStore" && selector == 11 {
-                // `aks_unwrap_key`
+                // `aks_unwrap_key(handle, class; inband=wrapped) -> key`
+                let handle = scalars.first().copied().unwrap_or(0) as i32;
                 let wanted_cls = scalars.get(1).copied().unwrap_or(0) as u32;
-                if inband.len() <= 8 || inband_out < inband.len() - 8 {
-                    out.ret = K_IO_RETURN_BAD_ARGUMENT;
-                    return Some(out);
+                match super::aks::unwrap_key(handle, wanted_cls, &inband) {
+                    Ok(plain) => {
+                        if inband_out < plain.len() {
+                            out.ret = K_IO_RETURN_NO_SPACE;
+                            return Some(out);
+                        }
+                        inband_out = plain.len();
+                        obytes.set_from_slice(&plain);
+                    }
+                    Err(code) => {
+                        out.ret = code;
+                        return Some(out);
+                    }
                 }
-                let magic = u32::from_le_bytes(inband[0..4].try_into().unwrap());
-                let have_cls = u32::from_le_bytes(inband[4..8].try_into().unwrap());
-                if magic != WRAPPED_KEY_MAGIC || have_cls != wanted_cls {
-                    out.ret = K_IO_RETURN_BAD_ARGUMENT;
-                    return Some(out);
-                }
-                inband_out = inband.len() - 8;
-                obytes.set_from_slice(&inband[8..]);
             } else if cls == "AppleKeyStore" && (selector == 17 || selector == 35) {
                 // `aks_get_device_state` (17) / `aks_get_extended_device_state` (35):
                 // DER SET of key/value SEQUENCEs with `sls` = 3 (no passcode / unlocked).
@@ -7803,6 +7838,81 @@ fn serve_iokit_request(
                 }
                 inband_out = AKS_UNLOCKED_STATE.len();
                 obytes.set_from_slice(&AKS_UNLOCKED_STATE);
+            } else if cls == "AppleKeyStore" && selector == 43 {
+                // `aks_ref_key_*` multiplexer (0x2b): scalar[0] = keybag handle,
+                // inband = DER dict with operation "o", output = DER reply (usually 32 KiB OOL).
+                if is_async {
+                    out.ret = K_IO_RETURN_UNSUPPORTED;
+                    return Some(out);
+                }
+                if scalars.len() != 1 || inband.is_empty() || scalar_out != 0 {
+                    out.ret = K_IO_RETURN_BAD_ARGUMENT;
+                    return Some(out);
+                }
+                let handle = scalars[0] as i32;
+                match super::aks::ref_key_method(handle, &inband) {
+                    Ok(resp) => {
+                        if ool_out_cap > 0 {
+                            if ool_out_addr == 0 {
+                                out.ret = K_IO_RETURN_BAD_ARGUMENT;
+                                return Some(out);
+                            }
+                            if (resp.len() as u64) > ool_out_cap {
+                                out.ret = K_IO_RETURN_NO_SPACE;
+                                return Some(out);
+                            }
+                            if !resp.is_empty() {
+                                let Some(write_cb) = process.copy_out else {
+                                    out.ret = K_IO_RETURN_BAD_ARGUMENT;
+                                    return Some(out);
+                                };
+                                if unsafe {
+                                    write_cb(process.host_context, ool_out_addr, resp.as_ptr(), resp.len())
+                                } != 0
+                                {
+                                    out.ret = K_IO_RETURN_BAD_ARGUMENT;
+                                    return Some(out);
+                                }
+                            }
+                            ool_written = resp.len() as u64;
+                            inband_out = 0;
+                            obytes.clear();
+                        } else {
+                            if inband_out < resp.len() {
+                                out.ret = K_IO_RETURN_NO_SPACE;
+                                return Some(out);
+                            }
+                            inband_out = resp.len();
+                            obytes.set_from_slice(&resp);
+                        }
+                    }
+                    Err(code) => {
+                        out.ret = code;
+                        return Some(out);
+                    }
+                }
+            } else if cls == "AppleCredentialManager" {
+                // ACMKernelControl's command dispatcher ('DRCS' magic at +0, cmd id at +4).
+                if selector == 2 && scalar_out >= 1 {
+                    // updateLogLevelFromKext: log level 0.
+                    oscal[0] = 0;
+                    inband_out = 0;
+                    obytes.clear();
+                } else if selector == 0 {
+                    match super::acm::handle_drcs(&inband, inband_out) {
+                        Ok(resp) => {
+                            inband_out = resp.len();
+                            obytes.set_from_slice(&resp);
+                        }
+                        Err(code) => {
+                            out.ret = code;
+                            return Some(out);
+                        }
+                    }
+                } else {
+                    out.ret = K_IO_RETURN_UNSUPPORTED;
+                    return Some(out);
+                }
             } else if cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1 {
                 // `kPMRequestIdleSleepRevert` -> 1 (system awake)
                 oscal[0] = 1;
