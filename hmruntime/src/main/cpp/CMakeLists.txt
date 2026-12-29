@@ -93,6 +93,8 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/kits/haptics/haptics_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/iconservices/iconservices_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/audio/audio_kit.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/kits/audio/audio_kit_unit.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/kits/audio/audio_kit_player.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/notifications/notifications_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/location/location_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/motion/motion_kit.cpp"
@@ -150,7 +152,10 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/graphics/harmony_surface.cpp"
     "${HM_ROOT}/native/graphics/frame_diagnostics.cpp"
     "${HM_ROOT}/native/graphics/ca_context_registry.cpp"
-    "${HM_ROOT}/native/graphics/metal_objc_bridge.cpp")
+    "${HM_ROOT}/native/graphics/metal_objc_bridge.cpp"
+    "${HM_ROOT}/native/graphics/metal_objc_device.cpp"
+    "${HM_ROOT}/native/graphics/metal_objc_resources.cpp"
+    "${HM_ROOT}/native/graphics/metal_objc_encoders.cpp")
 
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
     set(HM_PACKED_PROBE "${CMAKE_CURRENT_BINARY_DIR}/packed_probe.S")
