@@ -381,6 +381,7 @@ int32_t hm_metal_objc_compute_dispatch_threadgroups_indirect(uint64_t enc, uint6
 int32_t hm_metal_objc_compute_memory_barrier_scope(uint64_t enc, uint64_t scope);
 
 // ---- Rust GPU Core (`runtime/src/gpu/`) ----
+bool hm_gpu_supports_memoryless_targets(void);
 uint8_t hm_gpu_glass_alloc_or_update(uint32_t pid, uint8_t existing_id, const HmGlassDescriptor *desc);
 void hm_gpu_glass_clear_pid(uint32_t pid);
 void hm_gpu_glass_set_occluder_top_y(uint32_t pid, float top_y);

@@ -25,6 +25,15 @@ pub struct GpuCapabilities {
     pub has_unified_host_cached_memory: bool,
     pub has_ohos_external_memory: bool,
     pub has_dual_src_blend: bool,
+    pub has_lazily_allocated_memory: bool,
+    pub has_logic_op: bool,
+    pub has_imageless_framebuffer: bool,
+    pub has_descriptor_update_template: bool,
+    pub has_inline_uniform_block: bool,
+    pub has_astc_decode_mode: bool,
+    pub max_compute_work_group_invocations: u32,
+    pub max_bound_descriptor_sets: u32,
+    pub min_storage_buffer_offset_alignment: u64,
 }
 
 static CAPS_INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -39,6 +48,15 @@ static CAPS: Mutex<GpuCapabilities> = Mutex::new(GpuCapabilities {
     has_unified_host_cached_memory: false,
     has_ohos_external_memory: false,
     has_dual_src_blend: false,
+    has_lazily_allocated_memory: false,
+    has_logic_op: false,
+    has_imageless_framebuffer: false,
+    has_descriptor_update_template: false,
+    has_inline_uniform_block: false,
+    has_astc_decode_mode: false,
+    max_compute_work_group_invocations: 0,
+    max_bound_descriptor_sets: 0,
+    min_storage_buffer_offset_alignment: 0,
 });
 
 pub fn set_capabilities(caps: GpuCapabilities) {
@@ -51,6 +69,11 @@ pub fn capabilities() -> GpuCapabilities {
         return GpuCapabilities::default();
     }
     *CAPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[no_mangle]
+pub extern "C" fn hm_gpu_supports_memoryless_targets() -> bool {
+    capabilities().has_lazily_allocated_memory
 }
 
 /// Rolling frame-time ring buffer (last 256 frames in microseconds) for P50/P95/P99 telemetry.
