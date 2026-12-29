@@ -5520,6 +5520,7 @@ fn enqueue_async_swap(swap: PendingAsyncSwap) {
                     }
                     record_duo_panel_surface(item.display, &item.layers);
                     if is_active_duo_display(item.display) {
+                        #[cfg(all(feature = "metal-renderer", not(windows)))]
                         crate::ohos_swapchain::set_source_rotation_deg(u32::from(item.rotation_deg));
                         present_iosurface_layers(
                             None,
@@ -7481,6 +7482,7 @@ fn serve_iokit_request(
                                 let _ = wait_shared_event(ev_id, wait_val, 1000);
                             }
                             if is_active_duo_display(display as u8) {
+                                #[cfg(all(feature = "metal-renderer", not(windows)))]
                                 crate::ohos_swapchain::set_source_rotation_deg(u32::from(rotation_deg));
                                 present_iosurface_layers(Some(process), swap_id, &layers, pw, ph);
                             }

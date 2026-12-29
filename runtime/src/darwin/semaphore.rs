@@ -282,6 +282,42 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
     ) {
         return None;
     }
+    fn parse_timedwait_duration(frame: &TrapFrame, trap: Syscall) -> Result<Option<Duration>, u32> {
+        if !matches!(
+            trap,
+            Syscall::SemaphoreTimedwait | Syscall::SemaphoreTimedwaitSignal
+        ) {
+            return Ok(None);
+        }
+        let sec_idx = if trap == Syscall::SemaphoreTimedwaitSignal {
+            2
+        } else {
+            1
+        };
+        let nsec_idx = sec_idx + 1;
+        let raw = frame.arguments[sec_idx];
+        let sec = raw as u32;
+        let packed_nsec = (raw >> 32) as u32 as i32;
+        let nsec = if (raw >> 32) != 0 {
+            if !(0..1_000_000_000).contains(&packed_nsec) {
+                return Err(KernReturn::InvalidArgument.code());
+            }
+            packed_nsec
+        } else {
+            let arg_nsec = frame.arguments[nsec_idx] as u32 as i32;
+            if !(0..1_000_000_000).contains(&arg_nsec) {
+                if arg_nsec == 1_000_000_000 {
+                    return Err(KernReturn::InvalidArgument.code());
+                }
+                // ARM64 callers pack {tv_sec, tv_nsec} in one register and leave
+                // the next register uninitialized when tv_nsec == 0.
+                0
+            } else {
+                arg_nsec
+            }
+        };
+        Ok(Some(Duration::new(u64::from(sec), nsec as u32)))
+    }
     let name = frame.arguments[0] as u32;
     if frame.arguments[0] != u64::from(name) || !process.ports.has_send(name) {
         return Some(KernReturn::InvalidArgument.code());
@@ -315,24 +351,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 return Some(sig_res);
             }
         }
-        let timeout = if matches!(
-            trap,
-            Syscall::SemaphoreTimedwait | Syscall::SemaphoreTimedwaitSignal
-        ) {
-            let sec_idx = if trap == Syscall::SemaphoreTimedwaitSignal {
-                2
-            } else {
-                1
-            };
-            let nsec_idx = sec_idx + 1;
-            let sec = frame.arguments[sec_idx] as u32;
-            let nsec = frame.arguments[nsec_idx] as u32 as i32;
-            if !(0..1_000_000_000).contains(&nsec) {
-                return Some(KernReturn::InvalidArgument.code());
-            }
-            Some(Duration::new(u64::from(sec), nsec as u32))
-        } else {
-            None
+        let timeout = match parse_timedwait_duration(frame, trap) {
+            Ok(t) => t,
+            Err(e) => return Some(e),
         };
         match shared.try_acquire() {
             Ok(true) => return Some(KernReturn::Success.code()),
@@ -382,24 +403,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return Some(sig_res);
         }
     }
-    let timeout = if matches!(
-        trap,
-        Syscall::SemaphoreTimedwait | Syscall::SemaphoreTimedwaitSignal
-    ) {
-        let sec_idx = if trap == Syscall::SemaphoreTimedwaitSignal {
-            2
-        } else {
-            1
-        };
-        let nsec_idx = sec_idx + 1;
-        let sec = frame.arguments[sec_idx] as u32;
-        let nsec = frame.arguments[nsec_idx] as u32 as i32;
-        if !(0..1_000_000_000).contains(&nsec) {
-            return Some(KernReturn::InvalidArgument.code());
-        }
-        Some(Duration::new(u64::from(sec), nsec as u32))
-    } else {
-        None
+    let timeout = match parse_timedwait_duration(frame, trap) {
+        Ok(t) => t,
+        Err(e) => return Some(e),
     };
     let id = match process.semaphores.begin(name) {
         Ok(id) => id,
@@ -616,5 +622,23 @@ mod tests {
         assert_eq!(dispatch(&process, &timed(0, 5_000_000)), Some(49));
         assert_eq!(dispatch(&process, &frame(-33, name)), Some(0));
         assert_eq!(dispatch(&process, &timed(0, 0)), Some(0));
+    }
+    #[test]
+    fn timedwait_accepts_packed_arm64_timespec_and_uninitialized_nsec() {
+        let mut process = Process::new(1, 0, 1);
+        process.wait_leave = Some(leave);
+        process.wait_enter = Some(enter);
+        let name = process.semaphores.create(&process, 0, 0).unwrap();
+        let timed = |arg1: u64, arg2: u64| TrapFrame {
+            number: -38,
+            arguments: [u64::from(name), arg1, arg2, 0, 0, 0, 0, 0],
+            ..TrapFrame::default()
+        };
+        // Packed {tv_sec=0, tv_nsec=2_000_000} in x1 with garbage in x2.
+        assert_eq!(dispatch(&process, &timed(2_000_000u64 << 32, 0xdead_beef)), Some(49));
+        // Unpacked tv_sec=0, tv_nsec=0 with uninitialized negative x2 (treated as 0ns).
+        assert_eq!(dispatch(&process, &timed(0, u64::MAX)), Some(49));
+        // Invalid packed tv_nsec == 1_000_000_000 still fails with KERN_INVALID_ARGUMENT (4).
+        assert_eq!(dispatch(&process, &timed(1_000_000_000u64 << 32, 0)), Some(4));
     }
 }

@@ -2184,6 +2184,12 @@ pub unsafe extern "C" fn hm_metal_objc_device_release(device: u64) {
             }
         };
         let _ = release_vk_raw;
+        if let Ok(mut ccache) = compute_pipeline_cache().lock() {
+            ccache.retain(|(dev, _), _| *dev != device);
+        }
+        if let Ok(mut rcache) = render_pipeline_cache().lock() {
+            rcache.retain(|k, _| k.0 != device);
+        }
         unsafe { release_handle::<Device>(device) };
         Ok(())
     });
@@ -3487,6 +3493,59 @@ pub unsafe extern "C" fn hm_metal_objc_probe_function_with_air(
     })
 }
 
+const MTL_FUNCTION_CACHE_CAPACITY: usize = 4096;
+
+struct MtlFunctionCache<T = Function> {
+    by_lib: HashMap<u64, HashMap<String, T>>,
+    total_entries: usize,
+    max_entries: usize,
+}
+
+impl<T: Clone> MtlFunctionCache<T> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            by_lib: HashMap::new(),
+            total_entries: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&self, library: u64, name: &str) -> Option<T> {
+        self.by_lib.get(&library)?.get(name).cloned()
+    }
+
+    fn insert(&mut self, library: u64, name: String, value: T) {
+        let already_present = self
+            .by_lib
+            .get(&library)
+            .is_some_and(|funcs| funcs.contains_key(&name));
+        if !already_present && self.total_entries >= self.max_entries {
+            self.by_lib.clear();
+            self.total_entries = 0;
+        }
+        let prev = self.by_lib.entry(library).or_default().insert(name, value);
+        if prev.is_none() {
+            self.total_entries += 1;
+        }
+    }
+
+    fn remove_library(&mut self, library: u64) {
+        if let Some(removed) = self.by_lib.remove(&library) {
+            self.total_entries = self.total_entries.saturating_sub(removed.len());
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.total_entries
+    }
+}
+
+fn mtl_function_cache() -> &'static Mutex<MtlFunctionCache<Function>> {
+    static CACHE: OnceLock<Mutex<MtlFunctionCache<Function>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MtlFunctionCache::new(MTL_FUNCTION_CACHE_CAPACITY)))
+}
+
 /// Create a function from a real Metal library entry point.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_library_new_function(
@@ -3500,9 +3559,17 @@ pub unsafe extern "C" fn hm_metal_objc_library_new_function(
         let name = unsafe { std::ffi::CStr::from_ptr(name) }
             .to_str()
             .map_err(|e| e.to_string())?;
+        if let Ok(cache) = mtl_function_cache().lock() {
+            if let Some(cached) = cache.get(library, name) {
+                return Ok(owned_handle(cached));
+            }
+        }
         let function = unsafe { handle_ref::<Library>(library, "library")? }
             .new_function_with_name(name)
             .map_err(|e| e.to_string())?;
+        if let Ok(mut cache) = mtl_function_cache().lock() {
+            cache.insert(library, name.to_string(), function.clone());
+        }
         Ok(owned_handle(function))
     })
 }
@@ -3784,8 +3851,14 @@ fn new_or_cached_render_pipeline(
     RENDER_CREATE_US.fetch_add(us, Ordering::Relaxed);
     RENDER_CREATE_MAX_US.fetch_max(us, Ordering::Relaxed);
     if let Ok(mut cache) = render_pipeline_cache().lock() {
-        if cache.len() > 2048 {
-            cache.clear();
+        if cache.len() > 8192 {
+            let mut to_remove = Vec::with_capacity(2048);
+            for k in cache.keys().take(2048) {
+                to_remove.push(*k);
+            }
+            for k in to_remove {
+                cache.remove(&k);
+            }
         }
         cache
             .entry(bucket_key)
@@ -3978,6 +4051,9 @@ pub unsafe extern "C" fn hm_metal_objc_library_clone(library: u64) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_library_release(library: u64) {
     protect((), || {
+        if let Ok(mut cache) = mtl_function_cache().lock() {
+            cache.remove_library(library);
+        }
         unsafe { release_handle::<Library>(library) };
         Ok(())
     });
@@ -4017,6 +4093,16 @@ pub unsafe extern "C" fn hm_metal_objc_pipeline_release(pipeline: u64) {
     });
 }
 
+const COMPUTE_PIPELINE_CACHE_CAPACITY: usize = 2048;
+
+fn compute_pipeline_cache(
+) -> &'static Mutex<HashMap<(u64, String), Vec<(metal2vulkan::pipeline::FunctionDescriptor, ComputePipelineState)>>> {
+    static CACHE: OnceLock<
+        Mutex<HashMap<(u64, String), Vec<(metal2vulkan::pipeline::FunctionDescriptor, ComputePipelineState)>>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Create a compute pipeline from a real compute `MTLFunction`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_new_compute_pipeline(
@@ -4024,11 +4110,34 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_compute_pipeline(
     compute_function: u64,
 ) -> u64 {
     protect(0, || {
-        let device = unsafe { handle_ref::<Device>(device, "device")? };
+        let dev_ref = unsafe { handle_ref::<Device>(device, "device")? };
         let function = unsafe { handle_ref::<Function>(compute_function, "compute function")? };
-        let pipeline = device
+        let fn_desc = function.function_descriptor();
+        let bucket_key = (device, function.name().to_owned());
+        if let Ok(cache) = compute_pipeline_cache().lock() {
+            if let Some(entries) = cache.get(&bucket_key) {
+                for (desc, state) in entries {
+                    if *desc == fn_desc {
+                        return Ok(owned_handle(state.clone()));
+                    }
+                }
+            }
+        }
+        let pipeline = dev_ref
             .new_compute_pipeline_state_with_function(function, &PipelineOptions::default())
             .map_err(|e| e.to_string())?;
+        if let Ok(mut cache) = compute_pipeline_cache().lock() {
+            if cache.len() > COMPUTE_PIPELINE_CACHE_CAPACITY {
+                let to_remove: Vec<_> = cache.keys().take(512).cloned().collect();
+                for k in to_remove {
+                    cache.remove(&k);
+                }
+            }
+            cache
+                .entry(bucket_key)
+                .or_default()
+                .push((fn_desc, pipeline.clone()));
+        }
         Ok(owned_handle(pipeline))
     })
 }
@@ -4540,7 +4649,8 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_texture_ex2(
         }
         let raw_fmt = u32::try_from(pixel_format).map_err(|e| e.to_string())?;
         let pixel_format = PixelFormat::try_from(raw_fmt).map_err(|e| e.to_string())?;
-        let usage = TextureUsage::try_from(usage).map_err(|e| e.to_string())?;
+        let raw_usage = usage;
+        let usage = TextureUsage::try_from(raw_usage).map_err(|e| e.to_string())?;
         let tex_type = TextureType::try_from(u32::try_from(texture_type).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         let mut descriptor = TextureDescriptor::texture_2d(
@@ -4556,7 +4666,17 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_texture_ex2(
         descriptor.sample_count = sample_count.max(1);
         descriptor.usage = usage;
         descriptor.swizzle = decode_swizzle(swizzle)?;
-        let sm = if is_depth_or_stencil_format(raw_fmt)
+        let is_transient_rt = (usage.contains(TextureUsage::RENDER_TARGET)
+            || is_depth_or_stencil_format(raw_fmt)
+            || sample_count > 1)
+            && !usage.contains(TextureUsage::SHADER_READ)
+            && (raw_usage & 0x02) == 0; // not MTLTextureUsageShaderWrite
+        let sm = if storage_mode == 3
+            && crate::gpu::capabilities().has_lazily_allocated_memory
+            && is_transient_rt
+        {
+            StorageMode::Memoryless
+        } else if is_depth_or_stencil_format(raw_fmt)
             || sample_count > 1
             || texture_type == 4
             || storage_mode == 2
@@ -6121,6 +6241,26 @@ pub unsafe extern "C" fn hm_metal_objc_compute_dispatch_threadgroups(
     })
 }
 
+fn clamp_compute_threadgroup_size(tx: u64, ty: u64, tz: u64, max_inv: u64) -> (u64, u64, u64) {
+    let mut tx = tx.max(1);
+    let mut ty = ty.max(1);
+    let mut tz = tz.max(1);
+    if max_inv > 0 {
+        if tz > max_inv {
+            tz = max_inv;
+        }
+        let max_xy = (max_inv / tz).max(1);
+        if ty > max_xy {
+            ty = max_xy;
+        }
+        let max_x = (max_inv / ty.saturating_mul(tz).max(1)).max(1);
+        if tx > max_x {
+            tx = max_x;
+        }
+    }
+    (tx, ty, tz)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_compute_dispatch_threads(
     encoder: u64,
@@ -6132,6 +6272,8 @@ pub unsafe extern "C" fn hm_metal_objc_compute_dispatch_threads(
     tz: u64,
 ) -> i32 {
     protect(1, || {
+        let max_inv = crate::gpu::capabilities().max_compute_work_group_invocations as u64;
+        let (tx, ty, tz) = clamp_compute_threadgroup_size(tx, ty, tz, max_inv);
         let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
         enc.encoder.dispatch_threads(Size::new(wx, wy, wz), Size::new(tx, ty, tz))
             .map_err(|e| e.to_string())?;
@@ -7117,5 +7259,71 @@ fragment float4 fragMain(
         }
         assert!(validated.extensions.contains(&VkExtension::KhrMaintenance5));
         assert!(validated.extensions.contains(&VkExtension::KhrPushDescriptor));
+    }
+
+    #[test]
+    fn mtl_function_cache_clones_and_reclaims_on_library_release_and_eviction() {
+        let mut cache = MtlFunctionCache::new(2);
+        let lib1 = 0x1000u64;
+        let lib2 = 0x2000u64;
+
+        let f1 = Arc::new(1u32);
+        let f2 = Arc::new(2u32);
+        cache.insert(lib1, "vert".into(), Arc::clone(&f1));
+        cache.insert(lib1, "frag".into(), Arc::clone(&f2));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(Arc::strong_count(&f1), 2);
+        assert_eq!(Arc::strong_count(&f2), 2);
+
+        // Cache hit returns a freshly owned handle whose release is symmetric and does not affect the cache.
+        let hit_a = owned_handle(cache.get(lib1, "vert").expect("cache hit A"));
+        let hit_b = owned_handle(cache.get(lib1, "vert").expect("cache hit B"));
+        assert_ne!(hit_a, hit_b);
+        assert_eq!(Arc::strong_count(&f1), 4);
+        unsafe {
+            release_handle::<Arc<u32>>(hit_a);
+        }
+        assert_eq!(Arc::strong_count(&f1), 3);
+
+        // Releasing the library drops the cache's owned references while remaining caller handles stay valid.
+        cache.remove_library(lib1);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.get(lib1, "vert").is_none());
+        assert_eq!(Arc::strong_count(&f2), 1);
+        assert_eq!(Arc::strong_count(&f1), 2);
+        unsafe {
+            release_handle::<Arc<u32>>(hit_b);
+        }
+        assert_eq!(Arc::strong_count(&f1), 1);
+
+        // Capacity eviction drops prior cached entries cleanly without leaking.
+        let f3 = Arc::new(3u32);
+        let f4 = Arc::new(4u32);
+        let f5 = Arc::new(5u32);
+        cache.insert(lib2, "k1".into(), Arc::clone(&f3));
+        cache.insert(lib2, "k2".into(), Arc::clone(&f4));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(Arc::strong_count(&f3), 2);
+        assert_eq!(Arc::strong_count(&f4), 2);
+
+        let caller_k1 = owned_handle(cache.get(lib2, "k1").expect("k1 hit"));
+        cache.insert(lib2, "k3".into(), Arc::clone(&f5));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(Arc::strong_count(&f4), 1);
+        assert_eq!(Arc::strong_count(&f3), 2); // only caller_k1 + local f3 remain
+        assert_eq!(Arc::strong_count(&f5), 2);
+        unsafe {
+            release_handle::<Arc<u32>>(caller_k1);
+        }
+        assert_eq!(Arc::strong_count(&f3), 1);
+    }
+
+    #[test]
+    fn clamp_compute_threadgroup_size_respects_max_invocations() {
+        assert_eq!(clamp_compute_threadgroup_size(0, 0, 0, 256), (1, 1, 1));
+        assert_eq!(clamp_compute_threadgroup_size(1024, 1, 1, 256), (256, 1, 1));
+        assert_eq!(clamp_compute_threadgroup_size(32, 32, 1, 512), (16, 32, 1));
+        assert_eq!(clamp_compute_threadgroup_size(16, 16, 16, 128), (1, 8, 16));
+        assert_eq!(clamp_compute_threadgroup_size(8, 8, 2, 0), (8, 8, 2));
     }
 }

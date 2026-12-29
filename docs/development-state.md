@@ -25,6 +25,11 @@
     - **峰值**：`frames=100, anim=99/118.3fps, dtUs p50 = 8,293 µs`（锁定 120 Hz `vsyncPeriodUs=8311`）。
     - **带双实时小组件连续 Page 1 ↔ Page 2 滑动**：`frames=101, fps=99.6, anim=101/99.6fps, dtUs p50 = 8,389 µs`（中位帧间隔 119.2 Hz）；次秒 `frames=99, fps=98.4, dtUs p50 = 8,704 µs`（`bbMs=4.11–4.56 ms/f`，`swA=2.7–3.6 ms` 受 120 Hz 显示 VSync 节奏限制）。
 
+### 2026-12-28 Preserve the no-metal-renderer host build
+
+- The upstream converter renderer integration tests build the runtime with `--no-default-features`. The Duo swap paths referenced `ohos_swapchain` unconditionally, but that module only exists with `metal-renderer` on supported platforms, causing E0433 at the async and synchronous swap rotation calls.
+- Guard the two rotation calls with the same cfg as `ohos_swapchain`, leaving the active display check, fallback presentation and signal handling unchanged. Ubuntu host `cargo check`/build with no default features passed; both existing renderer integration tests passed, and default-feature runtime `cargo check` passed. A temporary target-directory symlink was used only in the local validation environment because the integration test computes a default archive path. No on-device rendering claim or phone reinstallation.
+
 ### 2026-12-28 冷启动大幅提速：`iPhone Duo`（`iPhone19,4` / `24C69`）全量 `FEAT_CSSC` AOT 重写 + 启动期去抖动（`BOOT_READY 17.67s`）
 
 - **根因定位**：

@@ -93,7 +93,10 @@ static std::atomic<uint64_t> g_bbDrawUs {0};
 static std::atomic<uint64_t> g_bbEndUs {0};
 static std::atomic<uint64_t> g_bbCommitUs {0};
 static std::atomic<uint64_t> g_bbSetUs {0};
-static std::atomic<uint64_t> g_bbResUs {0};
+static std::atomic<uint64_t> g_bbResTexUs {0};
+static std::atomic<uint64_t> g_bbResIosurfUs {0};
+static std::atomic<uint64_t> g_bbResBufUs {0};
+static std::atomic<uint64_t> g_bbResPipeUs {0};
 // Monotonic non-destructive GPU totals for the live FPS/Perf HUD overlay.
 static std::atomic<uint64_t> g_hudGpuCommits {0};
 static std::atomic<uint64_t> g_hudGpuPasses {0};
@@ -137,8 +140,39 @@ using MsgSendFn = void *(*)(void *, void *, ...);
 struct TlsObjcCache {
     RendererSessionState *session = nullptr;
     MsgSendFn msgSend = nullptr;
-    struct SelSlot { const char *key = nullptr; void *sel = nullptr; };
-    std::array<SelSlot, 64> sels {};
+    using GetIdFn = uint32_t (*)(void *);
+    GetIdFn iosurfaceGetId = nullptr;
+    bool iosurfaceGetIdChecked = false;
+    struct PtrSlot { const char *key = nullptr; void *val = nullptr; };
+    std::array<PtrSlot, 256> sels {};
+    std::array<PtrSlot, 32> classes {};
+    struct RenderPassSels {
+        bool ready = false;
+        void *colorAttachments = nullptr;
+        void *descAtIdx = nullptr;
+        void *objAtIdx = nullptr;
+        void *texture = nullptr;
+        void *level = nullptr;
+        void *slice = nullptr;
+        void *depthPlane = nullptr;
+        void *loadAction = nullptr;
+        void *storeAction = nullptr;
+        void *clearColor = nullptr;
+        void *resolveTexture = nullptr;
+        void *resolveLevel = nullptr;
+        void *resolveSlice = nullptr;
+        void *resolveDepthPlane = nullptr;
+        void *cls = nullptr;
+        void *respondsToSel = nullptr;
+        void *depthAttachment = nullptr;
+        void *clearDepth = nullptr;
+        void *stencilAttachment = nullptr;
+        void *clearStencil = nullptr;
+        void *rtArrayLength = nullptr;
+        void *rtWidth = nullptr;
+        void *rtHeight = nullptr;
+        void *defRasterSamples = nullptr;
+    } rpSels;
 };
 thread_local TlsObjcCache t_objcCache {};
 
@@ -146,7 +180,11 @@ inline TlsObjcCache &GetTlsObjcCache(RendererSessionState *sess) {
     if (__builtin_expect(t_objcCache.session != sess, 0)) {
         t_objcCache.session = sess;
         t_objcCache.msgSend = nullptr;
+        t_objcCache.iosurfaceGetId = nullptr;
+        t_objcCache.iosurfaceGetIdChecked = false;
         t_objcCache.sels.fill({});
+        t_objcCache.classes.fill({});
+        t_objcCache.rpSels = {};
     }
     return t_objcCache;
 }
@@ -164,8 +202,8 @@ void *Sel(const char *name) {
     auto *sess = &R();
     auto &c = GetTlsObjcCache(sess);
     const size_t idx = (reinterpret_cast<uintptr_t>(name) >> 3) & (c.sels.size() - 1);
-    if (__builtin_expect(c.sels[idx].key == name && c.sels[idx].sel != nullptr, 1)) {
-        return c.sels[idx].sel;
+    if (__builtin_expect(c.sels[idx].key == name && c.sels[idx].val != nullptr, 1)) {
+        return c.sels[idx].val;
     }
     auto &rt = sess->runtime;
     void *s = rt.sel_registerName ? rt.sel_registerName(name) : nullptr;
@@ -176,8 +214,19 @@ void *Sel(const char *name) {
 }
 
 void *Cls(const char *name) {
-    auto &rt = R().runtime;
-    return rt.objc_getClass ? rt.objc_getClass(name) : nullptr;
+    if (!name) return nullptr;
+    auto *sess = &R();
+    auto &c = GetTlsObjcCache(sess);
+    const size_t idx = (reinterpret_cast<uintptr_t>(name) >> 3) & (c.classes.size() - 1);
+    if (__builtin_expect(c.classes[idx].key == name && c.classes[idx].val != nullptr, 1)) {
+        return c.classes[idx].val;
+    }
+    auto &rt = sess->runtime;
+    void *cls = rt.objc_getClass ? rt.objc_getClass(name) : nullptr;
+    if (cls) {
+        c.classes[idx] = {name, cls};
+    }
+    return cls;
 }
 
 template <typename Ret = void *, typename... Args>
@@ -562,6 +611,9 @@ uint64_t RetZeroU64(void *, void *) { return 0; }
 uint64_t RetOneU64(void *, void *) { return 1; }
 bool RetFalse(void *, void *) { return false; }
 bool RetTrue(void *, void *) { return true; }
+uint8_t DeviceSupportsMemorylessRenderTargets(void *, void *) {
+    return hm_gpu_supports_memoryless_targets() ? 1 : 0;
+}
 void *RetNil(void *, void *) { return nullptr; }
 void NoOpVoid(void *, void *) {}
 void NoOpObj(void *, void *, void *) {}
@@ -912,7 +964,7 @@ static void *DeviceNewTextureLayout(void *, void *, void *desc, bool /*isHeapOrB
 }
 
 void *DeviceNewTexture(void *self, void *, void *desc) {
-    ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbResTexUs);
     if (!desc) return nullptr;
     uint64_t w, h, d, mips, arr, samples, type, fmt, storage;
     uint32_t usage, swizzle;
@@ -940,20 +992,26 @@ void *DeviceNewTexture(void *self, void *, void *desc) {
 
 uint32_t GuestIOSurfaceGetID(void *surface) {
     if (!surface) return 0;
-    using GetIdFn = uint32_t (*)(void *);
-    if (R().runtime.dlsym) {
-        if (auto fn = reinterpret_cast<GetIdFn>(R().runtime.dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOSurfaceGetID"))) {
-            hm::probe::SyncCurrentGuestX18();
-            const uint32_t id = fn(surface);
-            hm::probe::SyncCurrentGuestX18();
-            return id;
+    auto *sess = &R();
+    auto &c = GetTlsObjcCache(sess);
+    if (__builtin_expect(!c.iosurfaceGetIdChecked, 0)) {
+        c.iosurfaceGetIdChecked = true;
+        if (sess->runtime.dlsym) {
+            c.iosurfaceGetId = reinterpret_cast<TlsObjcCache::GetIdFn>(
+                sess->runtime.dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOSurfaceGetID"));
         }
+    }
+    if (__builtin_expect(c.iosurfaceGetId != nullptr, 1)) {
+        hm::probe::SyncCurrentGuestX18();
+        const uint32_t id = c.iosurfaceGetId(surface);
+        hm::probe::SyncCurrentGuestX18();
+        return id;
     }
     return Responds(surface, "surfaceID") ? Msg<uint32_t>(surface, "surfaceID") : 0;
 }
 
 void *DeviceNewTextureWithIOSurface(void *self, void *, void *desc, void *surface, uint64_t plane) {
-    ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbResIosurfUs);
     if (!desc) return nullptr;
     uint64_t w, h, d, mips, arr, samples, type, fmt, storage;
     uint32_t usage, swizzle;
@@ -998,11 +1056,11 @@ void *DeviceNewTextureWithIOSurfaceSliceOptions(void *self, void *cmd, void *des
 }
 
 void *DeviceNewBufferLen(void *self, void *, uint64_t len, uint64_t opts) {
-    ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbResBufUs);
     return MakeFacade(FacadeKind::Buffer, hm_metal_objc_device_new_buffer(HandleOf(self), nullptr, len, opts), self);
 }
 void *DeviceNewBufferBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t opts) {
-    ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbResBufUs);
     return MakeFacade(FacadeKind::Buffer,
         hm_metal_objc_device_new_buffer(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, opts), self);
 }
@@ -1179,7 +1237,7 @@ void *DeviceNewDepthStencil(void *self, void *, void *desc) {
 }
 
 void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
-    ScopedBbTimer bbTimer(CurrentPid(), g_bbResUs);
+    ScopedBbTimer bbTimer(CurrentPid(), g_bbResPipeUs);
     if (!desc) return nullptr;
     void *vFn = Msg<void *>(desc, "vertexFunction");
     void *fFn = Msg<void *>(desc, "fragmentFunction");
@@ -2327,12 +2385,13 @@ void BoostCurrentThreadQoS(uint32_t pid) {
 void CBCommit(void *self, void *) {
     BumpNoCopyEpochs();
     const uint32_t curPid = CurrentPid();
+    const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
+    const bool isBb = (bbPid != 0 && curPid == bbPid);
     ScopedBbTimer bbTimer(curPid, g_bbCommitUs);
     BoostCurrentThreadQoS(curPid);
     RecordGpuPidCommit(curPid);
     const uint64_t h = HandleOf(self);
     if (!h) return;
-    hm_gpu_cb_flush_iosurface_writes(h);
     bool hasCompHandler = false;
     bool hasPresentDrawables = false;
     {
@@ -2346,10 +2405,11 @@ void CBCommit(void *self, void *) {
             hasPresentDrawables = !it->second.presentDrawables.empty();
         }
     }
+    hm_gpu_cb_flush_iosurface_writes(h);
     MsgVoid(self, "retain");
     int32_t commitRc = 0;
     {
-        ScopedGuestWaitRelease releaseGate(IsBackboardProcess());
+        ScopedGuestWaitRelease releaseGate(isBb);
         commitRc = hm_metal_objc_command_buffer_commit(h);
     }
     if (commitRc != 0) {
@@ -2358,27 +2418,25 @@ void CBCommit(void *self, void *) {
             const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
                 "CBCommit FAILED pid=%{public}u cb=%{public}llu err=%{public}s",
-                CurrentPid(), (unsigned long long)h, err);
+                curPid, (unsigned long long)h, err);
         }
     }
-    hm_gpu_cb_enqueue_pending(CurrentPid(), h, reinterpret_cast<uintptr_t>(self));
+    hm_gpu_cb_enqueue_pending(curPid, h, reinterpret_cast<uintptr_t>(self));
     // Non-backboardd processes (CoreImage in iconservicesagent, MPS in SpringBoard/apps,
     // and CAMetalLayer drawables in wallpaper extensions / Metal apps) may attach
     // `addCompletedHandler:` or `presentDrawable:` without calling `waitUntilCompleted`.
     // Wait for GPU completion before invoking completion handlers or `-[CAMetalDrawable present]`
     // so backboardd/CARenderServer always composites finished IOSurface pixels.
-    const uint32_t pid = CurrentPid();
-    const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
-    if ((hasCompHandler || hasPresentDrawables) && (bbPid == 0 || pid != bbPid)) {
+    if ((hasCompHandler || hasPresentDrawables) && !isBb) {
         const auto t0 = std::chrono::steady_clock::now();
         {
-            ScopedGuestWaitRelease releaseGate(IsBackboardProcess());
+            ScopedGuestWaitRelease releaseGate(false);
             hm_metal_objc_command_buffer_wait(h, 5000);
         }
         const auto us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
-        RecordGpuPidWaitUs(pid, us);
+        RecordGpuPidWaitUs(curPid, us);
     }
     DrainReadyCommandBuffers();
 }
@@ -2508,98 +2566,117 @@ inline Ret MsgFast(MsgSendFn msgSend, void *obj, void *sel, Args... args) {
 
 void *CBRenderEncoder(void *self, void *, void *desc) {
     if (!desc) return nullptr;
-    ScopedBbTimer bbTimer(CurrentPid(), g_bbEncUs);
+    const uint32_t curPid = CurrentPid();
+    ScopedBbTimer bbTimer(curPid, g_bbEncUs);
     const uint64_t cbHandle = HandleOf(self);
     if (!cbHandle) return nullptr;
     HmMetalRenderPassInfoEx info {};
-    const MsgSendFn msgSend = GetMsgSend();
+    auto &tls = GetTlsObjcCache(&R());
+    if (__builtin_expect(!tls.msgSend, 0)) {
+        tls.msgSend = GuestFn<MsgSendFn>(hm::probe::GuestObjcRuntimeSymbol("_objc_msgSend"));
+    }
+    const MsgSendFn msgSend = tls.msgSend;
+    if (__builtin_expect(!tls.rpSels.ready, 0)) {
+        tls.rpSels.colorAttachments = Sel("colorAttachments");
+        tls.rpSels.descAtIdx = Sel("_descriptorAtIndex:");
+        tls.rpSels.objAtIdx = Sel("objectAtIndexedSubscript:");
+        tls.rpSels.texture = Sel("texture");
+        tls.rpSels.level = Sel("level");
+        tls.rpSels.slice = Sel("slice");
+        tls.rpSels.depthPlane = Sel("depthPlane");
+        tls.rpSels.loadAction = Sel("loadAction");
+        tls.rpSels.storeAction = Sel("storeAction");
+        tls.rpSels.clearColor = Sel("clearColor");
+        tls.rpSels.resolveTexture = Sel("resolveTexture");
+        tls.rpSels.resolveLevel = Sel("resolveLevel");
+        tls.rpSels.resolveSlice = Sel("resolveSlice");
+        tls.rpSels.resolveDepthPlane = Sel("resolveDepthPlane");
+        tls.rpSels.cls = Sel("class");
+        tls.rpSels.respondsToSel = Sel("respondsToSelector:");
+        tls.rpSels.depthAttachment = Sel("depthAttachment");
+        tls.rpSels.clearDepth = Sel("clearDepth");
+        tls.rpSels.stencilAttachment = Sel("stencilAttachment");
+        tls.rpSels.clearStencil = Sel("clearStencil");
+        tls.rpSels.rtArrayLength = Sel("renderTargetArrayLength");
+        tls.rpSels.rtWidth = Sel("renderTargetWidth");
+        tls.rpSels.rtHeight = Sel("renderTargetHeight");
+        tls.rpSels.defRasterSamples = Sel("defaultRasterSampleCount");
+        tls.rpSels.ready = true;
+    }
+    const auto &rs = tls.rpSels;
     // Batch all guest ObjC descriptor reads under a single x18 sync pair
     // instead of ~70 SyncCurrentGuestX18() calls per render pass.
     hm::probe::SyncCurrentGuestX18();
-    void *selColorAttachments = Sel("colorAttachments");
-    void *selDescAtIdx = Sel("_descriptorAtIndex:");
-    void *selObjAtIdx = Sel("objectAtIndexedSubscript:");
-    void *selTexture = Sel("texture");
-    void *selLevel = Sel("level");
-    void *selSlice = Sel("slice");
-    void *selDepthPlane = Sel("depthPlane");
-    void *selLoadAction = Sel("loadAction");
-    void *selStoreAction = Sel("storeAction");
-    void *selClearColor = Sel("clearColor");
-    void *selResolveTexture = Sel("resolveTexture");
-    void *selResolveLevel = Sel("resolveLevel");
-    void *selResolveSlice = Sel("resolveSlice");
-    void *selResolveDepthPlane = Sel("resolveDepthPlane");
-    if (void *atts = MsgFast<void *>(msgSend, desc, selColorAttachments)) {
+    if (void *atts = MsgFast<void *>(msgSend, desc, rs.colorAttachments)) {
         // Use Apple's non-allocating `_descriptorAtIndex:` peek when available
         // so unused color slots 1..7 return nil without lazily allocating 7 ObjC
         // MTLRenderPassColorAttachmentDescriptorInternal objects per pass.
         static thread_local void *t_peekAttsCls = nullptr;
         static thread_local bool t_peekSupported = false;
-        void *attsCls = MsgFast<void *>(msgSend, atts, Sel("class"));
+        void *attsCls = MsgFast<void *>(msgSend, atts, rs.cls);
         if (__builtin_expect(attsCls != t_peekAttsCls, 0)) {
             t_peekAttsCls = attsCls;
-            t_peekSupported = MsgFast<bool>(msgSend, atts, Sel("respondsToSelector:"), selDescAtIdx);
+            t_peekSupported = MsgFast<bool>(msgSend, atts, rs.respondsToSel, rs.descAtIdx);
         }
-        void *selAtIdx = t_peekSupported ? selDescAtIdx : selObjAtIdx;
+        void *selAtIdx = t_peekSupported ? rs.descAtIdx : rs.objAtIdx;
         for (uint64_t i = 0; i < 8; ++i) {
             void *c = MsgFast<void *>(msgSend, atts, selAtIdx, i);
             if (!c) continue;
-            void *tex = MsgFast<void *>(msgSend, c, selTexture);
+            void *tex = MsgFast<void *>(msgSend, c, rs.texture);
             const uint64_t th = HandleOf(tex);
             if (!th) continue;
             info.colors[i].base.texture = th;
-            info.colors[i].base.level = MsgFast<uint64_t>(msgSend, c, selLevel);
-            info.colors[i].base.slice = MsgFast<uint64_t>(msgSend, c, selSlice);
-            info.colors[i].base.depth_plane = MsgFast<uint64_t>(msgSend, c, selDepthPlane);
-            info.colors[i].base.load_action = MsgFast<uint64_t>(msgSend, c, selLoadAction);
-            info.colors[i].base.store_action = MsgFast<uint64_t>(msgSend, c, selStoreAction);
-            const MTLClearColor cc = MsgFast<MTLClearColor>(msgSend, c, selClearColor);
+            info.colors[i].base.level = MsgFast<uint64_t>(msgSend, c, rs.level);
+            info.colors[i].base.slice = MsgFast<uint64_t>(msgSend, c, rs.slice);
+            info.colors[i].base.depth_plane = MsgFast<uint64_t>(msgSend, c, rs.depthPlane);
+            info.colors[i].base.load_action = MsgFast<uint64_t>(msgSend, c, rs.loadAction);
+            info.colors[i].base.store_action = MsgFast<uint64_t>(msgSend, c, rs.storeAction);
+            const MTLClearColor cc = MsgFast<MTLClearColor>(msgSend, c, rs.clearColor);
             info.colors[i].base.clear_red = cc.red;
             info.colors[i].base.clear_green = cc.green;
             info.colors[i].base.clear_blue = cc.blue;
             info.colors[i].base.clear_alpha = cc.alpha;
             hm_gpu_cb_note_texture_write(cbHandle, th);
-            if (void *rt = MsgFast<void *>(msgSend, c, selResolveTexture)) {
+            if (void *rt = MsgFast<void *>(msgSend, c, rs.resolveTexture)) {
                 const uint64_t rth = HandleOf(rt);
                 info.colors[i].resolve_texture = rth;
-                info.colors[i].resolve_level = MsgFast<uint64_t>(msgSend, c, selResolveLevel);
-                info.colors[i].resolve_slice = MsgFast<uint64_t>(msgSend, c, selResolveSlice);
-                info.colors[i].resolve_depth_plane = MsgFast<uint64_t>(msgSend, c, selResolveDepthPlane);
+                info.colors[i].resolve_level = MsgFast<uint64_t>(msgSend, c, rs.resolveLevel);
+                info.colors[i].resolve_slice = MsgFast<uint64_t>(msgSend, c, rs.resolveSlice);
+                info.colors[i].resolve_depth_plane = MsgFast<uint64_t>(msgSend, c, rs.resolveDepthPlane);
                 if (rth) hm_gpu_cb_note_texture_write(cbHandle, rth);
             }
         }
     }
-    if (void *da = MsgFast<void *>(msgSend, desc, Sel("depthAttachment"))) {
-        if (uint64_t th = HandleOf(MsgFast<void *>(msgSend, da, selTexture))) {
+    if (void *da = MsgFast<void *>(msgSend, desc, rs.depthAttachment)) {
+        if (uint64_t th = HandleOf(MsgFast<void *>(msgSend, da, rs.texture))) {
             info.depth.texture = th;
-            info.depth.level = MsgFast<uint64_t>(msgSend, da, selLevel);
-            info.depth.slice = MsgFast<uint64_t>(msgSend, da, selSlice);
-            info.depth.load_action = MsgFast<uint64_t>(msgSend, da, selLoadAction);
-            info.depth.store_action = MsgFast<uint64_t>(msgSend, da, selStoreAction);
-            info.depth.clear_depth = MsgFast<double>(msgSend, da, Sel("clearDepth"));
-            if (uint64_t rth = HandleOf(MsgFast<void *>(msgSend, da, selResolveTexture))) {
+            info.depth.level = MsgFast<uint64_t>(msgSend, da, rs.level);
+            info.depth.slice = MsgFast<uint64_t>(msgSend, da, rs.slice);
+            info.depth.load_action = MsgFast<uint64_t>(msgSend, da, rs.loadAction);
+            info.depth.store_action = MsgFast<uint64_t>(msgSend, da, rs.storeAction);
+            info.depth.clear_depth = MsgFast<double>(msgSend, da, rs.clearDepth);
+            if (uint64_t rth = HandleOf(MsgFast<void *>(msgSend, da, rs.resolveTexture))) {
                 info.depth.resolve_texture = rth;
             }
         }
     }
-    if (void *sa = MsgFast<void *>(msgSend, desc, Sel("stencilAttachment"))) {
-        if (uint64_t th = HandleOf(MsgFast<void *>(msgSend, sa, selTexture))) {
+    if (void *sa = MsgFast<void *>(msgSend, desc, rs.stencilAttachment)) {
+        if (uint64_t th = HandleOf(MsgFast<void *>(msgSend, sa, rs.texture))) {
             info.stencil.texture = th;
-            info.stencil.level = MsgFast<uint64_t>(msgSend, sa, selLevel);
-            info.stencil.slice = MsgFast<uint64_t>(msgSend, sa, selSlice);
-            info.stencil.load_action = MsgFast<uint64_t>(msgSend, sa, selLoadAction);
-            info.stencil.store_action = MsgFast<uint64_t>(msgSend, sa, selStoreAction);
-            info.stencil.clear_stencil = MsgFast<uint32_t>(msgSend, sa, Sel("clearStencil"));
-            if (uint64_t rth = HandleOf(MsgFast<void *>(msgSend, sa, selResolveTexture))) {
+            info.stencil.level = MsgFast<uint64_t>(msgSend, sa, rs.level);
+            info.stencil.slice = MsgFast<uint64_t>(msgSend, sa, rs.slice);
+            info.stencil.load_action = MsgFast<uint64_t>(msgSend, sa, rs.loadAction);
+            info.stencil.store_action = MsgFast<uint64_t>(msgSend, sa, rs.storeAction);
+            info.stencil.clear_stencil = MsgFast<uint32_t>(msgSend, sa, rs.clearStencil);
+            if (uint64_t rth = HandleOf(MsgFast<void *>(msgSend, sa, rs.resolveTexture))) {
                 info.stencil.resolve_texture = rth;
             }
         }
     }
-    info.render_target_array_length = MsgFast<uint64_t>(msgSend, desc, Sel("renderTargetArrayLength"));
-    info.render_target_width = MsgFast<uint64_t>(msgSend, desc, Sel("renderTargetWidth"));
-    info.render_target_height = MsgFast<uint64_t>(msgSend, desc, Sel("renderTargetHeight"));
-    const uint64_t reqDefSamples = MsgFast<uint64_t>(msgSend, desc, Sel("defaultRasterSampleCount"));
+    info.render_target_array_length = MsgFast<uint64_t>(msgSend, desc, rs.rtArrayLength);
+    info.render_target_width = MsgFast<uint64_t>(msgSend, desc, rs.rtWidth);
+    info.render_target_height = MsgFast<uint64_t>(msgSend, desc, rs.rtHeight);
+    const uint64_t reqDefSamples = MsgFast<uint64_t>(msgSend, desc, rs.defRasterSamples);
     hm::probe::SyncCurrentGuestX18();
     info.default_raster_sample_count = reqDefSamples
         ? ResolveEffectiveSampleCount(0, reqDefSamples)
@@ -2607,7 +2684,7 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
 
     uint64_t encH = 0;
     {
-        ScopedBbTimer rustTimer(CurrentPid(), g_bbEncRustUs);
+        ScopedBbTimer rustTimer(curPid, g_bbEncRustUs);
         encH = hm_metal_objc_command_buffer_render_encoder_ex(cbHandle, &info);
     }
     if (!encH) {
@@ -2616,11 +2693,11 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
             const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
                 "CBRenderEncoder FAILED pid=%{public}u color0=%{public}llu err=%{public}s",
-                CurrentPid(), (unsigned long long)info.colors[0].base.texture, err);
+                curPid, (unsigned long long)info.colors[0].base.texture, err);
         }
         return nullptr;
     }
-    RecordGpuPidPass(CurrentPid());
+    RecordGpuPidPass(curPid);
     BumpNoCopyEpochs();
     void *facade = MakeFacade(FacadeKind::RenderEncoder, encH, self);
     return Autorelease(facade);
@@ -3211,7 +3288,7 @@ bool EnsureFacades() {
         {"supportsSIMDShuffleAndFill", (void *)&RetTrue, "B16@0:8"},
         {"supportsSIMDReduction", (void *)&RetTrue, "B16@0:8"},
         {"supportsCorrectTextureUsageBits", (void *)&RetTrue, "B16@0:8"},
-        {"supportsMemorylessRenderTargets", (void *)&RetFalse, "B16@0:8"},
+        {"supportsMemorylessRenderTargets", (void *)&DeviceSupportsMemorylessRenderTargets, "B16@0:8"},
         {"supportsTileShaders", (void *)&RetFalse, "B16@0:8"},
         {"supportsRasterOrderGroups", (void *)&RetFalse, "B16@0:8"},
         {"supportsYCBCRFormats12", (void *)&RetFalse, "B16@0:8"},
@@ -3828,7 +3905,11 @@ void hm_metal_objc_gpu_pid_stats_delta(char *buf, size_t cap) {
     const uint64_t endMs = g_bbEndUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     const uint64_t comMs = g_bbCommitUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
     const uint64_t setMs = g_bbSetUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
-    const uint64_t resMs = g_bbResUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    const uint64_t resTexMs = g_bbResTexUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    const uint64_t resIosurfMs = g_bbResIosurfUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    const uint64_t resBufMs = g_bbResBufUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    const uint64_t resPipeMs = g_bbResPipeUs.exchange(0, std::memory_order_relaxed) / 1000ULL;
+    const uint64_t resMs = resTexMs + resIosurfMs + resBufMs + resPipeMs;
     if ((encMs || drawMs || endMs || comMs || setMs || resMs) && pos + 1 < cap) {
         const int w = std::snprintf(buf + pos, cap - pos, "%sbbMs(e=%llu/%llu d=%llu n=%llu c=%llu s=%llu r=%llu)",
             pos ? " " : "",
@@ -3837,6 +3918,18 @@ void hm_metal_objc_gpu_pid_stats_delta(char *buf, size_t cap) {
             (unsigned long long)endMs, (unsigned long long)comMs,
             (unsigned long long)setMs, (unsigned long long)resMs);
         if (w > 0) pos = std::min(cap - 1, pos + static_cast<size_t>(w));
+    }
+    if (resMs >= 50) {
+        static std::atomic<uint32_t> s_resSpikeLogs {0};
+        if (s_resSpikeLogs.fetch_add(1, std::memory_order_relaxed) < 20) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosM2vPerf",
+                "bb_res_spike total=%{public}llums tex=%{public}llums iosurf=%{public}llums buf=%{public}llums pipe=%{public}llums",
+                (unsigned long long)resMs,
+                (unsigned long long)resTexMs,
+                (unsigned long long)resIosurfMs,
+                (unsigned long long)resBufMs,
+                (unsigned long long)resPipeMs);
+        }
     }
     extern size_t hm_metal_objc_work_counts_delta(char *buf, size_t cap);
     if (encMs >= 10) {

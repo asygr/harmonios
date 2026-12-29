@@ -2161,7 +2161,7 @@ impl PresentCore {
                 Err(vk::Result::TIMEOUT | vk::Result::NOT_READY | vk::Result::ERROR_SURFACE_LOST_KHR)
                     if attempt < 7 =>
                 {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(_) => break,
             }
