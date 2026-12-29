@@ -152,6 +152,7 @@ GlobalDispositionBlockDesc gAsyncDispositionBlockDesc {0, sizeof(DispositionBloc
 struct UrlSessionGuestState {
     bool installed = false;
     std::atomic<bool> cfTimerInstalled {false};
+    std::atomic<bool> cfTimerFired {false};
     std::atomic<bool> headlessPumpRunning {false};
     uint64_t (*dispatchTime)(uint64_t, int64_t) = nullptr;
     void (*dispatchAfterF)(uint64_t, void *, void *, void (*)(void *)) = nullptr;
@@ -794,6 +795,7 @@ void HookTaskResume(void *self, void *cmd)
 
 void UrlSessionRunLoopTimerCb(void *, void *)
 {
+    gUrlSessionGuest.current().cfTimerFired.store(true, std::memory_order_release);
     if (gPendingRespCount.load(std::memory_order_acquire) == 0) return;
     GuestX18Guard guard;
     GuestSceneCalls calls;
@@ -802,6 +804,11 @@ void UrlSessionRunLoopTimerCb(void *, void *)
 
 void HeadlessUrlPumpTick(void *)
 {
+    auto &gs = gUrlSessionGuest.current();
+    if (gs.cfTimerFired.load(std::memory_order_acquire)) {
+        gs.headlessPumpRunning.store(false, std::memory_order_release);
+        return;
+    }
     GuestX18Guard guard;
     GuestSceneCalls calls;
     hm::probe::kits::DispatchUrlSessionEvents(calls);
@@ -825,15 +832,17 @@ void HeadlessUrlPumpTick(void *)
             }
         }
     }
-    auto &gs = gUrlSessionGuest.current();
-    if (hasMore && gs.dispatchTime && gs.dispatchAfterF && gs.dispatchGetGlobalQueue) {
+    if (hasMore && !gs.cfTimerFired.load(std::memory_order_acquire)
+        && gs.dispatchTime && gs.dispatchAfterF && gs.dispatchGetGlobalQueue) {
         SyncCurrentGuestX18();
         void *q = gs.dispatchGetGlobalQueue(0, 0);
         if (q) {
+            const auto signedTick = reinterpret_cast<void (*)(void *)>(hm_pac_sign_pointer(
+                reinterpret_cast<uint64_t>(&HeadlessUrlPumpTick), 0, 0));
             SyncCurrentGuestX18();
             uint64_t when = gs.dispatchTime(0ULL, 40LL * 1000LL * 1000LL);
             SyncCurrentGuestX18();
-            gs.dispatchAfterF(when, q, nullptr, HeadlessUrlPumpTick);
+            gs.dispatchAfterF(when, q, nullptr, signedTick);
             return;
         }
     }
@@ -843,10 +852,10 @@ void HeadlessUrlPumpTick(void *)
 void ScheduleHeadlessUrlPumpIfNeeded()
 {
     auto &gs = gUrlSessionGuest.current();
-    // Primary path: repeating 50ms CFRunLoopTimer on CFRunLoopGetMain().
-    // Idle ticks do a single atomic load (gPendingRespCount == 0), and responses
-    // are delivered reliably on the app's main RunLoop even when libdispatch
-    // global-queue timers do not fire.
+    // Primary path for UI apps: repeating 16ms CFRunLoopTimer on CFRunLoopGetMain().
+    // Headless / dispatch_main() daemons (e.g. weatherd) never run CFRunLoopRun(),
+    // so cfTimerFired stays false and we also arm HeadlessUrlPumpTick on libdispatch's
+    // global queue until either CFRunLoopTimer fires once or all tasks complete.
     if (!gs.cfTimerInstalled.load(std::memory_order_acquire)) {
         using DlsymFn = void *(*)(void *, const char *);
         const auto dlsymAddr = hm_pac_strip_instruction(GuestObjcRuntimeSymbol("_dlsym"));
@@ -884,16 +893,17 @@ void ScheduleHeadlessUrlPumpIfNeeded()
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
                                 "Installed CFRunLoopTimer HTTP pump pid=%{public}llu",
                                 static_cast<unsigned long long>(CurrentSession().logicalPid));
-                            return;
+                        } else {
+                            gs.cfTimerInstalled.store(false, std::memory_order_release);
                         }
+                    } else {
+                        gs.cfTimerInstalled.store(false, std::memory_order_release);
                     }
-                    gs.cfTimerInstalled.store(false, std::memory_order_release);
-                } else {
-                    return;
                 }
             }
         }
-    } else {
+    }
+    if (gs.cfTimerFired.load(std::memory_order_acquire)) {
         return;
     }
     if (!gs.dispatchAfterF) {
@@ -927,10 +937,12 @@ void ScheduleHeadlessUrlPumpIfNeeded()
         gs.headlessPumpRunning.store(false, std::memory_order_release);
         return;
     }
+    const auto signedTick = reinterpret_cast<void (*)(void *)>(hm_pac_sign_pointer(
+        reinterpret_cast<uint64_t>(&HeadlessUrlPumpTick), 0, 0));
     SyncCurrentGuestX18();
     uint64_t when = gs.dispatchTime(0ULL, 30LL * 1000LL * 1000LL);
     SyncCurrentGuestX18();
-    gs.dispatchAfterF(when, q, nullptr, HeadlessUrlPumpTick);
+    gs.dispatchAfterF(when, q, nullptr, signedTick);
 }
 
 void HookTaskCancel(void *self, void *cmd)

@@ -1,3 +1,14 @@
+### 2026-12-29 定位/天气链路修复（`weatherd` 无头 HTTP 泵 + `GEOMapItem` 时区回退）与文件夹/壁纸排查（`v1001673`）
+
+- **根因定位与修复**：
+  1. **`weatherd` HTTP 请求永不回调**：[urlsession_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/urlsession_kit.cpp) `ScheduleHeadlessUrlPumpIfNeeded()` 为 `dispatch_main()` 守护进程安装了不会触发的 `CFRunLoopTimer` 后提前返回，导致 `weatherd` 的 `PUT https://weather-edge.apple.com/v1/configs` 永远挂起。新增 `cfTimerFired` 检测并始终为未触发 `CFRunLoop` 的进程挂接 PAC 签名的 `HeadlessUrlPumpTick`（`dispatch_after_f`）。
+  2. **天气 App 每 5 秒无限重试逆地理编码、城市名骨架屏**：[location_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/location/location_kit.cpp) 通过 `CLPlacemark` 构造的 `_geoMapItem` 缺少 `timezone`（为 `nil`），导致 `WeatherCore` 拒绝该 `GEOMapItem`。新增 `CLPlacemark.timeZone` 与 `GEOMapItemStorage`/`GEOBaseMapItem` `timezone` 的 `[NSTimeZone localTimeZone]` 回退。
+- **真机验证（`MRT-AL10` / `v1001673` / `hmruntime payloadSha256: 3b067609f9f33fdc`）**：
+  - `CoreLocation` 正常下发真机定位（`+22.5813, +113.9065`）；`GeoServices` 生成带非空时区的 `GEOMapItem`（`weatherDisplayName='深圳市' tz=0x7f3b3441e0`）；**天气 App 立即正常显示「深圳市 / 我的位置」**，5 秒无限重试彻底消失。
+  - `weatherd` 260 ms 内成功收到 `https://weather-edge.apple.com/v1/configs`（`HTTP 200`, `8560 bytes`）。（注：温度仍为 `--` / 小组件仍显示「天气不可用」，因 Apple `weather-data.apple.com` 需 Secure Enclave DeviceCheck JWT 签名，后续需在 `WeatherDataServiceProxy` 接入开放天气源。）
+  - **文件夹打开卡顿与长运行滑动降帧排查**：干净冷启轻动画可达 `118 frames / 117.0 FPS`（`dtUs p50 = 8,322 µs`），但打开文件夹时 iOS 27 `CABackdropLayer` 多 Pass 高斯模糊产生 **12–17 RenderPass / 112–144 Draw/帧**（`bbMs = 14.6 ms/f` + `swS = 4.3–7.1 ms/f`，首次编译模糊管线 `r = 347 ms`），实测降为 **11.8–34.6 FPS**；长运行 4h 后（`VmRSS=3.66 GB, procs=55`）后台 `.appex` 驱逐也会引发 114–950 ms 掉帧。
+  - **壁纸黑底排查**：`PRBPosterExtensionDataStore/61/Extensions/com.apple.MercuryPoster/configurations/BDDC6599-.../versions/0/RuntimeSnapshot-...-home.png`（`2.3 MB`, `852×1916 @2x` 全彩壁纸）已在盘上且 SQLite `SELECTED=1`，`PosterBoard` 存活，但 `SpringBoard` 的 `MappedImageCache/Wallpaper` 与 `WallpaperColorBoxesCache` 为空，待进一步排查 `PaperBoardUI` / `PosterBoard` 加载路径。
+
 ### 2026-12-29 普通 iPhone 模拟器实时桌面小组件修复（天气 + 日历）与主屏滑动 120 FPS 达成（`v1001670` → `v1001671`）
 
 - **根因定位**：

@@ -69,6 +69,8 @@ struct LocationState {
     void *origFetchAvail = nullptr;
     void *origGenerateToken = nullptr;
     void *origDefaultCities = nullptr;
+    void *origGeoTimezone = nullptr;
+    void *origPlacemarkTimeZone = nullptr;
     const char *(*selGetName)(void *) = nullptr;
     void *(*guestDlsym)(void *, const char *) = nullptr;
     uint32_t authLogCount = 0;
@@ -247,9 +249,10 @@ void *GetOrCreateHostGeoMapItem(LocationState &st)
         st.cachedGeoMapItem = item;
         st.cachedGeoSeq = snap.seq;
         void *wdName = st.calls.callObject(item, "weatherDisplayName");
+        void *tzObj = st.calls.callObject(item, "timezone");
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-            "GeoServices: created GEOMapItem=%{public}p weatherDisplayName='%{public}s'",
-            item, wdName ? GuestStringToUtf8(st.calls, wdName).c_str() : "(null)");
+            "GeoServices: created GEOMapItem=%{public}p weatherDisplayName='%{public}s' tz=%{public}p",
+            item, wdName ? GuestStringToUtf8(st.calls, wdName).c_str() : "(null)", tzObj);
     } else {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosKits",
             "GeoServices: failed to create GEOMapItem (pm=%{public}p)", pm);
@@ -651,6 +654,40 @@ void HookShiftCoordinate(void *, void *, GeoCoord2D coord, double accuracy, void
     reinterpret_cast<Fn>(hm_pac_sign_pointer(fnAddr, 0, 0))(completion, coord, accuracy);
 }
 
+void *HookGeoTimezone(void *self, void *sel)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    if (st.origGeoTimezone) {
+        SyncCurrentGuestX18();
+        using Fn = void *(*)(void *, void *);
+        if (void *tz = reinterpret_cast<Fn>(st.origGeoTimezone)(self, sel)) {
+            return tz;
+        }
+    }
+    if (void *clsTz = st.calls.getClass("NSTimeZone")) {
+        return st.calls.callObject(clsTz, "localTimeZone");
+    }
+    return nullptr;
+}
+
+void *HookPlacemarkTimeZone(void *self, void *sel)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    if (st.origPlacemarkTimeZone) {
+        SyncCurrentGuestX18();
+        using Fn = void *(*)(void *, void *);
+        if (void *tz = reinterpret_cast<Fn>(st.origPlacemarkTimeZone)(self, sel)) {
+            return tz;
+        }
+    }
+    if (void *clsTz = st.calls.getClass("NSTimeZone")) {
+        return st.calls.callObject(clsTz, "localTimeZone");
+    }
+    return nullptr;
+}
+
 void HookPerformWeatherRequests(void *self, void *sel, void *req, void *completion)
 {
     GuestX18Guard guard;
@@ -751,6 +788,17 @@ bool InstallLocationKit(GuestSceneCalls &calls)
     if (void *clsGeo = calls.getClass("CLGeocoder")) {
         st.origReverseGeocode = SwizzleInstanceMethod(calls, clsGeo, "reverseGeocodeLocation:completionHandler:", reinterpret_cast<void *>(HookReverseGeocode));
         st.origReverseGeocodeLocale = SwizzleInstanceMethod(calls, clsGeo, "reverseGeocodeLocation:preferredLocale:completionHandler:", reinterpret_cast<void *>(HookReverseGeocodeLocale));
+    }
+    if (void *clsPm = calls.getClass("CLPlacemark")) {
+        st.origPlacemarkTimeZone = SwizzleInstanceMethod(calls, clsPm, "timeZone",
+            reinterpret_cast<void *>(HookPlacemarkTimeZone));
+    }
+    for (const char *geoItemClsName : {"GEOMapItemStorage", "GEOBaseMapItem"}) {
+        if (void *clsGeoItem = calls.getClass(geoItemClsName)) {
+            void *orig = SwizzleInstanceMethod(calls, clsGeoItem, "timezone",
+                reinterpret_cast<void *>(HookGeoTimezone));
+            if (orig && !st.origGeoTimezone) st.origGeoTimezone = orig;
+        }
     }
 
     if (void *clsGeoSvc = calls.getClass("GEOMapService")) {
@@ -859,20 +907,24 @@ bool InstallLocationKit(GuestSceneCalls &calls)
                     setB("weatherdaemon.requestFlatbuffers", false);
                     setB("weatherdaemon.requestStatisticsFlatbuffers", false);
                 };
-                seedDefaults(calls.callObject(clsUd, "standardUserDefaults"));
-                const char *suites[] = {"group.com.apple.weather", "com.apple.weather.internal"};
-                for (const char *suite : suites) {
-                    if (void *allocUd = calls.callObject(clsUd, "alloc")) {
-                        void *suiteName = Utf8ToGuestString(calls, suite);
-                        if (suiteName) {
-                            if (void *impInit = calls.lookup(allocUd, "initWithSuiteName:")) {
-                                SyncCurrentGuestX18();
-                                using InitSuiteFn = void *(*)(void *, void *, void *);
-                                void *grpUd = reinterpret_cast<InitSuiteFn>(impInit)(
-                                    allocUd, calls.selector("initWithSuiteName:"), suiteName);
-                                if (grpUd) {
-                                    seedDefaults(grpUd);
-                                    calls.callObject(grpUd, "release");
+                // Inside WidgetKit .appex early hooks (activeProbe != nullptr),
+                // NSUserDefaults setObject:forKey: can trap via CFPreferences.
+                if (!CurrentSession().isWidgetExtension.load(std::memory_order_acquire)) {
+                    seedDefaults(calls.callObject(clsUd, "standardUserDefaults"));
+                    const char *suites[] = {"group.com.apple.weather", "com.apple.weather.internal"};
+                    for (const char *suite : suites) {
+                        if (void *allocUd = calls.callObject(clsUd, "alloc")) {
+                            void *suiteName = Utf8ToGuestString(calls, suite);
+                            if (suiteName) {
+                                if (void *impInit = calls.lookup(allocUd, "initWithSuiteName:")) {
+                                    SyncCurrentGuestX18();
+                                    using InitSuiteFn = void *(*)(void *, void *, void *);
+                                    void *grpUd = reinterpret_cast<InitSuiteFn>(impInit)(
+                                        allocUd, calls.selector("initWithSuiteName:"), suiteName);
+                                    if (grpUd) {
+                                        seedDefaults(grpUd);
+                                        calls.callObject(grpUd, "release");
+                                    }
                                 }
                             }
                         }
