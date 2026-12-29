@@ -1939,8 +1939,8 @@ struct Index {
   }
 
   private displayTagLabel(tag: 'island' | 'notch' | 'home' | 'pad' | 'watch' | 'duo' | 'tvos' | 'homeview'): Resource | string {
-    if (tag === 'tvos') return 'Apple TV 4K';
-    if (tag === 'homeview') return 'Apple HomeView';
+    if (tag === 'tvos') return 'Apple TV 4K（实验性）';
+    if (tag === 'homeview') return 'Apple HomeView（实验性）';
     if (tag === 'duo') return '折叠双屏 · 灵动岛';
     if (tag === 'island') return $r('app.string.features_device_tag_island');
     if (tag === 'notch') return $r('app.string.features_device_tag_notch');
@@ -5237,7 +5237,7 @@ struct Index {
 
       Row({ space: 8 }) {
         ForEach(['tvos', 'homeview'] as VmOsType[], (kind: VmOsType) => {
-          Button(kind === 'tvos' ? 'Apple TV 4K' : 'HomeView')
+          Button(kind === 'tvos' ? 'Apple TV 4K（实验性）' : 'HomeView（实验性）')
             .layoutWeight(1)
             .height(38)
             .fontSize(13)
