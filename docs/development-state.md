@@ -1,3 +1,16 @@
+### 2026-12-29 核心超大文件模块化拆解（42,190 行 → 57 个职责单一子模块，`v1001698`）
+
+- **拆解范围与结构成果（零行为变更、双端 0 warnings）**：
+  1. **IOKit 仿真子系统（`d92fa633`）**：`runtime/src/darwin/iokit_sim.rs`（`9,898` 行）→ [runtime/src/darwin/iokit_sim/](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim/mod.rs) 12 个子模块（`mod`/`display`/`shared_event`/`registry`/`virtual_services`/`hid_runtime`/`swap`/`mig_codec`/`dispatch`/`dispatch_method`/`ffi`/`tests`，单文件 `268–1,418` 行）。
+  2. **Native C++ 平台层（`946bed20`）**：`native/platform/vpm_simulator.cpp`（`4,472` 行）+ `data_pager.cpp`（`2,216` 行）→ 7 个 `.cpp` + 2 个内部头文件（`vpm_simulator{_prewarm,_launch,_diag}.cpp`、`data_pager{_reclaim,_stats}.cpp`，单文件 `445–1,417` 行），同步更新 `hmruntime`/`android`/`tests/multiguest_kernel` 3 处 `CMakeLists.txt`。
+  3. **Darwin 核心与 VPM 进程管理（`bdb39817`）**：`runtime/src/darwin.rs`（`5,846` 行）→ [runtime/src/darwin/mod.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/mod.rs) 等 8 个子模块（`299–1,357` 行）；`runtime/src/darwin/vpm_proc.rs`（`5,242` 行）→ [runtime/src/darwin/vpm_proc/mod.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc/mod.rs) 等 5 个子模块（`959–1,219` 行）。
+  4. **Metal ObjC 桥接层（`801d6ee1`）**：`runtime/src/metal_objc.rs`（`7,317` 行）→ [runtime/src/metal_objc/mod.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc/mod.rs) 等 14 个子模块（`117–921` 行，15/15 单测通过）。
+  5. **MachHub 跨进程路由层（`93888f61`）**：`runtime/src/mach_hub.rs`（`7,199` 行）→ [runtime/src/mach_hub/mod.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/mod.rs) 等 11 个新子模块 + 3 个原有模块（`100–1,445` 行，19/19 单测通过）。
+- **真机验证（`MRT-AL10` / `v1001698` / `hmruntime payloadSha256: e8b1676666853453`）**：
+  - `aarch64-unknown-linux-ohos` Rust + BiSheng C++ 全量重编 0 errors / 0 warnings，签名安装生效。
+  - 真机冷启动实测 `BOOT_READY = 12.27s` / `13.17s`，`SpringBoard` `777–873ms`，`HmDataPager` 单次 fault 均值 **`518µs`**，46 进程正常拉起、零符号缺失与零结构回归。
+  - **额外收获**：`SimHubLockHeld` 首次精准捕获此前偶发的全局 `MachHub::inner` 死锁持锁点：`line=356`（[route.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/route.rs#L356)）、`comm=w33:notifyd`，已锁定在 `try_route_send_with_mode` 单函数内，下一步可直接根治。
+
 ### 2026-12-29 底层冷启动多轮基准优化，30s 内稳定冷启直达完整桌面（`v1001692` → `v1001697`）
 
 - **底层瓶颈与核心优化**：

@@ -6,9 +6,13 @@ use super::relay::{hub_sock_path, ipc_transport};
 use super::state::{HubState, MachHub, PortBinding, PortObject};
 use super::{GlobalPortId, SharedSemaphore};
 use crate::darwin::Process;
+#[cfg(all(unix, not(target_env = "ohos")))]
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+#[cfg(all(unix, not(target_env = "ohos")))]
+use std::sync::{Mutex, OnceLock};
+#[cfg(all(unix, not(target_env = "ohos")))]
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]

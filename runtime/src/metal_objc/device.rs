@@ -11,6 +11,8 @@ use metal2vulkan_runtime::{
     CommandQueue, Device, DeviceOptions, PrivateCount, ShaderCacheOptions,
 };
 use std::ffi::c_char;
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

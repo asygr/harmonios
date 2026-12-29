@@ -99,11 +99,13 @@ pub use pipeline::{
     hm_metal_objc_struct_type_release,
 };
 pub use render_encoder::*;
+#[cfg(target_os = "macos")]
+pub use texture::hm_metal_objc_probe_blit_128;
 pub use texture::{
     hm_metal_objc_buffer_new_texture, hm_metal_objc_device_new_bgra8_texture,
     hm_metal_objc_device_new_shaped_texture, hm_metal_objc_device_new_texture,
     hm_metal_objc_device_new_texture_ex, hm_metal_objc_device_new_texture_ex2,
-    hm_metal_objc_probe_blit_128, hm_metal_objc_texture_clone,
+    hm_metal_objc_texture_clone,
     hm_metal_objc_texture_copy_on_command_buffer,
     hm_metal_objc_texture_copy_to_buffer_on_command_buffer, hm_metal_objc_texture_device,
     hm_metal_objc_texture_get_bytes, hm_metal_objc_texture_info, hm_metal_objc_texture_new_view,
