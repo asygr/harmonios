@@ -197,9 +197,9 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "dasd",
         tier: 2,
         env_var: "HM_NATIVE_DASD",
-        // Real dasd deadlocks in BiomeStorage (com.apple.biome.access.user)
-        // before checking in com.apple.duetactivityscheduler, stalling chronod.
-        default_enabled: true,
+        // Keep native dasd (with on-demand biomed) so PosterBoard's boot-time
+        // wallpaper snapshot/activation tasks are scheduled by iOS natively.
+        default_enabled: false,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.duetactivityscheduler",
         mach_services: &[
@@ -213,7 +213,10 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "nanoregistry",
         tier: 2,
         env_var: "HM_NATIVE_NANOREGISTRY",
-        default_enabled: true,
+        // Keep native nanoregistryd/nanoregistrylaunchd on demand so dasd's
+        // +[NRPairedDeviceRegistry sharedInstance] does not deadlock before
+        // checking in com.apple.duetactivityscheduler.
+        default_enabled: false,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.nano.nanoregistry.paireddeviceregistry",
         mach_services: &[

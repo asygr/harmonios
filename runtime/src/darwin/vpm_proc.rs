@@ -3379,7 +3379,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         native_profile.push_str(";watch_nfc=off");
     }
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=9;native={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=11;native={}\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready),
@@ -3535,7 +3535,8 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.Maps.geocorrectiond",
         "com.apple.ap.adprivacyd",
         // Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
-        "com.apple.biomed",
+        // Keep `com.apple.biomed` on-demand so native `dasd` (BiomeStorage) can check in
+        // and schedule PosterBoard's boot-time wallpaper tasks.
         "com.apple.contextstored",
         "com.apple.coreduetd",
         "com.apple.suggestd",
@@ -4049,7 +4050,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     {
         let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
         let stamp_final = format!(
-            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=9;native={}\n",
+            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=11;native={}\n",
             targets_arr.len(),
             new_cache_len,
             u8::from(pkd_daemon_ready),

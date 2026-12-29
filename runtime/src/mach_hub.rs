@@ -3882,8 +3882,6 @@ impl MachHub {
             // `BOOTSTRAP_UNKNOWN_SERVICE` / `SimAbsentStorm` 200ms sleep
             // cascades during boot or touch.
             "com.apple.sleepd.sleepserver"
-            | "com.apple.biome.access.user"
-            | "com.apple.biome.access.system"
             | "com.apple.pearld"
             | "com.apple.PerfPowerTelemetryClientRegistrationService"
             | "com.apple.manageddeviced"
