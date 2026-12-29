@@ -507,16 +507,27 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("com.apple.WebKit.") != std::string::npos;
         if (isForegroundPriority || isWebKitHelper) {
             uint64_t rssMb = HmDataPager::CurrentVmRssMb();
-            const uint64_t emergencyRssThreshold =
-                g_prewarmHomeReady.load(std::memory_order_acquire) ? 3800ULL : 4150ULL;
-            if (rssMb > emergencyRssThreshold) {
+            uint64_t memAvailMb = HmDataPager::CurrentMemAvailMb();
+            const bool trueMemPressure =
+                (memAvailMb > 0 && memAvailMb <= 1536ULL) || rssMb >= 5200ULL;
+            if (trueMemPressure) {
+                uint64_t targetRssMb =
+                    g_prewarmHomeReady.load(std::memory_order_acquire) ? 2900ULL : 3300ULL;
+                if (memAvailMb > 0 && memAvailMb <= 1536ULL) {
+                    // On 8GB/12GB devices under real host memory pressure, ensure we
+                    // actually reclaim even if process VmRSS is below 2900/3300 MB.
+                    const uint64_t pressureTarget = rssMb > 512ULL ? (rssMb - 512ULL) : 0ULL;
+                    targetRssMb = std::min(targetRssMb, pressureTarget);
+                }
                 // Reclaim clean file-backed pages before killing live wallpaper/widget hosts.
-                (void)HmDataPager::ReclaimRssEmergency(
-                    g_prewarmHomeReady.load(std::memory_order_acquire) ? 2900ULL : 3300ULL);
+                (void)HmDataPager::ReclaimRssEmergency(targetRssMb);
                 rssMb = HmDataPager::CurrentVmRssMb();
+                memAvailMb = HmDataPager::CurrentMemAvailMb();
             }
-            const uint64_t availMb = rssMb > emergencyRssThreshold ? HmDataPager::CurrentMemAvailMb() : UINT64_MAX;
-            if (rssMb > emergencyRssThreshold) {
+            const bool stillUnderPressure =
+                (memAvailMb > 0 && memAvailMb <= 1536ULL) || rssMb >= 5200ULL;
+            const uint64_t availMb = stillUnderPressure ? memAvailMb : UINT64_MAX;
+            if (stillUnderPressure) {
                 uint64_t jetsamNowNs = 0;
                 hm_guest_clock(nullptr, 0, &jetsamNowNs);
                 constexpr uint64_t kBootProtectNs = 25ULL * 1000000000ULL;
@@ -591,10 +602,16 @@ void RunVirtualProcessThread(SpawnJob job)
                 if (!victims.empty()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     rssMb = HmDataPager::CurrentVmRssMb();
-                }
-                if (rssMb > emergencyRssThreshold) {
-                    (void)HmDataPager::ReclaimRssEmergency(
-                        g_prewarmHomeReady.load(std::memory_order_acquire) ? 2900ULL : 3300ULL);
+                    memAvailMb = HmDataPager::CurrentMemAvailMb();
+                    if ((memAvailMb > 0 && memAvailMb <= 1536ULL) || rssMb >= 5200ULL) {
+                        uint64_t targetRssMb =
+                            g_prewarmHomeReady.load(std::memory_order_acquire) ? 2900ULL : 3300ULL;
+                        if (memAvailMb > 0 && memAvailMb <= 1536ULL) {
+                            const uint64_t pressureTarget = rssMb > 512ULL ? (rssMb - 512ULL) : 0ULL;
+                            targetRssMb = std::min(targetRssMb, pressureTarget);
+                        }
+                        (void)HmDataPager::ReclaimRssEmergency(targetRssMb);
+                    }
                 }
             }
         }

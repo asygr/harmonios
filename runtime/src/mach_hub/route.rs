@@ -3,8 +3,9 @@
 #[cfg(unix)]
 use super::relay::ipc_transport;
 use super::state::{
-    is_launchd_check_in_routine, record_promoted_fg_service, MachHub, PortBinding, PortObject,
-    ReplyContext, ROLE_MOBILEACTIVATIOND, ROLE_SECURITYD,
+    is_launchd_check_in_routine, record_promoted_fg_service, set_hub_lock_stage, MachHub,
+    PortBinding, PortObject, ReplyContext, ROLE_CHECKED, ROLE_MOBILEACTIVATIOND, ROLE_POSTERBOARD,
+    ROLE_SECURITYD, ROLE_SPRINGBOARD, ROLE_SYSTEM_STATUS,
 };
 use super::{
     copyin_result_disposition, read_u32, read_u64, write_u32, write_u64, DeliveredMessage,
@@ -118,6 +119,7 @@ impl MachHub {
                 BoundOk,
                 Unbound,
             }
+            let mut hub_dead_log: Option<(u32, u64, String)> = None;
             let check = {
                 let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(b) = state.bindings.get(&(sender.pid, remote_port)) {
@@ -143,15 +145,9 @@ impl MachHub {
                                 let svc = state
                                     .port_lookup_names
                                     .get(&b.global_id)
-                                    .map(String::as_str)
-                                    .unwrap_or("?");
-                                crate::darwin::xpc::console_line(
-                                    sender,
-                                    format_args!(
-                                        "SimSendFail(hub-dead): pid={} id=0x{msg_id:x} remote=0x{remote_port:x} gid={} svc={svc}",
-                                        sender.pid, b.global_id.0
-                                    ),
-                                );
+                                    .cloned()
+                                    .unwrap_or_else(|| "?".to_string());
+                                hub_dead_log = Some((msg_id, b.global_id.0, svc));
                             }
                         }
                         if ok {
@@ -164,6 +160,15 @@ impl MachHub {
                     SimPortCheck::Unbound
                 }
             };
+            if let Some((msg_id, gid, svc)) = hub_dead_log {
+                crate::darwin::xpc::console_line(
+                    sender,
+                    format_args!(
+                        "SimSendFail(hub-dead): pid={} id=0x{msg_id:x} remote=0x{remote_port:x} gid={gid} svc={svc}",
+                        sender.pid
+                    ),
+                );
+            }
             // Release `self.inner` BEFORE calling into `iokit_sim` to preserve
             // strict lock ordering and prevent 3-thread RWLock AB-BA deadlocks.
             match check {
@@ -353,7 +358,12 @@ impl MachHub {
             None
         };
 
+        // Pre-fetch sender effective UID BEFORE acquiring `self.inner` so
+        // `vpm_proc::proc_table` is never acquired while holding `MachHub::inner`.
+        let sender_uid = crate::darwin::vpm_proc::effective_uid(sender);
+
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        set_hub_lock_stage(1);
         state
             .processes
             .entry(sender.pid)
@@ -407,6 +417,7 @@ impl MachHub {
                 remote_binding.global_id.0
             );
         }
+        set_hub_lock_stage(2);
         #[cfg(unix)]
         if let Some((target_pid, service_name)) =
             state.remote_services.get(&remote_binding.global_id).cloned()
@@ -534,16 +545,17 @@ impl MachHub {
                         // Spoof `launchd` (pid=1) in the audit trailer so privileged
                         // `libxpc` bootstrap pipes (`_xpc_pipe_routine_with_flags`)
                         // accept the reply instead of trapping with SIGTRAP.
+                        drop(state);
                         if Self::queue_parked_xpc_reply(
                             sender,
                             orig_local_port,
                             reply_buf[..len].to_vec(),
                             1,
                         ) {
-                            drop(state);
                             Self::dealloc_sender_ool(sender, &sender_deallocs);
                             return Some(0);
                         }
+                        return Some(MACH_SEND_INVALID_DEST);
                     }
                 }
             }
@@ -578,7 +590,9 @@ impl MachHub {
                 },
             );
         }
+        set_hub_lock_stage(3);
         let mut rollback_ports: Vec<(GlobalPortId, u32)> = Vec::new();
+        let mut deferred_iokit_removals: Vec<(u32, u32)> = Vec::new();
         let (rx_remote_port, rx_remote_disp) = if orig_local_port != 0 && local_disp != 0 {
             match self.translate_port_right_locked_tracked(
                 &mut state,
@@ -587,10 +601,27 @@ impl MachHub {
                 orig_local_port,
                 local_disp,
                 &mut rollback_ports,
+                &mut deferred_iokit_removals,
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
                     Self::rollback_translated_ports_locked(&mut state, receiver, &rollback_ports);
+                    drop(state);
+                    for (rpid, rport) in deferred_iokit_removals {
+                        crate::darwin::iokit_sim::remove_port(rpid, rport);
+                    }
+                    crate::darwin::xpc::console_line(
+                        sender,
+                        format_args!(
+                            "SimMachRightErr: pid={} -> pid={} port=0x{:x} disp={} ptype={:?} err=0x{:x}",
+                            sender.pid,
+                            dest_pid,
+                            orig_local_port,
+                            local_disp,
+                            sender.ports.port_type(orig_local_port),
+                            err
+                        ),
+                    );
                     return Some(err);
                 }
             }
@@ -614,6 +645,7 @@ impl MachHub {
         write_u32(&mut bytes, 12, dest_local_port);
 
         // 2. Translate complex descriptors (ports, pre-copied OOL buffers, OOL port arrays).
+        set_hub_lock_stage(4);
         let mut ool_segments = Vec::new();
         let mut first_translated_rx_port = 0u32;
         if complex {
@@ -632,6 +664,7 @@ impl MachHub {
                             p_name,
                             p_disp,
                             &mut rollback_ports,
+                            &mut deferred_iokit_removals,
                         ) {
                             Ok((new_name, new_disp)) => {
                                 if first_translated_rx_port == 0 && new_name != 0 {
@@ -645,6 +678,22 @@ impl MachHub {
                                     &mut state,
                                     receiver,
                                     &rollback_ports,
+                                );
+                                drop(state);
+                                for (rpid, rport) in deferred_iokit_removals {
+                                    crate::darwin::iokit_sim::remove_port(rpid, rport);
+                                }
+                                crate::darwin::xpc::console_line(
+                                    sender,
+                                    format_args!(
+                                        "SimMachRightErr: pid={} -> pid={} port=0x{:x} disp={} ptype={:?} err=0x{:x}",
+                                        sender.pid,
+                                        dest_pid,
+                                        p_name,
+                                        p_disp,
+                                        sender.ports.port_type(p_name),
+                                        err
+                                    ),
                                 );
                                 return Some(err);
                             }
@@ -661,6 +710,7 @@ impl MachHub {
                             p_name,
                             p_disp,
                             &mut rollback_ports,
+                            &mut deferred_iokit_removals,
                         ) {
                             Ok((new_name, new_disp)) => {
                                 write_u32(&mut bytes, offset + 12, new_name);
@@ -671,6 +721,22 @@ impl MachHub {
                                     &mut state,
                                     receiver,
                                     &rollback_ports,
+                                );
+                                drop(state);
+                                for (rpid, rport) in deferred_iokit_removals {
+                                    crate::darwin::iokit_sim::remove_port(rpid, rport);
+                                }
+                                crate::darwin::xpc::console_line(
+                                    sender,
+                                    format_args!(
+                                        "SimMachRightErr: pid={} -> pid={} port=0x{:x} disp={} ptype={:?} err=0x{:x}",
+                                        sender.pid,
+                                        dest_pid,
+                                        p_name,
+                                        p_disp,
+                                        sender.ports.port_type(p_name),
+                                        err
+                                    ),
                                 );
                                 return Some(err);
                             }
@@ -703,6 +769,7 @@ impl MachHub {
                                 p_name,
                                 p_disp,
                                 &mut rollback_ports,
+                                &mut deferred_iokit_removals,
                             ) {
                                 Ok((new_name, new_disp)) => {
                                     write_u32(&mut raw_ports, i * 4, new_name);
@@ -715,6 +782,22 @@ impl MachHub {
                                         &mut state,
                                         receiver,
                                         &rollback_ports,
+                                    );
+                                    drop(state);
+                                    for (rpid, rport) in deferred_iokit_removals {
+                                        crate::darwin::iokit_sim::remove_port(rpid, rport);
+                                    }
+                                    crate::darwin::xpc::console_line(
+                                        sender,
+                                        format_args!(
+                                            "SimMachRightErr: pid={} -> pid={} port=0x{:x} disp={} ptype={:?} err=0x{:x}",
+                                            sender.pid,
+                                            dest_pid,
+                                            p_name,
+                                            p_disp,
+                                            sender.ports.port_type(p_name),
+                                            err
+                                        ),
                                     );
                                     return Some(err);
                                 }
@@ -734,6 +817,10 @@ impl MachHub {
                             receiver,
                             &rollback_ports,
                         );
+                        drop(state);
+                        for (rpid, rport) in deferred_iokit_removals {
+                            crate::darwin::iokit_sim::remove_port(rpid, rport);
+                        }
                         return Some(MACH_SEND_INVALID_DATA);
                     }
                 }
@@ -741,6 +828,7 @@ impl MachHub {
         }
 
         // 3. Consume sender's send-once right if this was a one-shot reply.
+        set_hub_lock_stage(5);
         Self::consume_sender_send_once_locked(
             &mut state,
             sender,
@@ -751,27 +839,32 @@ impl MachHub {
 
         // 4. Deliver into receiver's VPM inbox and wake receiver's mach_msg +
         //    kevent(EVFILT_MACHPORT) workloop!
+        //    All external diagnostics, `vpm_proc`, `locationd`, `flight`, and
+        //    `xpc::console_line` calls are deferred until AFTER `drop(state)` so
+        //    `MachHub::inner` never nests with external subsystem locks.
         const LOG_VPM_IPC: bool = false;
         static ROUTE_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
-        if LOG_VPM_IPC && ROUTE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 60 {
-            let msg_id = read_u32(&bytes, 20);
-            let msg_bits = read_u32(&bytes, 0);
-            crate::darwin::xpc::console_line(
-                sender,
-                format_args!(
-                    "VPM route: pid={} -> pid={} id=0x{:x} bits=0x{:x} size={} dest=0x{:x} reply=0x{:x}",
-                    sender.pid,
-                    dest_pid,
-                    msg_id,
-                    msg_bits,
-                    bytes.len(),
-                    dest_local_port,
-                    rx_remote_port,
-                ),
-            );
-        }
-        let sender_role = Self::cached_process_role_locked(&mut state, sender.pid);
-        let dest_role = Self::cached_process_role_locked(&mut state, dest_pid);
+        let route_log_snapshot = if LOG_VPM_IPC && ROUTE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 60 {
+            Some((read_u32(&bytes, 20), read_u32(&bytes, 0), bytes.len()))
+        } else {
+            None
+        };
+        let cached_sender_role = if sender.pid <= 1 {
+            Some(0u8)
+        } else {
+            state.process_roles.get(&sender.pid).copied()
+        };
+        let cached_dest_role = if dest_pid <= 1 {
+            Some(0u8)
+        } else {
+            state.process_roles.get(&dest_pid).copied()
+        };
+        let sender_role = cached_sender_role.unwrap_or(0);
+        let dest_role = cached_dest_role.unwrap_or(0);
+        let need_cache_sender_role = cached_sender_role.is_none();
+        let need_cache_dest_role = cached_dest_role.is_none();
+        let mut hot_pair_log: Option<(u32, String, usize, Vec<u8>)> = None;
+        let mut ca_reply_err_log: Option<(u32, i32, usize)> = None;
         {
             let msg_id = read_u32(&bytes, 20);
             // Track launchd XPC lookup/checkin service names only on bootstrap lookup/checkin requests.
@@ -869,38 +962,15 @@ impl MachHub {
                 *cnt = cnt.saturating_add(1);
                 if *cnt == 300 {
                     state.hot_pair_logged = state.hot_pair_logged.saturating_add(1);
-                    let src_exe = crate::darwin::vpm_proc::executable_of(sender.pid);
-                    let dst_exe = crate::darwin::vpm_proc::executable_of(dest_pid);
                     let svc = state
                         .port_lookup_names
                         .get(&remote_binding.global_id)
                         .or_else(|| state.pending_lookups.get(&remote_binding.global_id))
-                        .map(String::as_str)
-                        .unwrap_or("?");
+                        .cloned()
+                        .unwrap_or_else(|| "?".to_string());
                     let end = bytes.len().min(192);
-                    let mut ascii = String::with_capacity(end.saturating_sub(24));
-                    for &b in bytes.get(24..end).unwrap_or(&[]) {
-                        ascii.push(if (0x20..=0x7e).contains(&b) {
-                            b as char
-                        } else {
-                            '.'
-                        });
-                    }
-                    crate::darwin::xpc::console_line(
-                        sender,
-                        format_args!(
-                            "SimMachHotPair: pid={}({}) -> pid={}({}) id=0x{:x} port=0x{:x} svc={} len={} ascii={}",
-                            sender.pid,
-                            src_exe.rsplit('/').next().unwrap_or(&src_exe),
-                            dest_pid,
-                            dst_exe.rsplit('/').next().unwrap_or(&dst_exe),
-                            msg_id,
-                            dest_local_port,
-                            svc,
-                            bytes.len(),
-                            ascii
-                        ),
-                    );
+                    let sample = bytes.get(24..end).unwrap_or(&[]).to_vec();
+                    hot_pair_log = Some((msg_id, svc, bytes.len(), sample));
                 }
             }
             if (msg_id == 0x7730_3074 || msg_id == 0x7749_4e74) && first_translated_rx_port != 0 {
@@ -914,16 +984,11 @@ impl MachHub {
             if (0x9d6c..=0x9dce).contains(&msg_id) && bytes.len() >= 36 {
                 let retcode = read_u32(&bytes, 32) as i32;
                 if retcode != 0 {
-                    crate::darwin::xpc::console_line(
-                        sender,
-                        format_args!(
-                            "SimCARenderReply err: pid={} -> pid={} id=0x{:x} ret={} len={}",
-                            sender.pid, dest_pid, msg_id, retcode, bytes.len()
-                        ),
-                    );
+                    ca_reply_err_log = Some((msg_id, retcode, bytes.len()));
                 }
             }
         }
+        let mut to_launchd_log: Option<(u64, u32, usize, String)> = None;
         if dest_pid == 1 && sender.pid > 1 {
             static TO_L_CNT: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
@@ -942,17 +1007,7 @@ impl MachHub {
                         String::from_utf8_lossy(&slice[..end]).into_owned()
                     })
                     .unwrap_or_else(|| "?".to_string());
-                crate::darwin::xpc::console_line(
-                    sender,
-                    format_args!(
-                        "SimToLaunchd pid={} n={} id=0x{:x} len={} svc={}",
-                        sender.pid,
-                        n,
-                        msg_id,
-                        bytes.len(),
-                        svc
-                    ),
-                );
+                to_launchd_log = Some((n, msg_id, bytes.len(), svc));
             }
         }
         // Generic absent-service storm controller (zero hardcoded service/process
@@ -1029,46 +1084,63 @@ impl MachHub {
             None
         };
         let obs_msg_id = read_u32(&bytes, 20);
-        if let Some(obs_routine) =
-            NotifyRoutine::from_raw(obs_msg_id).filter(|r| r.is_observed())
-        {
-            let obs_port = if obs_routine.is_reply() {
-                dest_local_port
-            } else {
-                read_u32(&bytes, 8)
-            };
-            let obs_gid = if obs_port != 0 {
-                state
-                    .bindings
-                    .get(&(dest_pid, obs_port))
-                    .map(|b| b.global_id.0)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            crate::services::locationd::observe_notifyd_ipc(
-                obs_routine,
-                obs_gid,
-                dest_pid,
-                dest_local_port,
-                &bytes,
-            );
-        }
-        let flight_svc = state
+        let deferred_notify_obs = NotifyRoutine::from_raw(obs_msg_id)
+            .filter(|r| r.is_observed())
+            .map(|obs_routine| {
+                let obs_port = if obs_routine.is_reply() {
+                    dest_local_port
+                } else {
+                    read_u32(&bytes, 8)
+                };
+                let obs_gid = if obs_port != 0 {
+                    state
+                        .bindings
+                        .get(&(dest_pid, obs_port))
+                        .map(|b| b.global_id.0)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let copy_len = bytes.len().min(512);
+                (obs_routine, obs_gid, bytes[..copy_len].to_vec())
+            });
+        // Copy service name into a fixed stack buffer so `flight::record_mach_send`
+        // runs outside `MachHub::inner` with zero heap allocation on the hot path.
+        let mut flight_svc_buf = [0u8; 64];
+        let mut flight_svc_len = 0usize;
+        if let Some(svc) = state
             .port_lookup_names
             .get(&remote_binding.global_id)
             .or_else(|| state.pending_lookups.get(&remote_binding.global_id))
-            .map(String::as_str);
+        {
+            let mut n = svc.len().min(flight_svc_buf.len());
+            while n > 0 && !svc.is_char_boundary(n) {
+                n -= 1;
+            }
+            flight_svc_buf[..n].copy_from_slice(&svc.as_bytes()[..n]);
+            flight_svc_len = n;
+        }
+        let flight_svc: Option<&str> = if flight_svc_len > 0 {
+            std::str::from_utf8(&flight_svc_buf[..flight_svc_len]).ok()
+        } else {
+            None
+        };
         let delivered = DeliveredMessage {
             dest_port: dest_local_port,
             bytes,
             ool_segments,
             auxiliary: auxiliary.to_vec(),
             sender_pid: sender.pid,
-            sender_uid: crate::darwin::vpm_proc::effective_uid(sender),
+            sender_uid,
             sender_tid: sender.thread_id as u32,
         };
+        set_hub_lock_stage(6);
         if !receiver.vpm_inbox.push(delivered) {
+            Self::rollback_translated_ports_locked(&mut state, receiver, &rollback_ports);
+            drop(state);
+            for (rpid, rport) in deferred_iokit_removals {
+                crate::darwin::iokit_sim::remove_port(rpid, rport);
+            }
             crate::darwin::flight::record_mach_send(
                 sender.pid,
                 crate::darwin::flight::current_tid(sender),
@@ -1080,8 +1152,28 @@ impl MachHub {
                 false,
                 0x1000_0004,
             );
-            Self::rollback_translated_ports_locked(&mut state, receiver, &rollback_ports);
             return Some(0x1000_0004); // MACH_SEND_TIMED_OUT (queue full)
+        }
+        set_hub_lock_stage(7);
+        receiver.workqueue.machport_message_arrived(&receiver.ports, dest_local_port);
+        set_hub_lock_stage(8);
+        receiver.workqueue.dispatch_manager_message_arrived();
+        set_hub_lock_stage(9);
+        receiver.xpc.notify();
+        drop(state);
+
+        // Flush all deferred cross-subsystem calls outside `MachHub::inner`.
+        for (rpid, rport) in deferred_iokit_removals {
+            crate::darwin::iokit_sim::remove_port(rpid, rport);
+        }
+        if let Some((obs_routine, obs_gid, obs_bytes)) = deferred_notify_obs {
+            crate::services::locationd::observe_notifyd_ipc(
+                obs_routine,
+                obs_gid,
+                dest_pid,
+                dest_local_port,
+                &obs_bytes,
+            );
         }
         crate::darwin::flight::record_mach_send(
             sender.pid,
@@ -1107,10 +1199,108 @@ impl MachHub {
                 u8::from(complex),
             );
         }
-        receiver.workqueue.machport_message_arrived(&receiver.ports, dest_local_port);
-        receiver.workqueue.dispatch_manager_message_arrived();
-        receiver.xpc.notify();
-        drop(state);
+        if need_cache_sender_role || need_cache_dest_role {
+            let resolve_role = |pid: u32| -> Option<(u32, u8)> {
+                let exe = crate::darwin::vpm_proc::executable_of(pid);
+                if exe.is_empty() || exe.ends_with("/xpcproxy") {
+                    return None;
+                }
+                let mut role = ROLE_CHECKED;
+                if exe.ends_with("/systemstatusd") {
+                    role |= ROLE_SYSTEM_STATUS;
+                } else if exe.ends_with("/SpringBoard")
+                    || exe.ends_with("/Carousel")
+                    || exe.ends_with("/PineBoard")
+                    || exe.ends_with("/BreadBoard")
+                {
+                    role |= ROLE_SPRINGBOARD;
+                } else if exe.ends_with("/PosterBoard") {
+                    role |= ROLE_POSTERBOARD;
+                } else if exe.ends_with("/securityd") {
+                    role |= ROLE_SECURITYD;
+                } else if exe.ends_with("/mobileactivationd") {
+                    role |= ROLE_MOBILEACTIVATIOND;
+                }
+                Some((pid, role))
+            };
+            let s_res = need_cache_sender_role.then(|| resolve_role(sender.pid)).flatten();
+            let d_res = (need_cache_dest_role && dest_pid != sender.pid)
+                .then(|| resolve_role(dest_pid))
+                .flatten();
+            if s_res.is_some() || d_res.is_some() {
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                for (pid, role) in s_res.into_iter().chain(d_res) {
+                    if (role & ROLE_SYSTEM_STATUS) != 0 {
+                        st.system_status_pid = pid;
+                    } else if (role & ROLE_SPRINGBOARD) != 0 {
+                        st.springboard_pid = pid;
+                    } else if (role & ROLE_POSTERBOARD) != 0 {
+                        st.posterboard_pid = pid;
+                    }
+                    st.process_roles.insert(pid, role);
+                }
+            }
+        }
+        if let Some((msg_id, msg_bits, total_len)) = route_log_snapshot {
+            crate::darwin::xpc::console_line(
+                sender,
+                format_args!(
+                    "VPM route: pid={} -> pid={} id=0x{:x} bits=0x{:x} size={} dest=0x{:x} reply=0x{:x}",
+                    sender.pid,
+                    dest_pid,
+                    msg_id,
+                    msg_bits,
+                    total_len,
+                    dest_local_port,
+                    rx_remote_port,
+                ),
+            );
+        }
+        if let Some((msg_id, svc, total_len, sample)) = hot_pair_log {
+            let src_exe = crate::darwin::vpm_proc::executable_of(sender.pid);
+            let dst_exe = crate::darwin::vpm_proc::executable_of(dest_pid);
+            let mut ascii = String::with_capacity(sample.len());
+            for b in sample {
+                ascii.push(if (0x20..=0x7e).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                });
+            }
+            crate::darwin::xpc::console_line(
+                sender,
+                format_args!(
+                    "SimMachHotPair: pid={}({}) -> pid={}({}) id=0x{:x} port=0x{:x} svc={} len={} ascii={}",
+                    sender.pid,
+                    src_exe.rsplit('/').next().unwrap_or(&src_exe),
+                    dest_pid,
+                    dst_exe.rsplit('/').next().unwrap_or(&dst_exe),
+                    msg_id,
+                    dest_local_port,
+                    svc,
+                    total_len,
+                    ascii
+                ),
+            );
+        }
+        if let Some((msg_id, retcode, total_len)) = ca_reply_err_log {
+            crate::darwin::xpc::console_line(
+                sender,
+                format_args!(
+                    "SimCARenderReply err: pid={} -> pid={} id=0x{:x} ret={} len={}",
+                    sender.pid, dest_pid, msg_id, retcode, total_len
+                ),
+            );
+        }
+        if let Some((n, msg_id, total_len, svc)) = to_launchd_log {
+            crate::darwin::xpc::console_line(
+                sender,
+                format_args!(
+                    "SimToLaunchd pid={} n={} id=0x{:x} len={} svc={}",
+                    sender.pid, n, msg_id, total_len, svc
+                ),
+            );
+        }
         if let Some((svc_name, cnt)) = absent_storm_log {
             let exe = crate::darwin::vpm_proc::executable_of(sender.pid);
             let short_exe = exe.rsplit('/').next().unwrap_or(&exe);

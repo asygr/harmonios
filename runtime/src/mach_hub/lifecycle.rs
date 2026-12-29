@@ -67,16 +67,34 @@ impl MachHub {
     /// Describe who owns or holds send/send-once rights to `(pid, local_port)` for
     /// non-intrusive Simulator IPC wait diagnostics.
     pub fn describe_port_target(&self, pid: u32, local_port: u32) -> String {
-        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(binding) = state.bindings.get(&(pid, local_port)) else {
-            return "local-only".into();
-        };
-        let gid = binding.global_id;
-        let Some(obj) = state.ports.get(&gid) else {
-            return format!("gid={} unmapped", gid.0);
+        let (gid, owner_pid, owner_port, holders, svc_opt, last_ctx) = {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(binding) = state.bindings.get(&(pid, local_port)) else {
+                return "local-only".into();
+            };
+            let gid = binding.global_id;
+            let Some(obj) = state.ports.get(&gid) else {
+                return format!("gid={} unmapped", gid.0);
+            };
+            let holders = obj.send_holders.clone();
+            let svc_opt = state
+                .port_lookup_names
+                .get(&gid)
+                .or_else(|| state.pending_lookups.get(&gid))
+                .cloned();
+            let last_ctx = state.last_reply_context.get(&(pid, local_port)).map(|&ctx| {
+                let svc = state
+                    .port_lookup_names
+                    .get(&ctx.dest_global_id)
+                    .or_else(|| state.pending_lookups.get(&ctx.dest_global_id))
+                    .cloned()
+                    .unwrap_or_else(|| "?".to_string());
+                (ctx.dest_pid, ctx.dest_local_port, ctx.msg_id, svc)
+            });
+            (gid, obj.owner_pid, obj.owner_port, holders, svc_opt, last_ctx)
         };
         let mut peers = Vec::new();
-        for &(hpid, hport) in &obj.send_holders {
+        for (hpid, hport) in holders {
             if hpid == pid {
                 peers.push(format!("self@0x{hport:x}"));
             } else {
@@ -84,34 +102,19 @@ impl MachHub {
                 peers.push(format!("peer={hpid}({exe})@0x{hport:x}"));
             }
         }
-        let mut svc_suffix = String::new();
-        if let Some(svc) = state
-            .port_lookup_names
-            .get(&gid)
-            .or_else(|| state.pending_lookups.get(&gid))
-        {
-            svc_suffix = format!(" svc={svc}");
-        }
-        let mut ctx_suffix = String::new();
-        if let Some(&ctx) = state.last_reply_context.get(&(pid, local_port)) {
-            let dst_exe = crate::darwin::vpm_proc::executable_of(ctx.dest_pid);
-            let short_dst = dst_exe.rsplit('/').next().unwrap_or(&dst_exe);
-            let svc = state
-                .port_lookup_names
-                .get(&ctx.dest_global_id)
-                .or_else(|| state.pending_lookups.get(&ctx.dest_global_id))
-                .map(String::as_str)
-                .unwrap_or("?");
-            ctx_suffix = format!(
-                " last=to={}({short_dst})@0x{:x}/svc={svc}/id=0x{:x}",
-                ctx.dest_pid, ctx.dest_local_port, ctx.msg_id
-            );
-        }
+        let svc_suffix = svc_opt.map(|s| format!(" svc={s}")).unwrap_or_default();
+        let ctx_suffix = last_ctx
+            .map(|(dest_pid, dest_local_port, msg_id, svc)| {
+                let dst_exe = crate::darwin::vpm_proc::executable_of(dest_pid);
+                let short_dst = dst_exe.rsplit('/').next().unwrap_or(&dst_exe);
+                format!(
+                    " last=to={dest_pid}({short_dst})@0x{dest_local_port:x}/svc={svc}/id=0x{msg_id:x}"
+                )
+            })
+            .unwrap_or_default();
         format!(
-            "gid={} owner={}@0x{:x} holders=[{}]{svc_suffix}{ctx_suffix}",
+            "gid={} owner={owner_pid}@0x{owner_port:x} holders=[{}]{svc_suffix}{ctx_suffix}",
             gid.0,
-            obj.owner_pid,
-            obj.owner_port,
             peers.join(",")
         )
     }
@@ -119,100 +122,115 @@ impl MachHub {
     /// Compact per-entry listing of messages queued in `launchd` (`pid=1`) with resolved
     /// service names so `hilog` never truncates them.
     pub fn debug_launchd_inbox_lines(&self, limit: usize) -> Vec<String> {
-        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(&proc_addr) = state.processes.get(&1) else {
-            return Vec::new();
-        };
-        if proc_addr == 0 {
-            return Vec::new();
-        }
-        let proc_ref = unsafe { &*(proc_addr as *const Process) };
-        let ordered = {
-            let inner = proc_ref.vpm_inbox.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut items: Vec<(u64, u32, u32, u32)> = inner
-                .buckets
-                .values()
-                .flat_map(|q| {
-                    q.iter().map(|(seq, m)| {
-                        let id = if m.bytes.len() >= 24 {
-                            read_u32(&m.bytes, 20)
-                        } else {
-                            0
-                        };
-                        (*seq, m.dest_port, m.sender_pid, id)
+        let rows = {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&proc_addr) = state.processes.get(&1) else {
+                return Vec::new();
+            };
+            if proc_addr == 0 {
+                return Vec::new();
+            }
+            let proc_ref = unsafe { &*(proc_addr as *const Process) };
+            let ordered = {
+                let inner = proc_ref.vpm_inbox.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut items: Vec<(u64, u32, u32, u32)> = inner
+                    .buckets
+                    .values()
+                    .flat_map(|q| {
+                        q.iter().map(|(seq, m)| {
+                            let id = if m.bytes.len() >= 24 {
+                                read_u32(&m.bytes, 20)
+                            } else {
+                                0
+                            };
+                            (*seq, m.dest_port, m.sender_pid, id)
+                        })
                     })
-                })
-                .collect();
-            items.sort_by_key(|(seq, _, _, _)| *seq);
-            items.truncate(limit);
-            items
+                    .collect();
+                items.sort_by_key(|(seq, _, _, _)| *seq);
+                items.truncate(limit);
+                items
+            };
+            let mut rows = Vec::with_capacity(ordered.len());
+            for (_, dest_port, sender_pid, id) in ordered {
+                let gid = state
+                    .bindings
+                    .get(&(1, dest_port))
+                    .map(|b| b.global_id)
+                    .unwrap_or(GlobalPortId(0));
+                let svc = state
+                    .port_lookup_names
+                    .get(&gid)
+                    .map(String::as_str)
+                    .or_else(|| {
+                        state
+                            .services
+                            .iter()
+                            .find(|(_, &g)| g == gid)
+                            .map(|(k, _)| k.as_str())
+                    })
+                    .unwrap_or("?")
+                    .to_string();
+                rows.push((dest_port, gid.0, svc, id, sender_pid));
+            }
+            rows
         };
-        let mut lines = Vec::new();
-        for (_, dest_port, sender_pid, id) in ordered {
-            let gid = state
-                .bindings
-                .get(&(1, dest_port))
-                .map(|b| b.global_id)
-                .unwrap_or(GlobalPortId(0));
-            let svc = state
-                .port_lookup_names
-                .get(&gid)
-                .map(String::as_str)
-                .or_else(|| {
-                    state
-                        .services
-                        .iter()
-                        .find(|(_, &g)| g == gid)
-                        .map(|(k, _)| k.as_str())
-                })
-                .unwrap_or("?");
-            let exe = crate::darwin::vpm_proc::executable_of(sender_pid);
-            let short_exe = exe.rsplit('/').next().unwrap_or(&exe);
-            lines.push(format!(
-                "port=0x{:x} gid={} svc={svc} id=0x{id:x} from={}({short_exe})",
-                dest_port, gid.0, sender_pid
-            ));
-        }
-        lines
+        rows.into_iter()
+            .map(|(dest_port, gid, svc, id, sender_pid)| {
+                let exe = crate::darwin::vpm_proc::executable_of(sender_pid);
+                let short_exe = exe.rsplit('/').next().unwrap_or(&exe);
+                format!(
+                    "port=0x{dest_port:x} gid={gid} svc={svc} id=0x{id:x} from={sender_pid}({short_exe})"
+                )
+            })
+            .collect()
     }
 
     /// Compact diagnostic snapshot of a peer process's VPM inbox and kevent state.
     pub fn debug_process_ipc_state(&self, target_pid: u32) -> (String, String) {
-        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(&proc_addr) = state.processes.get(&target_pid) else {
-            return (format!("pid={target_pid} not-registered"), String::new());
-        };
-        if proc_addr == 0 {
-            return (format!("pid={target_pid} detached-for-exec"), String::new());
-        }
-        let proc_ref = unsafe { &*(proc_addr as *const Process) };
-        let inbox = proc_ref.vpm_inbox.debug_summary();
-        let kq = proc_ref.workqueue.debug_summary(proc_ref);
-        let mut port_names = String::new();
-        if target_pid == 1 {
-            let mut seen = Vec::new();
-            for item in proc_ref.vpm_inbox.peek_ports_and_senders(8) {
-                if seen.contains(&item.0) {
-                    continue;
-                }
-                seen.push(item.0);
-                let gid = state
-                    .bindings
-                    .get(&(target_pid, item.0))
-                    .map(|b| b.global_id)
-                    .unwrap_or(GlobalPortId(0));
-                let svc = state
-                    .services
-                    .iter()
-                    .find(|(_, &g)| g == gid)
-                    .map(|(k, _)| k.as_str())
-                    .unwrap_or("?");
-                let exe = crate::darwin::vpm_proc::executable_of(item.1);
-                if !port_names.is_empty() {
-                    port_names.push(',');
-                }
-                port_names.push_str(&format!("0x{:x}=gid{}({svc},from={}={exe})", item.0, gid.0, item.1));
+        let (inbox, kq, raw_ports) = {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&proc_addr) = state.processes.get(&target_pid) else {
+                return (format!("pid={target_pid} not-registered"), String::new());
+            };
+            if proc_addr == 0 {
+                return (format!("pid={target_pid} detached-for-exec"), String::new());
             }
+            let proc_ref = unsafe { &*(proc_addr as *const Process) };
+            let inbox = proc_ref.vpm_inbox.debug_summary();
+            let kq = proc_ref.workqueue.debug_summary(proc_ref);
+            let mut raw_ports = Vec::new();
+            if target_pid == 1 {
+                let mut seen = Vec::new();
+                for item in proc_ref.vpm_inbox.peek_ports_and_senders(8) {
+                    if seen.contains(&item.0) {
+                        continue;
+                    }
+                    seen.push(item.0);
+                    let gid = state
+                        .bindings
+                        .get(&(target_pid, item.0))
+                        .map(|b| b.global_id)
+                        .unwrap_or(GlobalPortId(0));
+                    let svc = state
+                        .services
+                        .iter()
+                        .find(|(_, &g)| g == gid)
+                        .map(|(k, _)| k.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    raw_ports.push((item.0, gid.0, svc, item.1));
+                }
+            }
+            (inbox, kq, raw_ports)
+        };
+        let mut port_names = String::new();
+        for (port, gid, svc, sender_pid) in raw_ports {
+            let exe = crate::darwin::vpm_proc::executable_of(sender_pid);
+            if !port_names.is_empty() {
+                port_names.push(',');
+            }
+            port_names.push_str(&format!("0x{port:x}=gid{gid}({svc},from={sender_pid}={exe})"));
         }
         (
             format!("pid={target_pid} inbox=({inbox}) ports=[{port_names}]"),
@@ -302,6 +320,7 @@ impl MachHub {
         state: &mut HubState,
         global_id: GlobalPortId,
         receiver: &Process,
+        deferred_iokit_removals: Option<&mut Vec<(u32, u32)>>,
     ) -> Option<u32> {
         let existing_send = state.ports.get(&global_id).and_then(|obj| {
             obj.send_holders
@@ -334,7 +353,11 @@ impl MachHub {
             }
         }
         let new_recv = receiver.ports.allocate_receive()?;
-        crate::darwin::iokit_sim::remove_port(receiver.pid, new_recv);
+        if let Some(removals) = deferred_iokit_removals {
+            removals.push((receiver.pid, new_recv));
+        } else {
+            crate::darwin::iokit_sim::remove_port(receiver.pid, new_recv);
+        }
         state.bindings.insert(
             (receiver.pid, new_recv),
             PortBinding {
@@ -413,6 +436,7 @@ impl MachHub {
         let mut destroyed_ids: Vec<GlobalPortId> = Vec::new();
         let mut pd_notifications: Vec<(usize, u32, u32)> = Vec::new();
         let mut rescued_wakes: Vec<(usize, u32)> = Vec::new();
+        let mut deferred_iokit_removals: Vec<(u32, u32)> = Vec::new();
 
         for id in owned_ids {
             let rescue_target = state.ports.get(&id).and_then(|obj| {
@@ -441,9 +465,12 @@ impl MachHub {
                 if let Some(obj) = state.ports.get_mut(&id) {
                     obj.port_destroyed_notify = None;
                 }
-                if let Some(new_recv) =
-                    Self::allocate_or_upgrade_receive_locked(&mut state, id, notifier)
-                {
+                if let Some(new_recv) = Self::allocate_or_upgrade_receive_locked(
+                    &mut state,
+                    id,
+                    notifier,
+                    Some(&mut deferred_iokit_removals),
+                ) {
                     state.bindings.remove(&(pid, old_port));
                     if let Some(obj) = state.ports.get_mut(&id) {
                         obj.owner_pid = notifier_pid;
@@ -538,6 +565,7 @@ impl MachHub {
                 }
             }
         }
+        let mut pd_logs: Vec<(u32, u32)> = Vec::new();
         for (notifier_addr, notify_port, new_recv) in pd_notifications {
             static PORT_DESTROYED_LOG_COUNT: std::sync::atomic::AtomicU32 =
                 std::sync::atomic::AtomicU32::new(0);
@@ -545,12 +573,7 @@ impl MachHub {
                 let notifier = unsafe { &*(notifier_addr as *const Process) };
                 if notifier.pid == 1 && PORT_DESTROYED_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 32
                 {
-                    crate::darwin::xpc::console_line(
-                        notifier,
-                        format_args!(
-                            "SimPortDestroyed: dead_pid={pid} -> notifier=1 notify_port=0x{notify_port:x} recv_port=0x{new_recv:x}"
-                        ),
-                    );
+                    pd_logs.push((notify_port, new_recv));
                 }
             }
             Self::enqueue_port_destroyed_notification(notifier_addr, notify_port, new_recv);
@@ -625,6 +648,20 @@ impl MachHub {
             }
         }
         drop(state);
+        for (rpid, rport) in deferred_iokit_removals {
+            crate::darwin::iokit_sim::remove_port(rpid, rport);
+        }
+        for (notify_port, new_recv) in pd_logs {
+            crate::services::logd::record(
+                1,
+                crate::services::logd::LogLevel::Default,
+                "launchd",
+                "runtime",
+                &format!(
+                    "SimPortDestroyed: dead_pid={pid} -> notifier=1 notify_port=0x{notify_port:x} recv_port=0x{new_recv:x}"
+                ),
+            );
+        }
         for surf_id in released_surfaces {
             crate::iosurface::table().release_global(surf_id);
         }
@@ -857,9 +894,13 @@ impl MachHub {
                 if let Some(obj) = state.ports.get_mut(&gid) {
                     obj.port_destroyed_notify = None;
                 }
-                if let Some(new_recv) =
-                    Self::allocate_or_upgrade_receive_locked(&mut state, gid, notifier)
-                {
+                let mut deferred_iokit_removals: Vec<(u32, u32)> = Vec::new();
+                if let Some(new_recv) = Self::allocate_or_upgrade_receive_locked(
+                    &mut state,
+                    gid,
+                    notifier,
+                    Some(&mut deferred_iokit_removals),
+                ) {
                     if !keep_caller_send {
                         state.bindings.remove(&(pid, port));
                     }
@@ -902,6 +943,10 @@ impl MachHub {
                         notifier.workqueue.machport_message_arrived(&notifier.ports, new_recv);
                         notifier.workqueue.dispatch_manager_message_arrived();
                         notifier.xpc.notify();
+                    }
+                    drop(state);
+                    for (rpid, rport) in deferred_iokit_removals {
+                        crate::darwin::iokit_sim::remove_port(rpid, rport);
                     }
                     return true;
                 }

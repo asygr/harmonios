@@ -232,9 +232,11 @@ uint64_t HmDataPager::ReclaimRssEmergency(uint64_t targetVmRssMb) {
     const auto dtMs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count());
+    const uint64_t curAvail = CurrentMemAvailMb();
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-        "EmergencyReclaim: VmRSS=%{public}llu->%{public}lluMB procs=%{public}zu time=%{public}llums",
-        (unsigned long long)startRss, (unsigned long long)curRss, procsDone,
+        "EmergencyReclaim: VmRSS=%{public}llu->%{public}lluMB avail=%{public}lluMB procs=%{public}zu time=%{public}llums",
+        (unsigned long long)startRss, (unsigned long long)curRss,
+        (unsigned long long)curAvail, procsDone,
         (unsigned long long)dtMs);
     return curRss;
 }

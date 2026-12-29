@@ -133,6 +133,7 @@ impl MachHub {
         sender_port: u32,
         disposition: u32,
         rollback: &mut Vec<(GlobalPortId, u32)>,
+        deferred_iokit_removals: &mut Vec<(u32, u32)>,
     ) -> Result<(u32, u32), u32> {
         self.translate_port_right_locked_impl(
             state,
@@ -141,6 +142,7 @@ impl MachHub {
             sender_port,
             disposition,
             Some(rollback),
+            Some(deferred_iokit_removals),
         )
     }
 
@@ -152,9 +154,18 @@ impl MachHub {
         sender_port: u32,
         disposition: u32,
     ) -> Result<(u32, u32), u32> {
-        self.translate_port_right_locked_impl(state, sender, receiver, sender_port, disposition, None)
+        self.translate_port_right_locked_impl(
+            state,
+            sender,
+            receiver,
+            sender_port,
+            disposition,
+            None,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn translate_port_right_locked_impl(
         &self,
         state: &mut HubState,
@@ -163,6 +174,7 @@ impl MachHub {
         sender_port: u32,
         disposition: u32,
         mut created_rx: Option<&mut Vec<(GlobalPortId, u32)>>,
+        mut deferred_iokit_removals: Option<&mut Vec<(u32, u32)>>,
     ) -> Result<(u32, u32), u32> {
         // XNU `ipc_kmsg_copyin_port_descriptor`: `!MACH_PORT_VALID(name)`
         // (`MACH_PORT_NULL = 0` and `MACH_PORT_DEAD = 0xffff_ffff`) bypasses
@@ -223,8 +235,13 @@ impl MachHub {
                     return Ok((sender_port, MACH_MSG_TYPE_MOVE_RECEIVE));
                 }
                 let global_id = self.ensure_global_port_locked(state, sender, sender_port)?;
-                let new_recv = Self::allocate_or_upgrade_receive_locked(state, global_id, receiver)
-                    .ok_or(MACH_SEND_INVALID_DEST)?;
+                let new_recv = Self::allocate_or_upgrade_receive_locked(
+                    state,
+                    global_id,
+                    receiver,
+                    deferred_iokit_removals.as_deref_mut(),
+                )
+                .ok_or(MACH_SEND_INVALID_DEST)?;
                 // Transfer receive ownership to receiver. If sender still holds
                 // send refs to this port, keep its binding pointing to `global_id`
                 // so future sends route to the new owner!
@@ -287,7 +304,11 @@ impl MachHub {
                         .ports
                         .construct_send()
                         .ok_or(MACH_SEND_INVALID_DEST)?;
-                    crate::darwin::iokit_sim::remove_port(receiver.pid, new_send);
+                    if let Some(ref mut removals) = deferred_iokit_removals {
+                        removals.push((receiver.pid, new_send));
+                    } else {
+                        crate::darwin::iokit_sim::remove_port(receiver.pid, new_send);
+                    }
                     obj.send_holders.push((receiver.pid, new_send));
                     state.bindings.insert(
                         (receiver.pid, new_send),
@@ -326,7 +347,11 @@ impl MachHub {
                     .ports
                     .allocate_external_send_once()
                     .ok_or(MACH_SEND_INVALID_DEST)?;
-                crate::darwin::iokit_sim::remove_port(receiver.pid, new_so);
+                if let Some(ref mut removals) = deferred_iokit_removals {
+                    removals.push((receiver.pid, new_so));
+                } else {
+                    crate::darwin::iokit_sim::remove_port(receiver.pid, new_so);
+                }
                 if let Some(obj) = state.ports.get_mut(&global_id) {
                     obj.send_holders.push((receiver.pid, new_so));
                 }
@@ -368,20 +393,6 @@ impl MachHub {
             }
             _ => Err(MACH_SEND_INVALID_RIGHT),
         };
-        if let Err(err) = res {
-            crate::darwin::xpc::console_line(
-                sender,
-                format_args!(
-                    "SimMachRightErr: pid={} -> pid={} port=0x{:x} disp={} ptype={:?} err=0x{:x}",
-                    sender.pid,
-                    receiver.pid,
-                    sender_port,
-                    disposition,
-                    sender.ports.port_type(sender_port),
-                    err
-                ),
-            );
-        }
         res
     }
 

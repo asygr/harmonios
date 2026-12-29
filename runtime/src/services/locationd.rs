@@ -261,37 +261,30 @@ pub fn observe_notifyd_ipc(
             }
         }
     } else if routine.is_reply() && reply_global_id != 0 {
-        let (canon, boot_bit) = name_table()
-            .lock()
-            .ok()
-            .map(|mut tbl| {
-                (
-                    tbl.pending_regs.remove(&reply_global_id),
-                    tbl.pending_boot_regs.remove(&reply_global_id),
-                )
-            })
-            .unwrap_or((None, None));
         let name_id_off = if routine == NotifyRoutine::Post2Reply {
             36
         } else {
             44
         };
-        if let Some(name_id) = read_u64(bytes, name_id_off) {
+        let name_id = read_u64(bytes, name_id_off).unwrap_or(0);
+        let mut learned_orient_bit = 0u32;
+        if let Ok(mut tbl) = name_table().lock() {
+            let canon = tbl.pending_regs.remove(&reply_global_id);
+            let boot_bit = tbl.pending_boot_regs.remove(&reply_global_id);
             if name_id != 0 {
                 if let Some(bit) = boot_bit {
-                    if let Ok(mut tbl) = name_table().lock() {
-                        tbl.boot_name_ids.insert(name_id, bit);
-                    }
+                    tbl.boot_name_ids.insert(name_id, bit);
                 }
                 if let Some(canon) = canon {
                     if let Some((_, bit)) = match_orientation_name(canon) {
-                        ID_MASK.fetch_or(bit, Ordering::Release);
+                        learned_orient_bit = bit;
                     }
-                    if let Ok(mut tbl) = name_table().lock() {
-                        tbl.name_ids.insert(canon, name_id);
-                    }
+                    tbl.name_ids.insert(canon, name_id);
                 }
             }
+        }
+        if learned_orient_bit != 0 {
+            ID_MASK.fetch_or(learned_orient_bit, Ordering::Release);
         }
     }
 }

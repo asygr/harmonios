@@ -6,8 +6,7 @@ use super::relay::ipc_transport;
 use super::state::{
     hub_current_tid, hub_now_ms, is_launchd_check_in_routine, is_promoted_service_exe, HubState,
     MachHub, NativeServiceKind, PortBinding, PortObject, TrackedHubGuard, HUB_LOCK_HELD_SINCE_MS,
-    HUB_LOCK_HOLDER_LINE, HUB_LOCK_HOLDER_TID, ROLE_CHECKED, ROLE_MOBILEACTIVATIOND,
-    ROLE_POSTERBOARD, ROLE_SECURITYD, ROLE_SPRINGBOARD, ROLE_SYSTEM_STATUS,
+    HUB_LOCK_HOLDER_LINE, HUB_LOCK_HOLDER_TID,
 };
 use super::{read_u32, write_u32, DeliveredMessage, GlobalPortId, MACH_MSG_TYPE_MOVE_SEND_ONCE};
 use crate::darwin::Process;
@@ -306,36 +305,6 @@ impl MachHub {
     ) -> Option<u32> {
         let global_id = *state.services.get(name)?;
         Self::grant_global_send_locked(state, process, global_id)
-    }
-
-    pub(super) fn cached_process_role_locked(state: &mut HubState, pid: u32) -> u8 {
-        if pid <= 1 {
-            return 0;
-        }
-        if let Some(&role) = state.process_roles.get(&pid) {
-            return role;
-        }
-        let exe = crate::darwin::vpm_proc::executable_of(pid);
-        if exe.is_empty() || exe.ends_with("/xpcproxy") {
-            return 0;
-        }
-        let mut role = ROLE_CHECKED;
-        if exe.ends_with("/systemstatusd") {
-            role |= ROLE_SYSTEM_STATUS;
-            state.system_status_pid = pid;
-        } else if exe.ends_with("/SpringBoard") || exe.ends_with("/Carousel") || exe.ends_with("/PineBoard") || exe.ends_with("/BreadBoard") {
-            role |= ROLE_SPRINGBOARD;
-            state.springboard_pid = pid;
-        } else if exe.ends_with("/PosterBoard") {
-            role |= ROLE_POSTERBOARD;
-            state.posterboard_pid = pid;
-        } else if exe.ends_with("/securityd") {
-            role |= ROLE_SECURITYD;
-        } else if exe.ends_with("/mobileactivationd") {
-            role |= ROLE_MOBILEACTIVATIOND;
-        }
-        state.process_roles.insert(pid, role);
-        role
     }
 
     pub(super) fn extract_xpc_payload(bytes: &[u8], complex: bool) -> Option<&[u8]> {

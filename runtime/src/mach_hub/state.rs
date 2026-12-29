@@ -307,8 +307,15 @@ pub(super) struct ReplyContext {
 
 pub(super) static HUB_LOCK_HOLDER_LINE: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
+pub(super) static HUB_LOCK_STAGE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 pub(super) static HUB_LOCK_HOLDER_TID: AtomicU64 = AtomicU64::new(0);
 pub(super) static HUB_LOCK_HELD_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn set_hub_lock_stage(stage: u32) {
+    HUB_LOCK_STAGE.store(stage, Ordering::Relaxed);
+}
 
 #[inline]
 pub(super) fn hub_now_ms() -> u64 {
@@ -337,6 +344,7 @@ pub(super) struct TrackedHubGuard<'a, T> {
 impl<'a, T> TrackedHubGuard<'a, T> {
     #[inline]
     pub(super) fn into_inner(mut self) -> std::sync::MutexGuard<'a, T> {
+        HUB_LOCK_STAGE.store(0, Ordering::Relaxed);
         HUB_LOCK_HOLDER_LINE.store(0, Ordering::Release);
         HUB_LOCK_HOLDER_TID.store(0, Ordering::Release);
         HUB_LOCK_HELD_SINCE_MS.store(0, Ordering::Release);
@@ -363,6 +371,7 @@ impl<T> Drop for TrackedHubGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         if self.guard.is_some() {
+            HUB_LOCK_STAGE.store(0, Ordering::Relaxed);
             HUB_LOCK_HOLDER_LINE.store(0, Ordering::Release);
             HUB_LOCK_HOLDER_TID.store(0, Ordering::Release);
             HUB_LOCK_HELD_SINCE_MS.store(0, Ordering::Release);
@@ -381,6 +390,7 @@ impl<T> TrackedHubMutex<T> {
         let line = std::panic::Location::caller().line();
         match self.0.lock() {
             Ok(guard) => {
+                HUB_LOCK_STAGE.store(0, Ordering::Relaxed);
                 HUB_LOCK_HOLDER_TID.store(hub_current_tid(), Ordering::Relaxed);
                 HUB_LOCK_HELD_SINCE_MS.store(hub_now_ms(), Ordering::Relaxed);
                 HUB_LOCK_HOLDER_LINE.store(line, Ordering::Release);
@@ -388,6 +398,7 @@ impl<T> TrackedHubMutex<T> {
             }
             Err(poisoned) => {
                 let guard = poisoned.into_inner();
+                HUB_LOCK_STAGE.store(0, Ordering::Relaxed);
                 HUB_LOCK_HOLDER_TID.store(hub_current_tid(), Ordering::Relaxed);
                 HUB_LOCK_HELD_SINCE_MS.store(hub_now_ms(), Ordering::Relaxed);
                 HUB_LOCK_HOLDER_LINE.store(line, Ordering::Release);
@@ -395,6 +406,11 @@ impl<T> TrackedHubMutex<T> {
             }
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_mach_hub_lock_stage() -> u32 {
+    HUB_LOCK_STAGE.load(Ordering::Relaxed)
 }
 
 #[no_mangle]
@@ -407,12 +423,18 @@ pub extern "C" fn hm_mach_hub_lock_holder(
     if line == 0 {
         return 0;
     }
+    let stage = HUB_LOCK_STAGE.load(Ordering::Relaxed);
     let tid = HUB_LOCK_HOLDER_TID.load(Ordering::Relaxed);
     let since = HUB_LOCK_HELD_SINCE_MS.load(Ordering::Relaxed);
     let held = hub_now_ms().saturating_sub(since);
+    let encoded_line = if stage != 0 && line < 100_000 {
+        stage.saturating_mul(100_000).saturating_add(line)
+    } else {
+        line
+    };
     unsafe {
         if !out_line.is_null() {
-            *out_line = line;
+            *out_line = encoded_line;
         }
         if !out_tid.is_null() {
             *out_tid = tid;
