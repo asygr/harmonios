@@ -1,3 +1,20 @@
+### 2026-12-29 根治 `MachHub::inner` 启动死锁 + `EmergencyReclaim` 门控 + 第二批 9 个超大文件拆解（`v1001699`）
+
+- **核心修复（`ada43cf0`）**：
+  1. **消除 `w33:notifyd` 引发的全局 `MachHub::inner` 偶发死锁**：将 [route.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/route.rs)、[port_transfer.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/port_transfer.rs) 与 [lifecycle.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/lifecycle.rs) 持锁区内的全部外部锁/回调（`vpm_proc::effective_uid`/`executable_of`、`iokit_sim::remove_port`、`locationd::observe_notifyd_ipc`、`flight::record_mach_send`、`xpc::console_line`、`queue_parked_xpc_reply`）全部外移至 `drop(state)` 之后，合并 `locationd` 回复查表为单次加锁，并增加 `HUB_LOCK_STAGE` 阶段编码。
+  2. **消除启动期 5.45s `EmergencyReclaim` 风暴**：[vpm_simulator_launch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator_launch.cpp) 将 `EmergencyReclaim` 与 Jetsam 门槛由纯 `VmRSS >= 3800/4150MB` 改为真内存压力门控 `(memAvailMb > 0 && memAvailMb <= 1536) || rssMb >= 5200`（8GB/12GB 机型 `MemAvail <= 1536MB` 仍立即回收）。
+- **第二批代码拆解（合计再拆 `42,238` 行 → 69 个清晰子模块，全仓 0 warnings）**：
+  1. `runtime/src/darwin/{kevent,ipc,xpc}.rs`（`12,146` 行）→ 28 个子模块（`<= 828` 行，`a617740b`）。
+  2. `runtime/src/darwin/{pty,posix_extras}.rs`（`8,527` 行）→ 13 个子模块（`<= 901` 行，`0f1036e1`）。
+  3. `native/graphics/metal_objc_bridge.cpp` + `audio_kit.cpp`（`7,370` 行）→ 7 个 `.cpp` + 2 个内部头文件（`<= 1,132` 行，`d47fe977`），同步更新 `CMakeLists.txt`。
+  4. `tools/converter/src/toolkit/ios_system_prep.rs` + `ohos-installer/rust/src/engine.rs`（`14,195` 行）→ 19 个子模块（`<= 1,359` 行，`891ca916`）。
+  - 两轮累计已将全仓前 16 个最大巨无霸文件（**`84,428` 行**）拆解为 **126 个职责单一子模块**。
+- **真机连续 3 次冷启动验证（`MRT-AL10` / `v1001699` / `hmruntime payloadSha256: e302e4accaceb9ce`）**：
+  - **Run 1 (`33090`)**：`BOOT_READY = 14.34s`，`SpringBoard 977ms`，`EmergencyReclaim = 1×`，`SimHubLockHeld = 0`，50 进程，完整桌面 + 状态栏 + 小组件。
+  - **Run 2 (`34623`)**：`BOOT_READY = 11.85s`（新纪录，较基线 `23.16s` 提速 **-49%**），**`t = 22s` 截图即完整渲染全部图标、日历/天气小组件与 Dock**，`EmergencyReclaim = 1×`，`SimHubLockHeld = 0`，51 进程。
+  - **Run 3 (`37111`)**：`BOOT_READY = 12.06s`，`SpringBoard 702ms`，`HmDataPager` fault 均值 **`550µs`**，`EmergencyReclaim = 1×`，`SimHubLockHeld = 0`，49 进程。
+  - **结论**：**3/3 连续零死锁直达完整桌面**（`t <= 22s` 完整首屏），macOS 与 `aarch64-unknown-linux-ohos` 全目标零错误零 warning。
+
 ### 2026-12-29 核心超大文件模块化拆解（42,190 行 → 57 个职责单一子模块，`v1001698`）
 
 - **拆解范围与结构成果（零行为变更、双端 0 warnings）**：
