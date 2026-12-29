@@ -4,6 +4,16 @@ Use `harmonios performance` with a host build from `tools/build_host_tools.sh`.
 The command runs on Python 3.10 or later. The same implementation is available
 as `python3 tools/performance.py` for worktrees with an older host binary.
 
+For device recording and configuration, the host resolves HDC from an explicit
+`--hdc` argument (before the subcommand), `DEVECO_SDK_HOME`, `PATH`, then the
+legacy macOS DevEco Studio path. For example, on Linux:
+
+```sh
+harmonios performance --hdc /path/to/sdk/toolchains/hdc record --pid 12345 --output artifacts/perf-baseline
+```
+
+Offline `report` only reads existing captures and does not require HDC or DevEco.
+
 The offline report compares render timings and CPU callchains across captures.
 Use the instrumented runtime HSP with the original debug guest HAPs. The mode
 control is in the debug bundle's shared private files. The runtime reads it

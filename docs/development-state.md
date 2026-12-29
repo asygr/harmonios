@@ -186,6 +186,11 @@
 - The upstream converter renderer integration tests build the runtime with `--no-default-features`. The Duo swap paths referenced `ohos_swapchain` unconditionally, but that module only exists with `metal-renderer` on supported platforms, causing E0433 at the async and synchronous swap rotation calls.
 - Guard the two rotation calls with the same cfg as `ohos_swapchain`, leaving the active display check, fallback presentation and signal handling unchanged. Ubuntu host `cargo check`/build with no default features passed; both existing renderer integration tests passed, and default-feature runtime `cargo check` passed. A temporary target-directory symlink was used only in the local validation environment because the integration test computes a default archive path. No on-device rendering claim or phone reinstallation.
 
+### 2026-12-29 Linux HDC performance capture verification
+
+- On Ubuntu, the candidate discovered official HDC through PATH, queried a compatible HarmonyOS device and transferred a real CPU capture with 35,974 samples. Render markers were absent, so this does not establish a rendering optimization.
+- On current upstream `d0ba3f8`, all 11 discoverable Python tests pass (eight HDC regressions and three existing package tests), including fake-HDC configure/readback and offline HDC-independent reporting. No new device access or raw trace is included.
+
 ### 2026-12-28 冷启动大幅提速：`iPhone Duo`（`iPhone19,4` / `24C69`）全量 `FEAT_CSSC` AOT 重写 + 启动期去抖动（`BOOT_READY 17.67s`）
 
 - **根因定位**：

@@ -6,6 +6,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from html import escape
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -16,13 +17,36 @@ import tempfile
 import time
 import uuid
 
-HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
+LEGACY_HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 BUNDLE = 'fun.oboard.harmonios'
 CONTROL = 'data/storage/el2/base/files/harmonios-performance'
 MODES = ('off', 'baseline', 'skip-layer-layout', 'skip-layer-display')
 PHASES = ('prepare', 'walk', 'flush', 'carender')
 OBJC_MSGSEND = re.compile(r'objc_msgSend(?:\w*)\b')
 CALLCHAIN = re.compile(r'^\s+\d+:(0x[\da-f]+)\s*:\s*(.*?)@([^@]+):\d+$')
+
+
+def resolve_hdc(explicit=None):
+    """Locate HDC on the host; keep offline reports independent of an SDK."""
+    if explicit is not None:
+        if resolved := shutil.which(explicit):
+            return resolved
+        raise ValueError(f'HDC executable not found: {explicit}')
+
+    sdk = os.environ.get('DEVECO_SDK_HOME')
+    candidates = []
+    if sdk:
+        sdk = Path(sdk).expanduser()
+        # DevEco installations may expose the SDK root or the toolchains directory.
+        for directory in (sdk / 'default/openharmony/toolchains',
+                          sdk / 'openharmony/toolchains', sdk / 'toolchains', sdk):
+            candidates.extend(str(directory / name) for name in ('hdc', 'hdc.exe'))
+    candidates.extend(('hdc', LEGACY_HDC))
+    for candidate in candidates:
+        if resolved := shutil.which(candidate):
+            return resolved
+    raise ValueError('HDC not found. Set DEVECO_SDK_HOME, add hdc to PATH, '
+                     'or pass --hdc /path/to/hdc before the subcommand.')
 
 
 def device(args, *command, **kwargs):
@@ -365,7 +389,7 @@ def report(args):
 def main():
     parser = argparse.ArgumentParser(
         prog="harmonios performance" if sys.argv[0] == "-c" else None, description=__doc__)
-    parser.add_argument('--hdc', default=HDC)
+    parser.add_argument('--hdc', help='HDC executable (default: DevEco SDK, PATH, legacy macOS path)')
     parser.add_argument('--device')
     commands = parser.add_subparsers(required=True)
     modes = commands.add_parser('configure', help='Verify the profiling mode for the next cold launch')
@@ -392,6 +416,8 @@ def main():
     summary.set_defaults(run=report)
     args = parser.parse_args()
     try:
+        if args.run in (configure, record):
+            args.hdc = resolve_hdc(args.hdc)
         args.run(args)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         parser.exit(1, f'{exc}\n')
