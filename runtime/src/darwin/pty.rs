@@ -1795,7 +1795,7 @@ fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> 
                 cmd_simctl(&args[2..], st)
             } else {
                 st.last_status = 1;
-                (true, "usage: xcrun simctl <listapps|launch|terminate|status|location> ...\n".to_string())
+                (true, "usage: xcrun simctl <list|listapps|launch|terminate|spawn|openurl|get_app_container|status|location> ...\n".to_string())
             }
         }
         "kill" => {
@@ -2887,7 +2887,7 @@ fn cmd_open_app(cmd: &str, args: &[String], st: &mut ShellState) -> (bool, Strin
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
-            "-b" | "-a" => {
+            "-b" | "-a" | "--url" | "-u" => {
                 if i + 1 < args.len() {
                     target = Some(args[i + 1].as_str());
                     i += 2;
@@ -2905,9 +2905,17 @@ fn cmd_open_app(cmd: &str, args: &[String], st: &mut ShellState) -> (bool, Strin
         st.last_status = 1;
         return (
             true,
-            format!("usage: {cmd} [--list | -b <bundle-id> | -a <app-name> | <bundle-id|name>]\n"),
+            format!("usage: {cmd} [--list | -b <bundle-id> | -a <app-name> | --url <url> | <bundle-id|name|url>]\n"),
         );
     };
+    if target.contains("://") {
+        return if sim_open_app_bundle(target) {
+            (true, format!("opened url {target}\n"))
+        } else {
+            st.last_status = 1;
+            (true, format!("{cmd}: failed to queue url {target}\n"))
+        };
+    }
     let Some((bundle_id, display_name)) = resolve_app_bundle(target) else {
         st.last_status = 1;
         return (true, format!("{cmd}: app not found: {target}\n"));
@@ -2937,7 +2945,71 @@ fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String) {
     }
 
     match sub {
-        "list" | "listapps" => (true, format_installed_apps_list()),
+        "list" => {
+            if rest
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case("devices"))
+            {
+                let os_ver = super::sysctl::current_os_version();
+                let machine = super::sysctl::current_machine();
+                (
+                    true,
+                    format!("== Devices ==\n-- iOS {os_ver} --\n    iPhone ({machine}) (Booted)\n"),
+                )
+            } else {
+                (true, format_installed_apps_list())
+            }
+        }
+        "listapps" => (true, format_installed_apps_list()),
+        "openurl" => {
+            let tail = strip_booted(rest);
+            let Some(url) = tail.first().map(|s| s.as_str()) else {
+                st.last_status = 1;
+                return (
+                    true,
+                    "usage: simctl openurl [booted] <url>\n".to_string(),
+                );
+            };
+            if !url.contains("://") {
+                st.last_status = 1;
+                return (true, format!("simctl openurl: invalid url: {url}\n"));
+            }
+            if sim_open_app_bundle(url) {
+                (true, format!("opened url {url}\n"))
+            } else {
+                st.last_status = 1;
+                (true, format!("simctl openurl: failed to queue {url}\n"))
+            }
+        }
+        "get_app_container" => {
+            let tail = strip_booted(rest);
+            let Some(target) = tail.first().map(|s| s.as_str()) else {
+                st.last_status = 1;
+                return (
+                    true,
+                    "usage: simctl get_app_container [booted] <bundle-id> [app|data]\n".to_string(),
+                );
+            };
+            let kind = tail.get(1).map(|s| s.as_str()).unwrap_or("app");
+            let bundle_id = resolve_app_bundle(target)
+                .map(|(bid, _)| bid)
+                .unwrap_or_else(|| target.to_string());
+            let found = if kind.eq_ignore_ascii_case("data") {
+                find_app_data_container(&bundle_id)
+            } else {
+                find_app_bundle_container(&bundle_id)
+            };
+            match found {
+                Some(path) => (true, format!("{path}\n")),
+                None => {
+                    st.last_status = 1;
+                    (
+                        true,
+                        format!("simctl get_app_container: container not found for {bundle_id} ({kind})\n"),
+                    )
+                }
+            }
+        }
         "spawn" => {
             let tail = strip_booted(rest);
             let Some(path) = tail.first().map(|s| s.as_str()) else {
@@ -3072,10 +3144,55 @@ fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String) {
             st.last_status = 1;
             (
                 true,
-                "usage: simctl <listapps|launch|terminate|status|location> ...\n".to_string(),
+                "usage: simctl <list|listapps|launch|terminate|spawn|openurl|get_app_container|status|location> ...\n".to_string(),
             )
         }
     }
+}
+
+#[cfg(unix)]
+fn find_app_bundle_container(bundle_id: &str) -> Option<String> {
+    let root = super::vpm_proc::ios_root();
+    let apps = crate::ios_apps::scan_ios_root_apps(Path::new(&root), None);
+    let app = apps
+        .into_iter()
+        .find(|a| a.bundle_id.eq_ignore_ascii_case(bundle_id))?;
+    let rel = app
+        .app_path
+        .strip_prefix(&root)
+        .unwrap_or(&app.app_path);
+    let guest = rel.strip_prefix("/private").unwrap_or(rel);
+    Some(if guest.starts_with('/') {
+        guest.to_string()
+    } else {
+        format!("/{guest}")
+    })
+}
+
+#[cfg(unix)]
+fn find_app_data_container(bundle_id: &str) -> Option<String> {
+    let root = super::vpm_proc::ios_root();
+    let host_dir = format!("{root}/private/var/mobile/Containers/Data/Application");
+    let Ok(entries) = std::fs::read_dir(&host_dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let meta = path.join(".com.apple.mobile_container_manager.metadata.plist");
+        if let Ok(bytes) = std::fs::read(&meta) {
+            if bytes
+                .windows(bundle_id.len())
+                .any(|w| w.eq_ignore_ascii_case(bundle_id.as_bytes()))
+            {
+                let uuid = path.file_name()?.to_string_lossy();
+                return Some(format!("/var/mobile/Containers/Data/Application/{uuid}"));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(unix)]

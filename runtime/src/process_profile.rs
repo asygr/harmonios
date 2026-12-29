@@ -120,7 +120,8 @@ pub fn classify_process(
     is_control_center: bool,
 ) -> u32 {
     let mut f = PROF_NONE;
-    let has_app_bundle = exe.contains(".app/") && !exe.contains(".appex/");
+    let has_app_bundle =
+        exe.contains(".app/") && !exe.contains(".appex/") && !exe.contains(".framework/");
     let basename = exe.rsplit('/').next().unwrap_or(exe);
 
     if pid == 1 || basename == "launchd" {

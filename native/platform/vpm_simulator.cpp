@@ -1279,7 +1279,7 @@ struct PrewarmedFgSlot {
 };
 
 constexpr size_t kPrewarmPoolTarget = 2;
-constexpr size_t kPrewarmBootPoolTarget = 3;
+constexpr size_t kPrewarmBootPoolTarget = 5;
 constexpr size_t kPrewarmMaxClusters = 1024;
 
 std::mutex g_prewarmMutex;
@@ -2376,12 +2376,12 @@ void RunVirtualProcessThread(SpawnJob job)
                 isAssistiveTouch ||
                 isWallpaperOrWidget ||
                 (!g_prewarmHomeReady.load(std::memory_order_acquire) && (
+                    (job.guestExecutable.find("SpringBoard") != std::string::npos) ||
                     (job.guestExecutable.find("backboardd") != std::string::npos) ||
                     (job.guestExecutable.find("PosterBoard") != std::string::npos) ||
                     (job.guestExecutable.find("/chronod") != std::string::npos) ||
                     (job.guestExecutable.find("/lsd") != std::string::npos) ||
-                    (job.guestExecutable.find("runningboardd") != std::string::npos) ||
-                    (job.guestExecutable.find("/notifyd") != std::string::npos))));
+                    (job.guestExecutable.find("runningboardd") != std::string::npos))));
         const bool isPrewarmConsumer =
             isBootPrewarmConsumer || (
                 !isXpcProxy &&
@@ -2420,13 +2420,16 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("com.apple.WebKit.") != std::string::npos;
         if (isForegroundPriority || isWebKitHelper) {
             uint64_t rssMb = HmDataPager::CurrentVmRssMb();
-            if (rssMb > 3800) {
+            const uint64_t emergencyRssThreshold =
+                g_prewarmHomeReady.load(std::memory_order_acquire) ? 3800ULL : 4150ULL;
+            if (rssMb > emergencyRssThreshold) {
                 // Reclaim clean file-backed pages before killing live wallpaper/widget hosts.
-                (void)HmDataPager::ReclaimRssEmergency(2900);
+                (void)HmDataPager::ReclaimRssEmergency(
+                    g_prewarmHomeReady.load(std::memory_order_acquire) ? 2900ULL : 3300ULL);
                 rssMb = HmDataPager::CurrentVmRssMb();
             }
-            const uint64_t availMb = rssMb > 3800 ? HmDataPager::CurrentMemAvailMb() : UINT64_MAX;
-            if (rssMb > 3800) {
+            const uint64_t availMb = rssMb > emergencyRssThreshold ? HmDataPager::CurrentMemAvailMb() : UINT64_MAX;
+            if (rssMb > emergencyRssThreshold) {
                 uint64_t jetsamNowNs = 0;
                 hm_guest_clock(nullptr, 0, &jetsamNowNs);
                 constexpr uint64_t kBootProtectNs = 25ULL * 1000000000ULL;
@@ -2502,8 +2505,9 @@ void RunVirtualProcessThread(SpawnJob job)
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     rssMb = HmDataPager::CurrentVmRssMb();
                 }
-                if (rssMb > 3300) {
-                    (void)HmDataPager::ReclaimRssEmergency(2900);
+                if (rssMb > emergencyRssThreshold) {
+                    (void)HmDataPager::ReclaimRssEmergency(
+                        g_prewarmHomeReady.load(std::memory_order_acquire) ? 2900ULL : 3300ULL);
                 }
             }
         }
@@ -2818,13 +2822,17 @@ void RunVirtualProcessThread(SpawnJob job)
             }
         } else if (isWallpaperOrWidget) {
             (void)setpriority(PRIO_PROCESS, 0, 6);
-            pinCores(0, 4);
+            if (g_prewarmHomeReady.load(std::memory_order_acquire)) {
+                pinCores(0, 4);
+            }
         } else if (isAppex) {
             (void)setpriority(PRIO_PROCESS, 0, 14);
             pinCores(0, 4);
         } else {
             (void)setpriority(PRIO_PROCESS, 0, 5);
-            pinCores(0, 4);
+            if (g_prewarmHomeReady.load(std::memory_order_acquire)) {
+                pinCores(0, 4);
+            }
         }
         // Use configurable cluster size (default 128 pages = 2 MiB) for long-lived
         // processes to keep VMA count low, but use small 4-page (64 KiB) clusters
@@ -2855,9 +2863,7 @@ void RunVirtualProcessThread(SpawnJob job)
         const uint64_t cfgClusterPages =
             (usedPrewarmedSlot || isSpringBoard || isAssistiveTouch)
                 ? 8ULL
-                : (isTransientHelper
-                       ? 4ULL
-                       : (isBootCritical ? 16ULL : (isFastMemfdApp ? 32ULL : 64ULL)));
+                : (isTransientHelper ? 4ULL : 16ULL);
         if (usedPrewarmedSlot && prewarmedSlot.pager) {
             if (hm_cache_adopt_prewarmed_pager(owner->cache, std::move(prewarmedSlot.pager))) {
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",

@@ -1,3 +1,15 @@
+### 2026-12-29 底层冷启动多轮基准优化，30s 内稳定冷启直达完整桌面（`v1001692` → `v1001697`）
+
+- **底层瓶颈与核心优化**：
+  1. **消除 `xpcproxy -> setexec` / 进程退出 `500ms` 死等（[threads.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/threads.rs), [darwin.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin.rs)）**：`wait_dynamic()` 原先仅依赖 `500ms` 超时退出，导致每次 `exit()` 与 `xpcproxy -> setexec` 切换强制卡顿 500ms。新增 `notify_dynamic()` 并监听 `stopping: &AtomicBool`，在 `hm_process_stop_threads()` 立即唤醒，`xpcproxy` 交接耗时从 `520–539ms` 降至 **`36–94ms`**（最高提速 14×）。
+  2. **扩大并优化启动期预热池与核心调度（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：将 `SpringBoard` 加入 `isBootPrewarmConsumer`（移除 `/notifyd`），预热池 `kPrewarmBootPoolTarget` 增至 `5`（覆盖 `SpringBoard`/`runningboardd`/`backboardd`/`lsd`/`chronod` 全部 5 个首启核心进程）；启动期（`!g_prewarmHomeReady`）放开后台与壁纸/小组件进程的能效核绑定并在就绪后恢复；后台 daemon 预读簇从 `64/32` 页降至 `16` 页（256 KiB）减少启动期内存膨胀与换页。
+  3. **消除热路径 `SIGSEGV` 全局锁与 12,209 次冗余 hilog（[data_pager.h](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.h), [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp), [darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)）**：`Attach()` 缓存 `sparseMprotect_` 消除 `Fault()` 内全局 `gConfigMutex` 锁；放开 Level-0 共享干净 `packFd` 映射；`BgReclaim` 改用 O(1) `VmRSS` 并把启动静默期门槛调为 `MemAvail <= 1536MB || VmRSS >= 5600MB`；修复 `darwin_dispatch.cpp` 中 `sceneBlockingCandidates <= 5` 未自增 bug，消除 12,209 次同步 hilog IPC。
+  4. **修正 `identityservicesd` 进程分类与未编译 `.appex` 裁剪（[process_profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/process_profile.rs), [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)）**：排除 `.framework/` 内的 `.app` 避免 `identityservicesd` 被误判为 GUI 前台应用；`AppExtensions`/`AppRemovalServices` 裁剪要求命中 `allowed`（`boot_fast=12`），消除 13 次 `xpcproxy -> ENOENT` 空转；同时补齐 `pty.rs` `simctl` 常用子命令与 `TrackedHubMutex` + `SimHubLockHeld` 死锁持锁行号监控（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)）。
+- **真机基准验证（`MRT-AL10` / `v1001697` / `hmruntime payloadSha256: b96b05d518945cf9`）**：
+  - `SpringBoard` 拉起：`3,505ms` → **`970ms`**（-72%，复用 790 预热簇）；`backboardd` **`1,082ms`**；`lsd` **`1,440ms`**；`chronod` **`1,688ms`**。
+  - `BOOT_READY`：`23.16s` → **`13.43s`**（-42%）；`SpringBoard` 在 **`24.5s`** 前进入主 `CFRunLoop`；`t=30s` 截图确认完整桌面（全部图标 + 日历/天气小组件 + Dock + 搜索栏），`52` 进程、`14/15` 核心服务就绪（含 `mDNSResponder`），`HmDataPager` 单次 fault 均值从 `2,418µs` 降至 **`773µs`**，未触发 `SimHubLockHeld`。
+  - **已知待续项**：`t=16.8s–29.4s` 仍有 7 次 `EmergencyReclaim`（累计 `5.45s`，当时 `MemAvail > 2GB`），下一轮按 `MemAvail` 门控后有望进一步把完整桌面压至 ~20s；若偶发全局 `MachHub::inner` 死锁复现，可直接从 `SimHubLockHeld` 日志拿到精确持锁行号与线程。
+
 ### 2026-12-29 修复第三方 App / 捣蛋猪启动 `os_unfair_lock` 泄漏卡死，交还 iOS 进程调度（`v1001685` → `v1001688`）
 
 - **根因定位与修复**：

@@ -593,9 +593,127 @@ impl Drop for FileportEntry {
     }
 }
 
+static HUB_LOCK_HOLDER_LINE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HUB_LOCK_HOLDER_TID: AtomicU64 = AtomicU64::new(0);
+static HUB_LOCK_HELD_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn hub_now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[inline]
+fn hub_current_tid() -> u64 {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::syscall(libc::SYS_gettid) as u64
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+struct TrackedHubMutex<T>(Mutex<T>);
+
+struct TrackedHubGuard<'a, T> {
+    guard: Option<std::sync::MutexGuard<'a, T>>,
+}
+
+impl<'a, T> TrackedHubGuard<'a, T> {
+    #[inline]
+    fn into_inner(mut self) -> std::sync::MutexGuard<'a, T> {
+        HUB_LOCK_HOLDER_LINE.store(0, Ordering::Release);
+        HUB_LOCK_HOLDER_TID.store(0, Ordering::Release);
+        HUB_LOCK_HELD_SINCE_MS.store(0, Ordering::Release);
+        self.guard.take().expect("TrackedHubGuard taken twice")
+    }
+}
+
+impl<T> std::ops::Deref for TrackedHubGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl<T> std::ops::DerefMut for TrackedHubGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl<T> Drop for TrackedHubGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.guard.is_some() {
+            HUB_LOCK_HOLDER_LINE.store(0, Ordering::Release);
+            HUB_LOCK_HOLDER_TID.store(0, Ordering::Release);
+            HUB_LOCK_HELD_SINCE_MS.store(0, Ordering::Release);
+        }
+    }
+}
+
+impl<T> TrackedHubMutex<T> {
+    fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    #[track_caller]
+    #[inline]
+    fn lock(&self) -> Result<TrackedHubGuard<'_, T>, std::sync::PoisonError<TrackedHubGuard<'_, T>>> {
+        let line = std::panic::Location::caller().line();
+        match self.0.lock() {
+            Ok(guard) => {
+                HUB_LOCK_HOLDER_TID.store(hub_current_tid(), Ordering::Relaxed);
+                HUB_LOCK_HELD_SINCE_MS.store(hub_now_ms(), Ordering::Relaxed);
+                HUB_LOCK_HOLDER_LINE.store(line, Ordering::Release);
+                Ok(TrackedHubGuard { guard: Some(guard) })
+            }
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                HUB_LOCK_HOLDER_TID.store(hub_current_tid(), Ordering::Relaxed);
+                HUB_LOCK_HELD_SINCE_MS.store(hub_now_ms(), Ordering::Relaxed);
+                HUB_LOCK_HOLDER_LINE.store(line, Ordering::Release);
+                Ok(TrackedHubGuard { guard: Some(guard) })
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_mach_hub_lock_holder(
+    out_line: *mut u32,
+    out_tid: *mut u64,
+    out_held_ms: *mut u64,
+) -> i32 {
+    let line = HUB_LOCK_HOLDER_LINE.load(Ordering::Acquire);
+    if line == 0 {
+        return 0;
+    }
+    let tid = HUB_LOCK_HOLDER_TID.load(Ordering::Relaxed);
+    let since = HUB_LOCK_HELD_SINCE_MS.load(Ordering::Relaxed);
+    let held = hub_now_ms().saturating_sub(since);
+    unsafe {
+        if !out_line.is_null() {
+            *out_line = line;
+        }
+        if !out_tid.is_null() {
+            *out_tid = tid;
+        }
+        if !out_held_ms.is_null() {
+            *out_held_ms = held;
+        }
+    }
+    1
+}
+
 pub struct MachHub {
     next_port_id: AtomicU64,
-    inner: Mutex<HubState>,
+    inner: TrackedHubMutex<HubState>,
     service_ready: Condvar,
     native_logd: crate::services::NativeLogdEngine,
     native_notifyd: crate::services::NativeNotifydEngine,
@@ -1593,7 +1711,7 @@ impl MachHub {
     pub fn new() -> Self {
         Self {
             next_port_id: AtomicU64::new(1),
-            inner: Mutex::new(HubState::default()),
+            inner: TrackedHubMutex::new(HubState::default()),
             service_ready: Condvar::new(),
             native_logd: crate::services::NativeLogdEngine::new(),
             native_notifyd: crate::services::NativeNotifydEngine::new(),
@@ -3702,9 +3820,12 @@ impl MachHub {
                 }
                 let (guard, _) = self
                     .service_ready
-                    .wait_timeout(inner_state, remaining.min(Duration::from_millis(50)))
+                    .wait_timeout(inner_state.into_inner(), remaining.min(Duration::from_millis(50)))
                     .unwrap_or_else(|e| e.into_inner());
-                inner_state = guard;
+                HUB_LOCK_HOLDER_TID.store(hub_current_tid(), Ordering::Relaxed);
+                HUB_LOCK_HELD_SINCE_MS.store(hub_now_ms(), Ordering::Relaxed);
+                HUB_LOCK_HOLDER_LINE.store(line!(), Ordering::Release);
+                inner_state = TrackedHubGuard { guard: Some(guard) };
             }
         }
     }

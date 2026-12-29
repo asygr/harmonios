@@ -39,6 +39,8 @@
 #define MADV_PAGEOUT 21
 #endif
 
+extern "C" int hm_mach_hub_lock_holder(uint32_t *out_line, uint64_t *out_tid, uint64_t *out_held_ms);
+
 namespace {
 constexpr uint64_t PAGE = 0x4000;
 constexpr size_t kStagingPoolSlots = 16;
@@ -642,6 +644,28 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
         BackingModeStr(cfg.backingMode),
         ReclaimModeStr(cfg.reclaimMode),
         static_cast<unsigned long long>((cfg.clusterPages * PAGE) >> 10));
+    {
+        uint32_t holdLine = 0;
+        uint64_t holdTid = 0;
+        uint64_t heldMs = 0;
+        if (hm_mach_hub_lock_holder(&holdLine, &holdTid, &heldMs) && heldMs >= 250) {
+            char comm[64] = {};
+            char path[64] = {};
+            std::snprintf(path, sizeof(path), "/proc/self/task/%llu/comm",
+                static_cast<unsigned long long>(holdTid));
+            if (FILE *fp = std::fopen(path, "r")) {
+                if (std::fgets(comm, sizeof(comm), fp)) {
+                    size_t n = std::strlen(comm);
+                    while (n > 0 && (comm[n - 1] == '\n' || comm[n - 1] == '\r')) comm[--n] = '\0';
+                }
+                std::fclose(fp);
+            }
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSim",
+                "SimHubLockHeld#%{public}d line=%{public}u tid=%{public}llu comm=%{public}s heldMs=%{public}llu",
+                round, holdLine, static_cast<unsigned long long>(holdTid),
+                comm[0] ? comm : "?", static_cast<unsigned long long>(heldMs));
+        }
+    }
     if (round == 1 || round == 2 || round == 4) {
         LogSelfVmaBreakdown(round == 1 ? "round1" : (round == 2 ? "round2" : "round4"));
     }
@@ -1130,9 +1154,14 @@ void HmDataPager::StartReclaimThread() {
             prevMajFlt = ruInit.ru_majflt;
         }
         // Let boot finish (including SpringBoard post-launch asset init) without
-        // contending on mmap_lock / zRAM swap, unless RSS reaches the emergency threshold.
-        for (int i = 0; i < 225 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
-            if (i >= 15 && (i % 5) == 0 && HmDataPager::CurrentVmRssMb() >= kReclaimEmergencyRssMb) break;
+        // contending on mmap_lock / zRAM swap, unless host memory is genuinely tight
+        // (MemAvailable <= 1536 MB or VmRSS >= 5600 MB).
+        for (int i = 0; i < 150 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
+            if (i >= 15 && (i % 5) == 0) {
+                const uint64_t bootRss = HmDataPager::CurrentVmRssMb();
+                const uint64_t bootAvail = HmDataPager::CurrentMemAvailMb();
+                if ((bootAvail > 0 && bootAvail <= 1536) || bootRss >= 5600) break;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
         while (!gReclaimStop.load(std::memory_order_acquire)) {
@@ -1297,15 +1326,15 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
         const uint64_t rounds = gBgReclaimRounds.fetch_add(1, std::memory_order_relaxed) + 1;
         gBgReclaimLastMs.store(dtMs, std::memory_order_relaxed);
         if (rounds <= 5 || (rounds % 100) == 0) {
-            const uint64_t endPss = ParseProcKb("/proc/self/smaps_rollup", "Pss:") / 1024;
+            const uint64_t endRss = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
             const uint64_t endAvail = ParseProcKb("/proc/meminfo", "MemAvailable:") / 1024;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-                "BgReclaim#%{public}llu procs=%{public}zu advised=%{public}zuMB time=%{public}llums p=%{public}d majFlt/s=%{public}llu PSS=%{public}llu->%{public}lluMB MemAvail=%{public}llu->%{public}lluMB",
+                "BgReclaim#%{public}llu procs=%{public}zu advised=%{public}zuMB time=%{public}llums p=%{public}d majFlt/s=%{public}llu RSS=%{public}llu->%{public}lluMB MemAvail=%{public}llu->%{public}lluMB",
                 static_cast<unsigned long long>(rounds), procsDone, reclaimedBytes >> 20,
                 static_cast<unsigned long long>(dtMs), pressure,
                 static_cast<unsigned long long>(majFltPerSec),
-                static_cast<unsigned long long>(effectivePssMb),
-                static_cast<unsigned long long>(endPss),
+                static_cast<unsigned long long>(vmRssMb),
+                static_cast<unsigned long long>(endRss),
                 static_cast<unsigned long long>(memAvailMb),
                 static_cast<unsigned long long>(endAvail));
         }
@@ -1497,6 +1526,7 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
 
     const HmPagerGlobalConfig cfg = GetGlobalConfig();
     clusterPages_ = clusterPagesOverride_ ? clusterPagesOverride_ : cfg.clusterPages;
+    sparseMprotect_ = cfg.sparseMprotect;
 
     std::string dirCopy;
     {
@@ -1784,7 +1814,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
 
     // Level 0: Direct file-backed MAP_PRIVATE | MAP_FIXED mapping for clean clusters.
     bool mappedSharedClean = false;
-    if (!anyRebased && !m.sparseMemfdMapped && packFd >= 0 && !verifyCrc) {
+    if (!anyRebased && packFd >= 0 && !verifyCrc) {
         const off_t packOff = static_cast<off_t>(m.dataOffset + clusterStart * PAGE);
         void *mappedAddr = mmap(clusterAddr, static_cast<size_t>(clusterBytes),
             targetPerm, MAP_PRIVATE | MAP_FIXED, packFd, packOff);
@@ -1925,8 +1955,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                 }
             }
             if (prepOk) {
-                const bool useSparseMprot = backingSparse_ && !backingIsTempFile_ &&
-                    GetGlobalConfig().sparseMprotect;
+                const bool useSparseMprot = backingSparse_ && !backingIsTempFile_ && sparseMprotect_;
                 if (useSparseMprot && !m.sparseMemfdMapped) {
                     bool anyLoaded = false;
                     for (uint8_t st : m.loaded) {

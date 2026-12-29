@@ -3,7 +3,7 @@ use super::abi::{IdentityPort, KernReturn};
 use super::{Process, TrapFrame};
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -410,11 +410,20 @@ impl Objects {
         published
     }
 
-    pub(crate) fn wait_dynamic(&self, timeout_ms: u32) {
+    pub(crate) fn notify_dynamic(&self) {
+        let (lock, cv) = &self.dynamic_wait;
+        let mut gen = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *gen = gen.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    pub(crate) fn wait_dynamic(&self, stopping: &AtomicBool, timeout_ms: u32) {
         let has_queued = || {
-            self.ports
-                .iter()
-                .any(|slot| slot.load(Ordering::Acquire) & Self::QUEUED != 0)
+            stopping.load(Ordering::Acquire)
+                || self
+                    .ports
+                    .iter()
+                    .any(|slot| slot.load(Ordering::Acquire) & Self::QUEUED != 0)
         };
         if has_queued() {
             return;
@@ -699,7 +708,9 @@ pub unsafe extern "C" fn hm_process_wait_dynamic_thread(
     timeout_ms: u32,
 ) {
     if let Some(process) = process.as_ref() {
-        process.thread_objects.wait_dynamic(timeout_ms);
+        process
+            .thread_objects
+            .wait_dynamic(&process.stopping, timeout_ms);
     }
 }
 

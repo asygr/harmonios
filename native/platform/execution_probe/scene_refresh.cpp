@@ -34,7 +34,25 @@ void SpringBoardOpenAppTimerCallback(void *, void *)
             : nullptr;
         bool lsOk = false;
         bool uiOk = false;
-        if (nsBid) {
+        const bool isUrl = bundleId.find("://") != std::string::npos;
+        if (nsBid && isUrl) {
+            void *urlCls = calls.getClass("NSURL");
+            void *nsUrl = urlCls ? calls.callObjects(urlCls, "URLWithString:", nsBid) : nullptr;
+            if (nsUrl) {
+                void *lsCls = calls.getClass("LSApplicationWorkspace");
+                void *ws = lsCls ? calls.callObjects(lsCls, "defaultWorkspace") : nullptr;
+                if (ws) {
+                    using OpenUrlCfgFn = void (*)(void *, void *, void *, void *, void *);
+                    void *sel = calls.selector("openURL:configuration:completionHandler:");
+                    void *imp = calls.lookup(ws, "openURL:configuration:completionHandler:");
+                    if (sel && imp) {
+                        SyncCurrentGuestX18();
+                        reinterpret_cast<OpenUrlCfgFn>(imp)(ws, sel, nsUrl, nullptr, nullptr);
+                        lsOk = true;
+                    }
+                }
+            }
+        } else if (nsBid) {
             using OpenByIdFn = uint8_t (*)(void *, void *, void *);
             void *lsCls = calls.getClass("LSApplicationWorkspace");
             void *ws = lsCls ? calls.callObjects(lsCls, "defaultWorkspace") : nullptr;
@@ -61,8 +79,8 @@ void SpringBoardOpenAppTimerCallback(void *, void *)
             }
         }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-            "SpringBoard openApp bundleId=%{public}s lsOk=%{public}d uiOk=%{public}d",
-            bundleId.c_str(), lsOk ? 1 : 0, uiOk ? 1 : 0);
+            "SpringBoard openApp target=%{public}s url=%{public}d lsOk=%{public}d uiOk=%{public}d",
+            bundleId.c_str(), isUrl ? 1 : 0, lsOk ? 1 : 0, uiOk ? 1 : 0);
     } else {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
             "SpringBoard openApp faulted bundleId=%{public}s", bundleId.c_str());

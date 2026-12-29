@@ -3379,7 +3379,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         native_profile.push_str(";watch_nfc=off");
     }
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=11;native={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=12;native={}\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready),
@@ -4026,12 +4026,10 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                                     .and_then(plist::Value::as_string)
                             });
                         match exec {
-                            Some(p) if p.starts_with('/') => {
-                                allowed.contains(p) || p.starts_with("/Applications/")
-                            }
+                            Some(p) if p.starts_with('/') => allowed.contains(p),
                             Some(rel) if !rel.is_empty() => {
                                 let joined = format!("{}/{}", key.trim_end_matches('/'), rel);
-                                allowed.contains(&joined) || key.starts_with("/Applications/")
+                                allowed.contains(&joined)
                             }
                             _ => false,
                         }
@@ -4050,7 +4048,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     {
         let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
         let stamp_final = format!(
-            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=11;native={}\n",
+            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=12;native={}\n",
             targets_arr.len(),
             new_cache_len,
             u8::from(pkd_daemon_ready),

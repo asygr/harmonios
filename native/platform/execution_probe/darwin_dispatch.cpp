@@ -185,7 +185,8 @@ bool SceneIdleStackMatches(const State &state)
         return false;
     };
     if (inRunLoopIdle(state.regs[30])) return true;
-    if (sceneBlockingCandidates <= 5) {
+    const bool logCandidate = (++sceneBlockingCandidates <= 5);
+    if (logCandidate) {
         const auto address = hm_pac_strip_instruction(state.regs[30]);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "RunLoop stack candidate lr=cache+0x%{public}llx",
@@ -198,7 +199,7 @@ bool SceneIdleStackMatches(const State &state)
         if (!fp || (fp & 15) ||
             hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(record), sizeof(record))) break;
         const auto caller = hm_pac_strip_instruction(record[1]) & pointerMask;
-        if (sceneBlockingCandidates <= 5) {
+        if (logCandidate) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "RunLoop stack candidate frame=%{public}zu cache+0x%{public}llx", i,
                 caller >= guestBegin + 4 ? (unsigned long long)(caller - guestBegin - 4) : 0ULL);

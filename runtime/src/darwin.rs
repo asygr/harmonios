@@ -4292,6 +4292,8 @@ pub unsafe extern "C" fn hm_process_stop_threads(process: *const Process) {
         process.xpc.notify();
         process.semaphores.notify_all();
         process.ordinary_kqueue.notify();
+        process.thread_objects.notify_dynamic();
+        process.workqueue.wake_all_workers();
     }
 }
 

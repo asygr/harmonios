@@ -194,6 +194,7 @@ private:
     int backingFd_ = -1;
     bool backingIsTempFile_ = false;
     bool backingSparse_ = false;
+    bool sparseMprotect_ = true;
     uint64_t backingSize_ = 0;
     std::string backingPath_;
 
