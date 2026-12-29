@@ -331,15 +331,6 @@ pub unsafe extern "C" fn hm_set_shared_fd_dir(dir: *const c_char) {
 
 #[cfg(unix)]
 pub fn create_shared_fd(size: u64) -> Option<i32> {
-    #[cfg(not(target_os = "macos"))]
-    use std::ffi::CString;
-    #[cfg(not(target_os = "macos"))]
-    extern "C" {
-        fn open(path: *const c_char, oflag: i32, ...) -> i32;
-        fn unlink(path: *const c_char) -> i32;
-        fn ftruncate(fd: i32, length: i64) -> i32;
-        fn close(fd: i32) -> i32;
-    }
     if size == 0 || size > (1u64 << 32) {
         return None;
     }
@@ -347,6 +338,8 @@ pub fn create_shared_fd(size: u64) -> Option<i32> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         extern "C" {
+            fn ftruncate(fd: i32, length: i64) -> i32;
+            fn close(fd: i32) -> i32;
             fn syscall(num: i64, ...) -> i64;
         }
         // __NR_memfd_create = 279 on aarch64 Linux / HarmonyOS HongMeng kernel

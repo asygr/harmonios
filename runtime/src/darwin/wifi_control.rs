@@ -56,6 +56,7 @@ const CHAN_FLAG_ACTIVE: u32 = 0x0080;
 const CHAN_FLAG_80MHZ: u32 = 0x0400;
 
 pub const SEC_UNKNOWN: u8 = 0;
+#[cfg(test)]
 pub const SEC_OPEN: u8 = 1;
 pub const SEC_WEP: u8 = 2;
 pub const SEC_WPA2_PSK: u8 = 3;

@@ -404,6 +404,7 @@ impl ContainerManagerService {
         None
     }
 
+    #[cfg(test)]
     fn extract_identifier<'a>(root: crate::xpc::Value<'a>) -> &'a [u8] {
         Self::extract_identifier_depth(root, 0)
     }

@@ -1,3 +1,13 @@
+### 2026-12-29 合并 `origin/main` + 零编译警告清理 + 修复 `FacadeKind::Heap` Metal 注册崩溃（`v1001680` → `v1001681`）
+
+- **根因定位与修复**：
+  1. **合并与零警告清理（`be158882`）**：将工作区其余 25 个追踪改动与 `origin/main` 合并，删除 `wifi_control.rs` / `mach_hub.rs` / `metal_objc.rs` / `iosurface.rs` / `pty.rs` / `posix.rs` / `net_http.rs` / `lzraven.rs` 中全部未使用 `dead_code` 与变量，并同步 `darwin::proc_info` 单元测试期望（macOS 侧 `harmonios-runtime` 与 `harmonios-converter` 均实现 0 warnings）。
+  2. **修复 `sigjmp during metal register` 启动卡死（[ca_renderer_state.h](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_state.h)）**：`v1001680` 真机冷启出现 `BOOT_TIMEOUT > 60s`，根因是 `ca_renderer_state.h` 残留 `FacadeKind::Heap`（`kFacadeCount = 15`）而 `metal_objc_bridge.cpp` 中 `kFacadeNames` 仅填了 14 项，导致第 15 项为 `nullptr` 在 `SpringBoard`（pid=25）与 `backboardd`（pid=35）注册 Metal 时触发 `sigjmp`。移除冗余 `Heap` 枚举值恢复 `kFacadeCount = 14`。
+- **真机验证（`MRT-AL10` / `v1001681` / `hmruntime payloadSha256: 2ca1202696615381`）**：
+  - 冷启 `BOOT_READY = 16s`（`elapsedMs=18992`），`SpringBoard`（pid=25）与 `backboardd`（pid=35）均 `Registered shared Vulkan MTLDevice ok=1`，零 `sigjmp`、零 `SIGABRT`。
+  - 全部 6 个原生网络/安全守护进程（`trustd` pid=36、`mDNSResponder` pid=39、`trustdFileHelper` pid=44、`nehelper` pid=45、`nsurlsessiond` pid=51、`securityd` pid=62）与 `PosterBoard`/`Spotlight`/`WidgetRenderer_Default` 正常运行，全局 `Installed Network kits (dns=1 url=0)`。
+  - 主屏正常显示桌面图标、状态栏、Dock 及天气/日历小组件；左右滑动实测 **`62.3 FPS`**（`dtUs p50 = 11.1 ms`）。
+
 ### 2026-12-29 全局切回原生 Apple `CFNetwork` + `mDNSResponder`/`trustd`/`nsurlsessiond` + 真实 BSD Socket 并修复 `aks.rs` 标签长度 panic（`v1001678` → `v1001679`）
 
 - **根因定位与修复**：
