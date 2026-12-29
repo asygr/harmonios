@@ -191,16 +191,25 @@ def objc_kind(name):
 
 
 def analyze(folder, args, info):
-    frames, windows = markers(folder / 'hilog.txt')
+    native_only = args.native_only
     with (folder / 'dump.txt').open() as dump:
         header = dump.read(8192)
     if 'use_clockid 1' not in header or not re.search(r'\bclockid 1\b', header):
         raise ValueError('Capture must use hiperf --clockid monotonic')
+    all_samples = list(samples(folder / 'dump.txt'))
+    if not all_samples:
+        raise ValueError('Capture has no CPU samples')
+    marker_path = folder / 'hilog.txt'
+    if native_only:
+        frames, windows = {}, {}
+    else:
+        frames, windows = markers(marker_path) if marker_path.is_file() else ({}, {})
+        if not windows:
+            raise ValueError('Capture has no HarmoniosPerf phase markers; use --native-only '
+                             'for an uncorrelated CPU callchain report, or record with '
+                             'an instrumented runtime for render-phase timings')
     starts = {key: [row[0] for row in rows] for key, rows in windows.items()}
     cache = cache_lookup(info)
-    all_samples = list(samples(folder / 'dump.txt'))
-    if not all_samples or not windows:
-        raise ValueError('Capture has no samples or no HarmoniosPerf phase markers')
     start = min(row['time'] for row in all_samples)
     end = max(row['time'] for row in all_samples)
     cache_bases = {key[:2]: row['cache_base'] for key, row in frames.items()}
@@ -219,7 +228,10 @@ def analyze(folder, args, info):
         sweep = sample['time']
         index = bisect_right(starts.get(thread, ()), sweep) - 1
         window = windows[thread][index] if index >= 0 else None
-        phase = window[2] if window and sweep < window[1] else 'outside phases'
+        if native_only:
+            phase = 'native-only'
+        else:
+            phase = window[2] if window and sweep < window[1] else 'outside phases'
         chain = []
         raw = sample['chain']
         if 0 < sample.get('ip', 0) < 1 << 56 and (not raw or raw[0][0] != sample['ip']):
@@ -261,7 +273,8 @@ def analyze(folder, args, info):
                               ('?', 'unwound stack ended'))
                 callers[group][(kind, symbol, *caller)] += 1
         stacks[group][tuple(f'{lib} · {name}' for lib, name in names)] += 1
-    return {'label': str(folder.name), 'all_samples': len(all_samples),
+    return {'label': str(folder.name), 'mode': 'native-only' if native_only else 'phase-correlated',
+            'all_samples': len(all_samples),
             'matched_samples': sum(count['samples'] for (_, phase), count in groups.items() if phase in PHASES),
             'symbolized_addresses': len(symbols), 'guest_addresses': len(addresses),
             'frames': list(in_capture.values()),
@@ -318,8 +331,9 @@ def html_report(runs):
         def median(key, divisor=1):
             values = [frame[key] for frame in completed if key in frame]
             return f'{statistics.median(values) / divisor:.2f}' if values else '—'
-        overview.append([escape(run['label']), len(completed),
-                         f'{run["matched_samples"]} / {run["all_samples"]}',
+        native_only = run['mode'] == 'native-only'
+        overview.append([escape(run['label']), run['mode'], '—' if native_only else len(completed),
+                         f'— / {run["all_samples"]}' if native_only else f'{run["matched_samples"]} / {run["all_samples"]}',
                          *[median(phase + '_ns', 1e6) for phase in PHASES],
                          duration(statistics.median(total)) if total else '—',
                          median('layoutIfNeeded_count'), median('layoutIfNeeded_total_ns', 1e6),
@@ -332,12 +346,18 @@ def html_report(runs):
                  frame['layoutIfNeeded_count'], duration(frame['layoutIfNeeded_total_ns']),
                  frame['displayIfNeeded_count'], duration(frame['displayIfNeeded_total_ns']),
                  frame['objc_msgSend_samples']] for frame in sorted(frames, key=lambda row: (row['pid'], row['frame_id']))]
-        sections.append(f'<section><h2>{escape(run["label"])}</h2>'
-                        f'<p>Named {run["symbolized_addresses"]} of {run["guest_addresses"]} sampled guest addresses.</p>' +
-                        ('' if run['matched_samples'] else '<p>No sample overlapped the instrumented phases.</p>') +
-                        '<details><summary>Frame measurements</summary>' +
-                        table(['Frame', 'TID', 'Mode', *PHASES, 'Layout calls', 'Layout ms', 'Display calls',
-                               'Display ms', 'objc_msgSend samples'], rows) + '</details><h3>Stages and stacks</h3>' +
+        if native_only:
+            details = ('<p><strong>Native-only capture.</strong> GPU/render-phase timings and '
+                       'guest-address attribution were not measured. The following CPU '
+                       'callchains have no phase attribution.</p><h3>Native stacks</h3>')
+        else:
+            details = (f'<p>Named {run["symbolized_addresses"]} of {run["guest_addresses"]} sampled guest addresses.</p>' +
+                       ('' if run['matched_samples'] else '<p>No sample overlapped the instrumented phases.</p>') +
+                       '<details><summary>Frame measurements</summary>' +
+                       table(['Frame', 'TID', 'Mode', *PHASES, 'Layout calls', 'Layout ms', 'Display calls',
+                              'Display ms', 'objc_msgSend samples'], rows) +
+                       '</details><h3>Stages and stacks</h3>')
+        sections.append(f'<section><h2>{escape(run["label"])}</h2>' + details +
                         ''.join(group_report(group) for group in run['groups']) + '</section>')
     max_ms = max((float(row[-1]) for row in phase_rows), default=1) or 1
     timing_chart = [row + [f'<meter min="0" max="{max_ms}" value="{row[-1]}">{row[-1]} ms</meter>']
@@ -367,8 +387,9 @@ pre {background: #f1f5f9; padding: 1rem}
 <section><h2>Capture comparison</h2>
 <p>Timing columns are medians of attempts whose four measured phases overlap the capture window. The combined column sums those phases before taking the median. These timings exclude the gaps between phases and do not measure presentation success.
 Matched samples have an explicit phase on the same PID and TID. Samples outside those windows include input, UIKit updates, other render stages and threads without markers.
+Native-only rows show dashes for unmeasured render-phase metrics; their raw CPU samples cannot establish render timings or an FPS improvement.
 Guest image shares use the innermost captured guest frame as the attribution point. Symbol lookup requires the corresponding Apple cache. The HTML lists up to 40 callchains per group. <a href="report.json">JSON data</a> contains all groups and complete callchains.</p>
-''' + table(['Capture', 'Measured attempts', 'Matched / total', *PHASES, 'Combined ms', 'Layout calls', 'Layout ms',
+''' + table(['Capture', 'Report mode', 'Measured attempts', 'Matched / total', *PHASES, 'Combined ms', 'Layout calls', 'Layout ms',
              'Display calls', 'Display ms'], overview) +
             '<details open><summary>Median phase durations</summary>' +
             table(['Capture', 'Phase', 'Milliseconds', 'Common time scale'], timing_chart) +
@@ -376,6 +397,8 @@ Guest image shares use the innermost captured guest frame as the attribution poi
 
 
 def report(args):
+    if args.native_only and (args.cache_info or args.dyld_cache or args.symbol_index):
+        raise ValueError('--native-only cannot be combined with guest cache symbolization options')
     info = json.loads(args.cache_info.read_text()) if args.cache_info else None
     if args.dyld_cache and info is None:
         raise ValueError('--dyld-cache requires --cache-info with the corresponding cache image table')
@@ -409,6 +432,8 @@ def main():
     capture.set_defaults(run=record)
     summary = commands.add_parser('report', help='Create offline HTML and JSON reports from recorded captures')
     summary.add_argument('capture', type=Path, nargs='+')
+    summary.add_argument('--native-only', action='store_true',
+                         help='Report raw CPU callchains without render-phase or guest-address attribution')
     summary.add_argument('--cache-info', type=Path)
     summary.add_argument('--dyld-cache', type=Path)
     summary.add_argument('--symbol-index', type=Path)

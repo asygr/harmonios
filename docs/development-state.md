@@ -186,6 +186,11 @@
 - The upstream converter renderer integration tests build the runtime with `--no-default-features`. The Duo swap paths referenced `ohos_swapchain` unconditionally, but that module only exists with `metal-renderer` on supported platforms, causing E0433 at the async and synchronous swap rotation calls.
 - Guard the two rotation calls with the same cfg as `ohos_swapchain`, leaving the active display check, fallback presentation and signal handling unchanged. Ubuntu host `cargo check`/build with no default features passed; both existing renderer integration tests passed, and default-feature runtime `cargo check` passed. A temporary target-directory symlink was used only in the local validation environment because the integration test computes a default archive path. No on-device rendering claim or phone reinstallation.
 
+### 2026-12-29 Native-only offline performance report validation
+
+- Add explicit `report --native-only` for captured CPU callchains while retaining strict default phase requirements. The reports label render/guest attribution as unmeasured and reject incompatible cache-symbolization options.
+- On current upstream `d0ba3f8`, all 11 discoverable Python tests pass. Two offline real-capture replays preserved 35,974 and 50,317 CPU samples, with no attributed frames or guest addresses. The default mode still rejects missing render markers with an actionable suggestion. No new device access or raw capture is included.
+
 ### 2026-12-29 Linux HDC performance capture verification
 
 - On Ubuntu, the candidate discovered official HDC through PATH, queried a compatible HarmonyOS device and transferred a real CPU capture with 35,974 samples. Render markers were absent, so this does not establish a rendering optimization.

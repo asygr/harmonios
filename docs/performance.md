@@ -15,6 +15,21 @@ harmonios performance --hdc /path/to/sdk/toolchains/hdc record --pid 12345 --out
 Offline `report` only reads existing captures and does not require HDC or DevEco.
 
 The offline report compares render timings and CPU callchains across captures.
+For a stock release or other capture without `HarmoniosPerf` markers, opt in
+to an **uncorrelated native-only report** instead:
+
+```sh
+harmonios performance report artifacts/perf-baseline --native-only \
+  --output artifacts/perf-native-report
+```
+
+This mode retains CPU callchains grouped by PID/TID and labels render-phase
+metrics as unmeasured; it ignores marker logs even if present. Guest cache
+symbolization options cannot be combined with it. It does not infer FPS,
+GPU timing or a render bottleneck from CPU samples. The default report still
+requires instrumented phases, and both modes require actual CPU samples
+recorded with the monotonic clock.
+
 Use the instrumented runtime HSP with the original debug guest HAPs. The mode
 control is in the debug bundle's shared private files. The runtime reads it
 once per host process, so each mode needs a cold host start.
