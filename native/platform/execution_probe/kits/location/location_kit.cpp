@@ -716,8 +716,13 @@ void HookGenerateWeatherToken(void *self, void *sel, void *url, void *completion
 {
     GuestX18Guard guard;
     auto &st = gLocState.current();
+    std::string urlStr;
+    if (url) {
+        urlStr = GuestStringToUtf8(st.calls, st.calls.callObject(url, "absoluteString"));
+    }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-        "WeatherDaemon: generateTokenWithUrl:%{public}p completion:%{public}p", url, completion);
+        "WeatherDaemon: generateTokenWithUrl:%{public}s completion:%{public}p",
+        urlStr.empty() ? "(nil)" : urlStr.c_str(), completion);
     if (st.origGenerateToken) {
         using Fn = void (*)(void *, void *, void *, void *);
         reinterpret_cast<Fn>(st.origGenerateToken)(self, sel, url, completion);
@@ -859,10 +864,20 @@ bool InstallLocationKit(GuestSceneCalls &calls)
             "WeatherDaemon: swizzled WeatherDataServiceProxy orig=%{public}p avail=%{public}p",
             st.origPerformRequests, st.origFetchAvail);
     }
-    if (void *clsJwt = calls.getClass("_TtC13WeatherDaemon26WDSJWTAuthenticatorService")) {
+    if (void *clsJwt = calls.getClass("WeatherDaemon.WDSJWTAuthenticatorServiceListener")) {
         st.origGenerateToken = SwizzleInstanceMethod(
             calls, clsJwt, "generateTokenWithUrl:completion:",
             reinterpret_cast<void *>(HookGenerateWeatherToken));
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+            "WeatherDaemon: swizzled WDSJWTAuthenticatorServiceListener orig=%{public}p",
+            st.origGenerateToken);
+    } else if (void *clsJwt2 = calls.getClass("_TtC13WeatherDaemon35WDSJWTAuthenticatorServiceListener")) {
+        st.origGenerateToken = SwizzleInstanceMethod(
+            calls, clsJwt2, "generateTokenWithUrl:completion:",
+            reinterpret_cast<void *>(HookGenerateWeatherToken));
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+            "WeatherDaemon: swizzled _TtC13WeatherDaemon35WDSJWTAuthenticatorServiceListener orig=%{public}p",
+            st.origGenerateToken);
     }
 
     if (void *clsNWPath = calls.getClass("NWPath")) {

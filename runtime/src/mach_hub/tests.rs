@@ -1443,3 +1443,17 @@ fn parked_service_interrupts_async_nsxpc_and_replies_to_mig() {
     assert_eq!(read_u32(&mig_reply.bytes, 20), 1334);
     assert_eq!(read_u32(&mig_reply.bytes, 32), 5);
 }
+
+#[test]
+fn promoted_service_matches_xpcproxy_arg_token() {
+    use std::ffi::CString;
+
+    super::state::record_promoted_fg_service("com.apple.xpc.amsaccountsd");
+    let matched = CString::new("com.apple.amsaccountsd").unwrap();
+    let unrelated = CString::new("com.apple.unrelatedd").unwrap();
+    let xpcproxy = CString::new("/usr/libexec/xpcproxy").unwrap();
+    unsafe {
+        assert!(hm_vpm_is_service_promoted(matched.as_ptr(), xpcproxy.as_ptr()));
+        assert!(!hm_vpm_is_service_promoted(unrelated.as_ptr(), xpcproxy.as_ptr()));
+    }
+}

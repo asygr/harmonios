@@ -150,10 +150,19 @@ pub unsafe extern "C" fn hm_vpm_is_service_promoted(
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|_, exp| *exp > now);
     for svc in guard.keys() {
-        if !arg1_str.is_empty()
-            && (svc == arg1_str || svc.starts_with(arg1_str) || arg1_str.starts_with(svc.as_str()))
-        {
-            return true;
+        if !arg1_str.is_empty() {
+            if svc == arg1_str || svc.starts_with(arg1_str) || arg1_str.starts_with(svc.as_str()) {
+                return true;
+            }
+            // Match `svc = "com.apple.xpc.<daemon>"` against xpcproxy's
+            // `arg1 = "com.apple.<daemon>"` via shared non-generic label tokens.
+            if arg1_str.split('.').any(|arg_tok| {
+                arg_tok.len() >= 4
+                    && !is_generic_service_token(arg_tok)
+                    && svc.split('.').any(|svc_tok| svc_tok.eq_ignore_ascii_case(arg_tok))
+            }) {
+                return true;
+            }
         }
         if exe_base.len() >= 3 {
             for tok in svc.split('.') {
