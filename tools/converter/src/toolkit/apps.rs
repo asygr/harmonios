@@ -12,72 +12,55 @@ const HOST_BUNDLE: &str = "fun.oboard.harmonios";
 const INSTALLER_BUNDLE: &str = "fun.oboard.harmonios.installer";
 const INSTALLER_ABILITY: &str = "InstallerAbility";
 
-/// POSIX sh script executed inside `hdc shell -b <host-bundle>` to reset mutable
-/// iOS user data, installed user app containers, preferences, launchd/lsd caches,
-/// and runtime scratch/Vulkan caches while preserving `sysroot/` and read-only OS trees.
-pub const FACTORY_RESET_SANDBOX_SCRIPT: &str = r#"F=data/storage/el2/base/files
-R=ios-root
-if [ -f "$F/active_vm.json" ]; then
-  RD=$(sed -n 's/.*"rootDir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$F/active_vm.json" | head -n 1)
-  if [ -n "$RD" ] && [ -d "$F/$RD" ]; then
-    R="$RD"
-  fi
-fi
-if [ ! -d "$F/$R" ]; then
-  echo FACTORY_RESET_NO_IOS_ROOT
-  exit 1
-fi
-V=$F/$R/private/var
-for p in \
-  $V/mobile \
-  $V/containers/Data \
-  $V/containers/Bundle/Application \
-  $V/containers/Shared \
-  $V/Keychains \
-  $V/keybags \
-  $V/tmp \
-  $V/log \
-  $V/logs \
-  $V/Caches \
-  $V/Application?Support \
-  $V/OOPJit \
-  $V/.fseventsd \
-  $V/.guest_apps_stamp \
-  $V/.mg_cache_v4 \
-  $V/db/launchd.db \
-  $V/db/com.apple.xpc.launchd \
-  $V/db/lsd \
-  $F/$R/HarmoniosData \
-  $F/$R/private/preboot/DiagnosticsSupport \
-  $F/guest-data \
-  $F/guest-icons \
-  $F/crash-logs \
-  $F/sim-shm
-do
-  rm -rf "$p" 2>/dev/null || true
-done
-rm -rf $V/run/* 2>/dev/null || true
-rm -f $V/db/.launchd.compiled_only_* $F/.iosroot-ctr-* $F/.vpm-stage-* 2>/dev/null || true
-set -e
-mkdir -p \
-  $V/mobile/Library/Preferences \
-  $V/mobile/Library/Caches \
-  $V/mobile/Documents \
-  $V/mobile/Containers/Data/Application \
-  $V/mobile/Containers/Shared/AppGroup \
-  $V/containers/Bundle/Application \
-  $V/containers/Data/Application \
-  $V/containers/Data/System \
-  $V/containers/Data/InternalDaemon \
-  $V/containers/Data/Temp \
-  $V/containers/Shared/SystemGroup \
-  $V/Keychains \
-  $V/keybags \
-  $V/tmp \
-  $V/log \
-  $V/run \
-  $V/Caches
-echo FACTORY_RESET_OK"#;
+/// Single-line POSIX sh script executed inside `hdc shell -b <host-bundle>` to reset
+/// mutable iOS user data, installed user app containers, preferences, launchd/lsd/biome
+/// caches, and runtime scratch while preserving `sysroot/` and read-only OS trees.
+/// Must remain single-line because `hdc shell -b` strips/mangles literal newlines.
+pub const FACTORY_RESET_SANDBOX_SCRIPT: &str = concat!(
+    "F=data/storage/el2/base/files; R=ios-root; ",
+    "if [ -f \"$F/active_vm.json\" ]; then ",
+    "RD=$(sed -n 's/.*\"rootDir\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$F/active_vm.json\" | head -n 1); ",
+    "if [ -n \"$RD\" ] && [ -d \"$F/$RD\" ]; then R=\"$RD\"; fi; ",
+    "fi; ",
+    "if [ ! -d \"$F/$R\" ]; then echo FACTORY_RESET_NO_IOS_ROOT; exit 1; fi; ",
+    "V=\"$F/$R/private/var\"; ",
+    "for p in ",
+    "\"$V/mobile\" \"$V/containers/Data\" \"$V/containers/Bundle/Application\" ",
+    "\"$V/containers/Shared\" \"$V/Keychains\" \"$V/keybags\" \"$V/tmp\" \"$V/log\" ",
+    "\"$V/logs\" \"$V/Caches\" $V/Application?Support \"$V/OOPJit\" \"$V/.fseventsd\" ",
+    "\"$V/.guest_apps_stamp\" \"$V/.mg_cache_v4\" \"$V/db/launchd.db\" ",
+    "\"$V/db/com.apple.xpc.launchd\" \"$V/db/lsd\" \"$V/db/biome\" \"$V/db/CoreDuet\" ",
+    "\"$F/$R/HarmoniosData\" \"$F/$R/private/preboot/DiagnosticsSupport\" ",
+    "\"$F/guest-data\" \"$F/guest-icons\" \"$F/crash-logs\" \"$F/crashes\" \"$F/sim-shm\"; ",
+    "do rm -rf \"$p\" 2>/dev/null || true; done; ",
+    "rm -rf \"$V/run\"/* 2>/dev/null || true; ",
+    "rm -f \"$V/db\"/.launchd.compiled_only_* \"$F\"/.iosroot-ctr-* \"$F\"/.vpm-stage-* 2>/dev/null || true; ",
+    "set -e; ",
+    "mkdir -p ",
+    "\"$V/mobile/Library/Preferences\" \"$V/mobile/Library/Caches\" \"$V/mobile/Documents\" ",
+    "\"$V/mobile/Containers/Data/Application\" \"$V/mobile/Containers/Shared/AppGroup\" ",
+    "\"$V/containers/Bundle/Application\" \"$V/containers/Data/Application\" ",
+    "\"$V/containers/Data/System\" \"$V/containers/Data/InternalDaemon\" ",
+    "\"$V/containers/Data/Temp\" \"$V/containers/Shared/SystemGroup\" ",
+    "\"$V/Keychains\" \"$V/keybags\" \"$V/tmp\" \"$V/log\" \"$V/run\" \"$V/Caches\"; ",
+    "echo FACTORY_RESET_OK"
+);
+
+/// Build the single-line factory-reset shell script for either the active VM
+/// (`root_rel == None`, resolved via `active_vm.json` on device) or a specific
+/// VM root relative to `data/storage/el2/base/files` (e.g. `"ios-root"` or
+/// `"vms/ios-my5bjd92/ios-root"`).
+pub fn factory_reset_sandbox_script(root_rel: Option<&str>) -> String {
+    let Some(rel) = root_rel.map(str::trim).filter(|s| !s.is_empty()) else {
+        return FACTORY_RESET_SANDBOX_SCRIPT.to_string();
+    };
+    let rel = rel.trim_start_matches('/');
+    FACTORY_RESET_SANDBOX_SCRIPT.replacen(
+        "R=ios-root; if [ -f \"$F/active_vm.json\" ]; then RD=$(sed -n 's/.*\"rootDir\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$F/active_vm.json\" | head -n 1); if [ -n \"$RD\" ] && [ -d \"$F/$RD\" ]; then R=\"$RD\"; fi; fi;",
+        &format!("R='{rel}';"),
+        1,
+    )
+}
 
 const HELP: &str = "harmonios install <App.ipa|App.tipa|App.deb|App.app> [--device ID] [--launch] [--via-installer|--local]\nharmonios install --selected-ipa <bundle-id> [--device ID] [--launch]\nharmonios installer <status|update-runtime|factory-reset|deploy> [--device ID] [--timeout SECONDS]\nharmonios factory-reset [--device ID] [--bundle HOST_ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --pid PID --no-screenshot\n         --via-installer / --installer: delegate installation to on-device fun.oboard.harmonios.installer (auto when installed)\n         --local: force legacy desktop hvigor/DevEco guest HAP build & sign\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install/reset and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
@@ -1734,6 +1717,17 @@ mod tests {
             "factory-reset preserves compiled Vulkan pipeline cache to avoid first-boot shader stalls"
         );
         assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("FACTORY_RESET_OK"));
+        assert!(
+            !FACTORY_RESET_SANDBOX_SCRIPT.contains('\n'),
+            "hdc shell -b mangles multiline scripts; keep factory reset single-line"
+        );
+        assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("$V/db/biome"));
+        assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("$V/db/CoreDuet"));
+        assert!(FACTORY_RESET_SANDBOX_SCRIPT.contains("$F/crashes"));
+        let custom = factory_reset_sandbox_script(Some("vms/ios-my5bjd92/ios-root"));
+        assert!(custom.contains("R='vms/ios-my5bjd92/ios-root';"));
+        assert!(!custom.contains('\n'));
+        assert!(!custom.contains("active_vm.json"));
         let parsed = options(&["--device", "10.0.0.140:37269", "--launch"]).unwrap();
         assert_eq!(parsed.device.as_deref(), Some("10.0.0.140:37269"));
         assert!(parsed.launch);

@@ -1,3 +1,11 @@
+### 2026-12-29 放行原生 `biomed` + `nanoregistryd` + `dasd` 并修复 `factory-reset` 路径脚本，冷启自动恢复全彩壁纸（`v1001684` → `v1001685`）
+
+- **深层根因与修复**：
+  1. **冷启无壁纸的真正底层根因**：[profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs) 此前将 `com.apple.dasd` 与 `com.apple.nanoregistryd` 设为 `Parked`，且 [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) / [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs) 裁剪拦截了 `com.apple.biomed`。反汇编 `dasd` 主线程死锁点（`0x1000b2c58`）证实其阻塞在 `+[NRPairedDeviceRegistry sharedInstance]`，无法 check-in `com.apple.duetactivityscheduler`，导致 `PosterBoard` 的开机壁纸初始化与快照后台任务永远不执行。放行原生 `biomed`、`nanoregistryd`/`nanoregistrylaunchd` 并取消 `dasd` 的 `Parked` 拦截（`ae7a8cfc`）。
+  2. **修复 `harmonios factory-reset` 与安装器 `factory-reset` 清理路径**：[apps.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/apps.rs) `FACTORY_RESET_SANDBOX_SCRIPT` 改为单行 POSIX sh 脚本（避免 `hdc shell -b` 剥离换行触发 `unexpected 'then'` 语法错），补齐 `$V/db/biome`、`$V/db/CoreDuet`、`$F/crashes` 清理，并新增 `factory_reset_sandbox_script(root_rel)`；[engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs) 改为调用 `factory_reset_sandbox_script(Some(&active_root_rel))` 替代失效的旧字符串 `.replace()`。
+- **真机验证（`MRT-AL10` / `v1001685`）**：
+  - 真正清空 `ios-root/private/var/mobile` 后首次冷启（`FIRST_BOOT_READY = 68s`）与二次冷启（`SECOND_BOOT_READY = 15s`）均**零触控自动呈现完整全彩 iOS 27 Celosia 壁纸 + Liquid Glass 毛玻璃 Dock + 搜索胶囊 + 天气/日历小组件**；`dasd`、`biomed`、`nanoregistryd`、`nanoregistrylaunchd`、`keybagd`、`PosterBoard` 全部原生运行无死锁。
+
 ### 2026-12-29 移除 `FORCE_RUN_AT_LOAD_LABELS` 硬编码，交还 iOS `launchd` 原生按需调度（`v1001682` → `v1001683`）
 
 - **改动（[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)）**：

@@ -10,7 +10,7 @@
 
 use harmonios_installer_core::huawei_sign::{self, HuaweiAuthStatus, HuaweiEndpoints};
 use harmonios_installer_core::native_sign::{generate_keystore_and_csr, sign_hap_native};
-use harmonios_converter::toolkit::apps::FACTORY_RESET_SANDBOX_SCRIPT;
+use harmonios_converter::toolkit::apps::factory_reset_sandbox_script;
 use harmonios_converter::toolkit::hap_repack::{
     discover_ioscache_ext_parts, fast_file_fingerprint, inspect_p7b_profile,
     read_guest_hap_identity, read_package_version_code, repack_base_hap_or_hsp,
@@ -2080,9 +2080,8 @@ impl OhosInstallerEngine {
         std::thread::sleep(Duration::from_millis(400));
 
         self.set_progress(45, "正在清理当前模拟器用户数据、应用容器与系统缓存...");
-        let active_root_dev = Self::device_root_path(&self.active_vm_root_rel());
-        let reset_script = FACTORY_RESET_SANDBOX_SCRIPT
-            .replace("data/storage/el2/base/files/ios-root", &active_root_dev);
+        let active_root_rel = self.active_vm_root_rel();
+        let reset_script = factory_reset_sandbox_script(Some(&active_root_rel));
         let out = self.run_hdc(
             Some(&dev.addr),
             &["shell", "-b", &bundle, &reset_script],
