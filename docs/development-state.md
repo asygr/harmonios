@@ -7,8 +7,11 @@
   - `usernotificationsd` 每 10s 崩溃循环彻底消失，`weatherd`（`pid=256`）零 `SimXpcWait`；`launchctl list` 显示 `0 native:Dnssd com.apple.dnssd.service`、`0 native:Parked com.apple.nehelper`、`0 native:Parked com.apple.SystemConfiguration.configd`、`0 native:Parked conn:com.apple.usernotifications.listener`。
   - 总 VMA 进一步降至 **`42,921`**（较基线 `48,729` 累计 **-5,808 VMAs**）。
   - `/proc/net/tcp` 证实 `fun.oboard.harmonios`（`uid 20020253`）同时维持 **7 条真实 Apple 官方 HTTPS (`:443`) `ESTABLISHED` 连接**（含 `17.248.216.42:443` `weather-edge.apple.com`、`17.248.216.65:443`、`17.138.128.4:443` ×2、`163.177.113.4:443`、`122.13.173.218:443`、`112.92.61.2:443`）。
-  - `CoreLocation` 已下发真机坐标（`<+22.58129380,+113.90646340>`）。
-- **待续项**：`Weather.app`（`w_1707_ready2.jpeg`）仍显示 `--`（未调用 `WeatherDaemon: performRequestsWith:` / `GeoServices: ticketForReverseGeocode`），且纯 Apple 官方 `weather-data.apple.com` / `weatherkit.apple.com` 在无硬件 Secure Enclave / DeviceCheck 签名 JWT 时返回 `HTTP/2 401`。
+  - `CoreLocation` 已下发真机坐标（`<+22.58129380,+113.90646340>`），`Weather.app` 列表页（`w_list2.jpeg`）已通过 `GeoServices` 解析并显示 **`深圳市 / 我的位置`** + **「当前天气不可用」**。
+- **精确根因定位（官方 WeatherKit 仍显示「当前天气不可用」）**：
+  - macOS 直连实测：`PUT https://weather-edge.apple.com/v1/configs` 返回 **`HTTP/2 200`**（`{"userInfo":{"treatmentIds":[],"segmentSetIds":[6767,8872]}}`）；`POST https://weather-edge.apple.com/v2/token` 返回 **`HTTP/2 403 Forbidden`**；`GET https://weather-data.apple.com/v2/weather/zh-CN/22.5813/113.9065?dataSets=currentWeather` 返回 **`HTTP/2 401`**（`{"reason": "UNKNOWN"}`）。
+  - 核查 iOS 26 头文件 [WeatherDaemon.WDSJWTAuthenticatorService.h](file:///Users/oboard/Development/Harmonios/external_refs/iOS26-Runtime-Headers/PrivateFrameworks/WeatherDaemon.framework/WeatherDaemon.WDSJWTAuthenticatorService.h) 证实：苹果官方天气鉴权 `WDSJWTAuthenticatorService` 使用 **`httpHeaderMescalAuthenticationKey`**（Apple FairPlay SAP / **Mescal** 签名）请求 `/v2/token` 签发 WeatherKit Bearer JWT。
+  - 真机核查：`ios-root/usr/sbin/fairplayd.H2`（18.2 MB）与 `fairplaydeviceidentityd`（6.6 MB）**均未 AOT 编译**（`libs/arm64/*fairplay*` 不存在），且在 [ffi.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc/ffi.rs#L179-L180) 中被禁用。因此纯官方 WeatherKit 需：要么接入软件 FairPlay/Mescal（或编译 `fairplayd.H2` 验证），要么注入用户自己的 Apple Developer WeatherKit `.p8` 签名的官方 Bearer JWT。
 
 ### 2026-12-29 网络协议栈 Rust 无槽位化：新增进程内 `dnssd` 引擎并托管 `nehelper`/`configd`，回收 3 个 VA 槽位（`v1001705` → `v1001706`）
 
