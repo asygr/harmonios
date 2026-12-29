@@ -1361,6 +1361,13 @@ void ResetUrlSessionKit()
 
 bool InstallUrlSessionKit(GuestSceneCalls &calls)
 {
+    // Use Apple's native CFNetwork + com.apple.nsurlsessiond + trustd/securityd
+    // over real BSD sockets by default. Keep the NSURLSession Rust-HTTP shim
+    // available as an explicit opt-in via HM_URLSESSION_KIT=1.
+    const char *env = std::getenv("HM_URLSESSION_KIT");
+    if (!env || env[0] != '1' || env[1] != '\0') {
+        return false;
+    }
     auto &gs = gUrlSessionGuest.current();
     if (gs.installed) return false;
     void *sessCls = calls.getClass("NSURLSession");
