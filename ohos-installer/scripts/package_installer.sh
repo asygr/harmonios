@@ -256,8 +256,15 @@ fi
 copy_first "ioscache-shell-unsigned.hsp" \
   ${IOSCACHE_SHELL_CAND:+"$IOSCACHE_SHELL_CAND"}
 
-# Clean up legacy HarmoniosHome.ipa template if left over from old builds (real Simulator Mode uses SpringBoard via iossystm.hsp)
-rm -f "$TMPL_DST/HarmoniosHome.ipa"
+# Clean up legacy or stray templates (e.g. HarmoniosHome.ipa, signed hmruntime.hsp)
+# so hvigor never bundles duplicate/stale HAP/HSP payloads into rawfile/templates/.
+rm -f "$TMPL_DST/HarmoniosHome.ipa" "$TMPL_DST/hmruntime.hsp"
+find "$TMPL_DST" -maxdepth 1 -type f \( -name '*.hap' -o -name '*.hsp' -o -name '*.ipa' \) \
+  ! -name 'harmonios-unsigned.hap' \
+  ! -name 'hmruntime-unsigned.hsp' \
+  ! -name 'guest-shell-unsigned.hap' \
+  ! -name 'ioscache-shell-unsigned.hsp' \
+  -delete
 
 # Strip leaked dev target/sysroot/x86_64/sourceMaps from bundled harmonios-unsigned.hap,
 # then auto-bump AppScope/app.json5 versionCode whenever runtime payload hash changes,
