@@ -1,3 +1,13 @@
+### 2026-12-29 修复第三方 App / 捣蛋猪启动 `os_unfair_lock` 泄漏卡死，交还 iOS 进程调度（`v1001685` → `v1001688`）
+
+- **根因定位与修复**：
+  1. **清理 `EnsureFontsInitialized` 历史 standalone 死代码（[scene_render.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_render.cpp)）**：删除无 standalone 模式后遗留的手动 `dlopen(libGSFont)` + `CFPreferencesSetValue` + `GSFontInitialize()` + `CTFontManagerRegisterGraphicsFont` 块（`-171` 行），仅保留 `[UIFont]` 与 `[NSLocale]` swizzle，字库由原生 `fontservicesd` / `UserFontManager` 提供。并在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) 中用内层 `sigsetjmp` 隔离 `EnsureFontsInitialized`。
+  2. **移除 `LogDefaultFontChainDiag` 诊断调用（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）**：`InstallButtonFontGuard` 在 `scene_guard` 阶段调用 `LogDefaultFontChainDiag` 触发 `CoreText → FontServices → libdispatch` 的 `brk #0x1`，被 `siglongjmp` 跳出时泄漏主线程持有的 `os_unfair_lock`，导致 1 秒后 Unity 加载完 `data.unity3d` 立即撞上 `__os_unfair_lock_recursive_abort`（`brk #0xb001`）黑屏卡死并触发 20s `0x8BADF00D scene-create watchdog` 查杀。直接删除 `LogDefaultFontChainDiag`（`-57` 行）。
+  3. **交还 iOS 原生应用调度（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)）**：`Pass C` 不再在普通 `rssMb >= 3600` 时主动驱逐 `pressure-bg-app`，仅在真正的宿主紧急内存/VMA 状态（`availMb < 512` / `vmas >= 56000` / `legacySlotPressure`）介入，正常 App 生命周期交由原生 `runningboardd` / Jetsam + `HmDataPager`。
+- **真机验证（`MRT-AL10` / `v1001688` / `hmruntime payloadSha256: 17cb0eebecaeb568`）**：
+  - `com.rovio.BadPiggies`（捣蛋猪 v2.4.390，pid=81）零 fault 通过 `scene_guard`、正常加载 `UnityFramework` 与 `data.unity3d`，完整渲染 Rovio 开屏 → 主菜单 → 章节选择（中文「脚踏实地」等）→ 关卡选择 → 第 1 关剧情漫画。
+  - 全程实测稳定 **`60.0 FPS`**（`dtUs p50 = 16.6ms`，`presentUs p50 = 0.50ms`），`AudioUnit` 正常推流（`chunks=12000`, `underruns=0`, `peak=5718`），触控响应正常。
+
 ### 2026-12-29 放行原生 `biomed` + `nanoregistryd` + `dasd` 并修复 `factory-reset` 路径脚本，冷启自动恢复全彩壁纸（`v1001684` → `v1001685`）
 
 - **深层根因与修复**：

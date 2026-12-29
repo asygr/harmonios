@@ -223,62 +223,6 @@ void HookPostNotificationName(void *self, void *sel, void *name, void *obj, void
     orig(self, sel, name, obj, userInfo);
 }
 
-static void LogDefaultFontChainDiag(GuestSceneCalls &calls, uint64_t pidKey)
-{
-    static std::atomic<bool> s_logged {false};
-    if (s_logged.exchange(true, std::memory_order_acq_rel)) return;
-    void *labelCls = calls.getClass("UILabel");
-    void *fontCls = calls.getClass("UIFont");
-    void *btnCls = calls.getClass("UIButton");
-    void *labelDefault = nullptr;
-    void *opticalFont = nullptr;
-    void *btnDefault = nullptr;
-    double defaultFontSize = 0.0;
-    double buttonFontSize = 0.0;
-    if (labelCls) {
-        if (void *imp = calls.lookup(labelCls, "defaultFont")) {
-            SyncCurrentGuestX18();
-            labelDefault = reinterpret_cast<void *(*)(void *, void *)>(imp)(labelCls, calls.selector("defaultFont"));
-        }
-    }
-    if (fontCls) {
-        if (void *imp = calls.lookup(fontCls, "defaultFontSize")) {
-            SyncCurrentGuestX18();
-            defaultFontSize = reinterpret_cast<double (*)(void *, void *)>(imp)(fontCls, calls.selector("defaultFontSize"));
-        }
-        if (void *imp = calls.lookup(fontCls, "buttonFontSize")) {
-            SyncCurrentGuestX18();
-            buttonFontSize = reinterpret_cast<double (*)(void *, void *)>(imp)(fontCls, calls.selector("buttonFontSize"));
-        }
-        if (void *imp = calls.lookup(fontCls, "_opticalSystemFontOfSize:")) {
-            SyncCurrentGuestX18();
-            opticalFont = reinterpret_cast<void *(*)(void *, void *, double)>(imp)(fontCls, calls.selector("_opticalSystemFontOfSize:"), 15.0);
-        }
-    }
-    if (btnCls) {
-        using GetMethodFn = void *(*)(void *, void *);
-        using GetImpFn = void *(*)(void *);
-        const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
-        const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
-        void *sel = calls.selector("_defaultFontForIdiom:");
-        if (getMethod && getImp && sel) {
-            SyncCurrentGuestX18();
-            if (void *m = getMethod(btnCls, sel)) {
-                if (void *imp = getImp(m)) {
-                    void *alloc = calls.callObject(btnCls, "alloc");
-                    if (alloc) {
-                        SyncCurrentGuestX18();
-                        btnDefault = reinterpret_cast<void *(*)(void *, void *, long)>(imp)(alloc, sel, 0);
-                    }
-                }
-            }
-        }
-    }
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosFontGuard",
-        "UpstreamFontDiag pid=%{public}llu labelDefault=%{public}p defaultSize=%{public}.1f buttonSize=%{public}.1f optical15=%{public}p btnDefaultIdiom0=%{public}p",
-        static_cast<unsigned long long>(pidKey), labelDefault, defaultFontSize, buttonFontSize, opticalFont, btnDefault);
-}
-
 static void InstallAlertActionViewsGuard(GuestSceneCalls &calls)
 {
     struct Entry {
@@ -607,7 +551,6 @@ static void InstallButtonFontGuard(GuestSceneCalls &calls)
     void *m = getMethod(btnCls, sel);
     if (!m) return;
     const uint64_t pidKey = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
-    LogDefaultFontChainDiag(calls, pidKey);
     void *prevImp = getImp(m);
     if (!prevImp) return;
     {
@@ -1546,7 +1489,17 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                 }
                 if (isUserApp) {
                     if (isThirdPartyApp) {
-                        ccCalls.EnsureFontsInitialized(CurrentSession().g_guestBegin);
+                        sigjmp_buf innerFontJump;
+                        sigjmp_buf *const outerFontProbe = activeProbe;
+                        activeProbe = &innerFontJump;
+                        if (sigsetjmp(innerFontJump, 1) == 0) {
+                            ccCalls.EnsureFontsInitialized(CurrentSession().g_guestBegin);
+                        } else {
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                "EnsureFontsInitialized faulted for simulator pid=%{public}llu; continuing kit setup",
+                                static_cast<unsigned long long>(CurrentSession().logicalPid));
+                        }
+                        activeProbe = outerFontProbe;
                         InstallButtonFontGuard(ccCalls);
                         InstallLayoutConstraintDiag(ccCalls);
                         InstallWKWebViewNullPageGuard(ccCalls);

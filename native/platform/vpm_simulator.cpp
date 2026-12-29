@@ -3769,10 +3769,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                     }
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
                                 } else if (rec.backgroundedNs != 0 &&
-                                           (rssMb >= hm::vpm::kBackgroundRssMb ||
-                                            vmas >= hm::vpm::kBackgroundVmas) &&
+                                           (legacySlotPressure ||
+                                            vmas >= 56000 ||
+                                            (availMb > 0 && availMb < 512 && rssMb >= hm::vpm::kBackgroundRssMb)) &&
                                            rec.executable.find("com.apple.WebKit.") == std::string::npos) {
-                                    // Extensions were considered above. Only defer the app itself.
+                                    // Defer normal app lifecycle scheduling to native iOS
+                                    // (runningboardd / Jetsam) + HmDataPager; only reclaim
+                                    // background apps here under genuine host emergency.
                                     if (deferApps && rec.executable.find(".app/") != std::string::npos) {
                                         continue;
                                     }
