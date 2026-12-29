@@ -1,3 +1,44 @@
+### 2026-12-29 托管 `usernotificationsd` 消除 10s 崩溃循环与 `weatherd` 阻塞 + 修复安装器 `cliAction` 竞态（`v1001707`）
+
+- **改动**：
+  1. [profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs)：新增 `usernotificationsd`（`HM_NATIVE_USERNOTIFICATIONSD`，托管 `com.apple.usernotifications.listener` / `com.apple.usernotificationsvendor.listener`，保留 `SpringBoard` 自有通知服务），并递增 [ffi.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc/ffi.rs) `boot_fast=16`。
+  2. [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets#L581-L588)：修复 `bootstrap()` 正在 `connectHdc` 时 `consumePendingIncomingPackage()` 直接跳过等待并报错「已收到任务，请先连接本机无线调试」的竞态（补上最多 15s 等待 `this.connecting` 结束）。
+- **真机验证（`MRT-AL10` / `v1001707` / `hmruntime payloadSha256: ed44cb477373605d`）**：
+  - `usernotificationsd` 每 10s 崩溃循环彻底消失，`weatherd`（`pid=256`）零 `SimXpcWait`；`launchctl list` 显示 `0 native:Dnssd com.apple.dnssd.service`、`0 native:Parked com.apple.nehelper`、`0 native:Parked com.apple.SystemConfiguration.configd`、`0 native:Parked conn:com.apple.usernotifications.listener`。
+  - 总 VMA 进一步降至 **`42,921`**（较基线 `48,729` 累计 **-5,808 VMAs**）。
+  - `/proc/net/tcp` 证实 `fun.oboard.harmonios`（`uid 20020253`）同时维持 **7 条真实 Apple 官方 HTTPS (`:443`) `ESTABLISHED` 连接**（含 `17.248.216.42:443` `weather-edge.apple.com`、`17.248.216.65:443`、`17.138.128.4:443` ×2、`163.177.113.4:443`、`122.13.173.218:443`、`112.92.61.2:443`）。
+  - `CoreLocation` 已下发真机坐标（`<+22.58129380,+113.90646340>`）。
+- **待续项**：`Weather.app`（`w_1707_ready2.jpeg`）仍显示 `--`（未调用 `WeatherDaemon: performRequestsWith:` / `GeoServices: ticketForReverseGeocode`），且纯 Apple 官方 `weather-data.apple.com` / `weatherkit.apple.com` 在无硬件 Secure Enclave / DeviceCheck 签名 JWT 时返回 `HTTP/2 401`。
+
+### 2026-12-29 网络协议栈 Rust 无槽位化：新增进程内 `dnssd` 引擎并托管 `nehelper`/`configd`，回收 3 个 VA 槽位（`v1001705` → `v1001706`）
+
+- **按用户约束完成架构调整**：
+  - 还原 [process_profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/process_profile.rs) 与 [vpm_simulator_launch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator_launch.cpp) 中的自定义网络守护进程优先级/保护列表，不再依赖硬编码优先级抢槽位。
+  - **不使用任何第三方天气数据源**（未启用 `weatherkit_bridge.rs` / Open-Meteo），全部保持 Apple 官方服务器直连。
+- **新增与接入**：
+  1. **进程内 Rust `dnssd` 引擎（[dnssd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/dnssd.rs)）**：完整实现 Apple `com.apple.dnssd.service` XPC 协议（`getaddrinfo` / `stop`、即时 `error: 0` 回复、后台线程调用宿主真实 OS DNS 解析 `A` / `AAAA` / `HTTPS` 记录、`localhost` RFC 6761 处理），并接入 [profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs)、[state.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/state.rs)、[services.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/services.rs) 与 [route_parked.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/route_parked.rs)。
+  2. **托管 `nehelper` 与 `configd`（[profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs)）**：注册 `HM_NATIVE_DNSSD` / `HM_NATIVE_NEHELPER` / `HM_NATIVE_CONFIGD`（均可独立开关），递增 [ffi.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc/ffi.rs) 印章至 `boot_fast=15`。
+- **单测与真机验证（`MRT-AL10` / `v1001706` / `hmruntime payloadSha256: 228cd25a289f4003`）**：
+  - 单测全部通过：`services::dnssd`（3/3）、`services::profile`（2/2）、`mach_hub`（19/19），`harmonios-runtime` 零 warning。
+  - `launchctl list` 实测：`0 native:Dnssd com.apple.dnssd.service`、`0 native:Parked com.apple.nehelper`、`0 native:Parked com.apple.SystemConfiguration.configd`，**成功回收 3 个完整网络栈 VA 槽位**。
+  - 资源变化：总 VMA 从 `48,729` 降至 `43,245–44,142`（**-4,587 ~ -5,484 VMAs**），`PSS` 从 `2583MB` 降至 `2219MB`（**-364MB**）。
+  - `weatherd`（`pid=252`）、`trustd`（`pid=127`）、`nsurlsessiond`（`pid=50`）、`securityd`（`pid=49`）、`Weather`（`pid=237`）、`WeatherWidget`（`pid=78`）全部正常拉起，`CoreLocation` 已向三者下发真机坐标（`<+22.58129410,+113.90647740>`）。
+  - `/proc/net/tcp` 证实 `fun.oboard.harmonios`（`uid 20020253`）**同时建立 7+ 条真实 Apple 官方 HTTPS (`:443`) `ESTABLISHED` 连接**（含 `17.248.216.42:443` `weather-edge.apple.com`、`17.248.216.20:443`、`17.248.216.28:443`、`17.138.128.4:443`、`163.177.113.4:443`、`122.13.173.223:443`）。
+- **待续项**：
+  - `Weather.app`（`w_1706.jpeg`）仍显示 `--`：纯 Apple 官方 `weather-data.apple.com` / `weatherkit.apple.com` 需真实 Secure Enclave / DeviceCheck 硬件签名的 WeatherKit JWT（macOS 直连 `curl` 同样返回 `HTTP/2 401`）；同时 `weatherd` 出现 `SimXpcWait >=3s` 等待 `com.apple.usernotifications...`（`usernotificationsd` 已退出），且 `Weather` 尚未调用 `WeatherDaemon: performRequestsWith:`。
+
+### 2026-12-29 排查 Apple 网络/天气连接链路：修复 `mDNSResponder`/`trustd` VA 槽位饿死与 `coreauthd` 512KB 栈溢出死锁（`v1001700` → `v1001704`）
+
+- **根因定位与修复**：
+  1. **修复网络守护进程被 `private-cache-reserve-alias` 饿死（[process_profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/process_profile.rs), [vpm_simulator_launch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator_launch.cpp)）**：`mDNSResponder`、`trustd`、`nsurlsessiond`、`weatherd` 此前不在 `BOOT_CORE_EXE_SUBSTRS`/`BOOT_CORE_ARG1_SUBSTRS` 及第三轮 Jetsam 守护进程保护列表中，导致 VA 槽位满时 `mDNSResponder` 每 10s 重试并连续 13 次失败。补齐优先级与保护后，首次启动即正常拉起。
+  2. **根治 `coreauthd` 512KB workqueue 栈溢出引发的全局账号/网络服务死锁（[ffi.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc/ffi.rs)）**：连续 3 次冷启 `coreauthd`（`pid=58/59`）均在 `worker=65536/65538` 复现 `SIGSEGV SEGV_ACCERR`（`stack guard page`），`llvm-symbolizer` 定位调用栈为 `CoreFoundation` → `libdispatch` → `libxpc` → `mach_msg2_trap`（`xpc::receive::receive_once`），并经临时 `SimDiagSend` 确认其发送 `notifyd (0x402)` 与 `launchd (0x40000388)` 后崩溃，级联卡死 `ctkd` → `identityservicesd`（`com.apple.identityservicesd.embedded.auth`）→ `accountsd` / `nsurlsessiond` / `apsd` / `amsaccountsd` / `weatherd` / `Weather` / `WeatherWidget`。将 `com.apple.CoreAuthentication.daemon` 移入 `DISABLED_HARDWARE_OR_TELEMETRY_LABELS` 并递增 `.launchd.compiled_only_v80` 印章 `boot_fast=12` → `boot_fast=13`（临时 `SimDiagSend` 日志已清理）。
+- **真机验证（`MRT-AL10` / `v1001704` / `hmruntime payloadSha256: 0af22770d8f97d2a`）**：
+  - 零 `Workqueue exit signal=11`；`identityservicesd`（全部 3 个 Mach 服务：`embedded.auth` / `nsxpc` / `regionstore`）、`accountsd`、`amsaccountsd`、`nsurlsessiond`、`apsd`、`securityd`、`ctkd`、`mDNSResponder`、`weatherd`、`Weather`、`WeatherWidget` 全部正常存活且 check-in。
+  - `CoreLocation` 正常向 `WeatherWidget`、`weatherd`、`Weather` 下发真机坐标（`+22.5813, +113.9065`）。
+- **外部硬阻塞验证（纯 Apple 原生 WeatherKit v2 鉴权）**：
+  - macOS 直连实测：`https://weather-edge.apple.com/v1/configs` 返回 `HTTP/2 405`（`allow: PUT`，开放接口）；而 `https://weather-data.apple.com/v2/weather/zh-CN/22.5813/113.9065?dataSets=currentWeather` 与 `https://weatherkit.apple.com/api/v2/availability/CN?dataSets=currentWeather` 均返回 **`HTTP/2 401`**（需真实 Apple Secure Enclave / DeviceCheck 硬件签名的 WeatherKit JWT，非原生 Apple 硬件无法直接获取）。
+  - 仓库已有现成的 `runtime/src/weatherkit_bridge.rs`（WeatherKit v2 ↔ Open-Meteo 实时转换），目前因遵守「全部走 Apple 原生网络栈」约定仍保持 `HM_URLSESSION_KIT=1` 手动门控关闭。如需天气 App 与小组件显示实时温度/预报，待用户确认是否允许**仅对 WeatherKit v2 天气接口**启用 Open-Meteo 桥接。
+
 ### 2026-12-29 根治 `MachHub::inner` 启动死锁 + `EmergencyReclaim` 门控 + 第二批 9 个超大文件拆解（`v1001699`）
 
 - **核心修复（`ada43cf0`）**：

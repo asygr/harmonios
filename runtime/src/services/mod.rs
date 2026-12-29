@@ -3,6 +3,7 @@ pub mod bootstrap;
 pub mod cfprefsd;
 pub mod containermanager;
 pub mod core_animation;
+pub mod dnssd;
 pub mod locationd;
 pub mod logd;
 pub mod mobilegestalt;
@@ -17,6 +18,7 @@ pub use bootstrap::{BootstrapNamespace, ServiceName};
 pub use cfprefsd::{CfprefsdService, NativeCfprefsdEngine};
 pub use containermanager::ContainerManagerService;
 pub use core_animation::CoreAnimationRenderService;
+pub use dnssd::NativeDnssdEngine;
 pub use logd::{LogdService, NativeLogdEngine};
 pub use mobilegestalt::MobileGestaltService;
 pub use notification_center::{

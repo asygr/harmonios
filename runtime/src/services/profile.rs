@@ -23,6 +23,7 @@ pub enum NativeServiceRoute {
     Cfprefsd,
     Logd,
     Containermanagerd,
+    Dnssd,
     Parked,
 }
 
@@ -113,6 +114,45 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
             "com.apple.containermanagerd",
             "com.apple.containermanagerd.system",
         ],
+    },
+    NativeServiceSpec {
+        id: "dnssd",
+        tier: 1,
+        env_var: "HM_NATIVE_DNSSD",
+        default_enabled: true,
+        route: NativeServiceRoute::Dnssd,
+        canonical_service: "com.apple.dnssd.service",
+        mach_services: &["com.apple.dnssd.service"],
+        launchd_labels: &["com.apple.mDNSResponder.reloaded"],
+    },
+    NativeServiceSpec {
+        id: "nehelper",
+        tier: 2,
+        env_var: "HM_NATIVE_NEHELPER",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.nehelper",
+        mach_services: &["com.apple.nehelper", "com.apple.networkd_privileged"],
+        launchd_labels: &["com.apple.nehelper"],
+    },
+    NativeServiceSpec {
+        id: "configd",
+        tier: 2,
+        env_var: "HM_NATIVE_CONFIGD",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.SystemConfiguration.configd",
+        mach_services: &[
+            "com.apple.SystemConfiguration.configd",
+            "com.apple.SystemConfiguration.DNSConfiguration",
+            "com.apple.SystemConfiguration.NetworkInformation",
+            "com.apple.SystemConfiguration.IPMonitorControl",
+            "com.apple.SystemConfiguration.NetworkCategoryManager",
+            "com.apple.SystemConfiguration.USBDeviceConfig",
+            "com.apple.network.IPConfiguration",
+            "com.apple.network.EAPOLController",
+        ],
+        launchd_labels: &["com.apple.configd"],
     },
     // ------------------------------------------------------------------------
     // Tier 2: Stateless / IPC / absent-hardware daemons
@@ -339,6 +379,22 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         mach_services: &["com.apple.remindd"],
         launchd_labels: &["com.apple.remindd"],
     },
+    NativeServiceSpec {
+        id: "usernotificationsd",
+        tier: 2,
+        env_var: "HM_NATIVE_USERNOTIFICATIONSD",
+        // SpringBoard already owns usernotificationservice/settingsservice;
+        // the separate usernotificationsd daemon crash-loops every 10s under
+        // VPM and blocks weatherd on com.apple.usernotifications.listener.
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.usernotifications.listener",
+        mach_services: &[
+            "com.apple.usernotifications.listener",
+            "com.apple.usernotificationsvendor.listener",
+        ],
+        launchd_labels: &["com.apple.usernotificationsd"],
+    },
 ];
 
 /// Legacy master switch kept for compatibility (`set_native_tier1_interception`).
@@ -423,31 +479,43 @@ pub fn resolve_mach_service(name: &str) -> Option<(&'static str, NativeServiceRo
         | "com.apple.logd.admin"
         | "com.apple.logd.watchdog" => 3,
         "com.apple.containermanagerd" | "com.apple.containermanagerd.system" => 4,
-        "com.apple.mobilegestalt.xpc" => 5,
-        "com.apple.distributed_notifications@1v3" | "com.apple.distributed_notifications@Uv3" => 6,
-        "com.apple.mobile.usermanagerd.xpc" => 7,
-        "com.apple.FSEvents" => 8,
+        "com.apple.dnssd.service" => 5,
+        "com.apple.nehelper" | "com.apple.networkd_privileged" => 6,
+        "com.apple.SystemConfiguration.configd"
+        | "com.apple.SystemConfiguration.DNSConfiguration"
+        | "com.apple.SystemConfiguration.NetworkInformation"
+        | "com.apple.SystemConfiguration.IPMonitorControl"
+        | "com.apple.SystemConfiguration.NetworkCategoryManager"
+        | "com.apple.SystemConfiguration.USBDeviceConfig"
+        | "com.apple.network.IPConfiguration"
+        | "com.apple.network.EAPOLController" => 7,
+        "com.apple.mobilegestalt.xpc" => 8,
+        "com.apple.distributed_notifications@1v3" | "com.apple.distributed_notifications@Uv3" => 9,
+        "com.apple.mobile.usermanagerd.xpc" => 10,
+        "com.apple.FSEvents" => 11,
         "com.apple.PowerManagement.control"
         | "com.apple.iokit.powerdxpc"
-        | "com.apple.powerui.smartchargeclient" => 9,
-        "com.apple.tccd" | "com.apple.tccd.system" => 10,
-        "com.apple.duetactivityscheduler" | "com.apple.dasd" | "com.apple.dasd.stats" => 11,
+        | "com.apple.powerui.smartchargeclient" => 12,
+        "com.apple.tccd" | "com.apple.tccd.system" => 13,
+        "com.apple.duetactivityscheduler" | "com.apple.dasd" | "com.apple.dasd.stats" => 14,
         "com.apple.nano.nanoregistry.paireddeviceregistry"
-        | "com.apple.nano.nanoregistry.nanoregistrylaunchd" => 12,
-        "com.apple.wifi.manager" | "com.apple.wifid" => 13,
-        "com.apple.donotdisturb.service" | "com.apple.donotdisturbd" => 14,
+        | "com.apple.nano.nanoregistry.nanoregistrylaunchd" => 15,
+        "com.apple.wifi.manager" | "com.apple.wifid" => 16,
+        "com.apple.donotdisturb.service" | "com.apple.donotdisturbd" => 17,
         "com.apple.MobileTimer.alarmserver"
         | "com.apple.MobileTimer.timerserver"
-        | "com.apple.mobiletimerd" => 15,
-        "com.apple.mediaremoted.xpc" | "com.apple.mediaremoted" => 16,
-        "com.apple.sessionservices" | "com.apple.liveactivitiesd" => 17,
+        | "com.apple.mobiletimerd" => 18,
+        "com.apple.mediaremoted.xpc" | "com.apple.mediaremoted" => 19,
+        "com.apple.sessionservices" | "com.apple.liveactivitiesd" => 20,
         "com.apple.appprotectiond.read"
         | "com.apple.appprotectiond.write"
         | "com.apple.appprotectiond.guard"
         | "com.apple.appprotectiond.extensioninfo"
-        | "com.apple.appprotectiond.viewsubjectinfo" => 18,
-        "com.apple.SetStoreUpdateService" => 19,
-        "com.apple.remindd" => 20,
+        | "com.apple.appprotectiond.viewsubjectinfo" => 21,
+        "com.apple.SetStoreUpdateService" => 22,
+        "com.apple.remindd" => 23,
+        "com.apple.usernotifications.listener"
+        | "com.apple.usernotificationsvendor.listener" => 24,
         _ => return None,
     };
     let spec = &NATIVE_SERVICE_PROFILES[idx];

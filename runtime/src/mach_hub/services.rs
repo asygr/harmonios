@@ -385,6 +385,7 @@ impl MachHub {
                 crate::services::profile::NativeServiceRoute::Containermanagerd => {
                     NativeServiceKind::Containermanagerd
                 }
+                crate::services::profile::NativeServiceRoute::Dnssd => NativeServiceKind::Dnssd,
                 crate::services::profile::NativeServiceRoute::Parked => NativeServiceKind::Parked,
             };
             return Some((canonical.to_string(), kind));

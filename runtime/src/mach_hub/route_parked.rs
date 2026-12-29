@@ -147,7 +147,11 @@ impl MachHub {
                     _ => break,
                 }
             }
-            if svc_kind == NativeServiceKind::Parked && client_event_port != 0 {
+            if matches!(
+                svc_kind,
+                NativeServiceKind::Parked | NativeServiceKind::Dnssd
+            ) && client_event_port != 0
+            {
                 if let Some(conn_gid) = created_conn_gid {
                     state
                         .parked_client_event_ports
@@ -256,6 +260,39 @@ impl MachHub {
                 let payload = Self::extract_xpc_payload(&bytes, complex);
                 if let Some(reply) = self.native_timed.handle_message(payload, reply_port) {
                     Self::queue_parked_xpc_reply(sender, reply_port, reply, 0);
+                }
+            }
+            NativeServiceKind::Dnssd => {
+                let payload = Self::extract_xpc_payload(&bytes, complex);
+                let outcome = self.native_dnssd.handle_message(payload, reply_port);
+                if let Some(reply) = outcome.reply {
+                    Self::queue_parked_xpc_reply(sender, reply_port, reply, 0);
+                }
+                if let Some(req) = outcome.lookup {
+                    let ev_port = {
+                        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        st.parked_client_event_ports
+                            .get(&remote_binding.global_id)
+                            .copied()
+                    };
+                    if let Some(dest_port) = ev_port.filter(|&p| p != 0) {
+                        let sender_pid = sender.pid;
+                        let engine = self.native_dnssd.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("hm-dnssd".to_string())
+                            .spawn(move || {
+                                let (v4, v6) = engine.resolve_addresses(&req);
+                                if let Some(event) =
+                                    crate::services::NativeDnssdEngine::build_results_event(
+                                        &req, &v4, &v6, dest_port,
+                                    )
+                                {
+                                    MachHub::global().send_kernel_notification(
+                                        sender_pid, dest_port, event,
+                                    );
+                                }
+                            });
+                    }
                 }
             }
             NativeServiceKind::Cfprefsd => {

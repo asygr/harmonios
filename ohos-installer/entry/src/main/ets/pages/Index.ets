@@ -579,6 +579,13 @@ struct Index {
     }
 
     let snap = await this.refreshSnapshotNow() ?? await getSnapshot();
+    if (!snap.device.connected && this.connecting) {
+      const waitDeadline = Date.now() + 15000;
+      while (this.connecting && Date.now() < waitDeadline) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 250));
+      }
+      snap = await this.refreshSnapshotNow() ?? snap;
+    }
     if (!snap.device.connected && snap.device.addr && snap.device.addr.length > 0 && !this.connecting) {
       this.connecting = true;
       try {

@@ -207,6 +207,7 @@ pub(super) enum NativeServiceKind {
     Cfprefsd,
     Timed,
     Containermanagerd,
+    Dnssd,
 }
 
 #[derive(Default)]
@@ -455,6 +456,7 @@ pub struct MachHub {
     pub(super) native_cfprefsd: crate::services::NativeCfprefsdEngine,
     pub(super) native_timed: crate::services::NativeTimedEngine,
     pub(super) native_containermanager: crate::services::ContainerManagerService,
+    pub(super) native_dnssd: Arc<crate::services::NativeDnssdEngine>,
 }
 
 unsafe impl Send for MachHub {}
@@ -486,6 +488,7 @@ impl MachHub {
             native_cfprefsd: crate::services::NativeCfprefsdEngine::new(),
             native_timed: crate::services::NativeTimedEngine::new(),
             native_containermanager: crate::services::ContainerManagerService::default(),
+            native_dnssd: Arc::new(crate::services::NativeDnssdEngine::new()),
         }
     }
 
@@ -503,6 +506,10 @@ impl MachHub {
 
     pub fn native_timed(&self) -> &crate::services::NativeTimedEngine {
         &self.native_timed
+    }
+
+    pub fn native_dnssd(&self) -> &Arc<crate::services::NativeDnssdEngine> {
+        &self.native_dnssd
     }
 
     pub(super) fn alloc_global_id(&self) -> GlobalPortId {
