@@ -1,3 +1,11 @@
+### 2026-12-29 移除 `FORCE_RUN_AT_LOAD_LABELS` 硬编码，交还 iOS `launchd` 原生按需调度（`v1001682` → `v1001683`）
+
+- **改动（[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)）**：
+  - 完整删除 `FORCE_RUN_AT_LOAD_LABELS` 硬编码表及强写 `RunAtLoad = true` 逻辑（`boot_fast=9`），不再覆盖 Apple 原生固件的 `RunAtLoad` 配置，所有非核心守护进程交由 iOS `launchd` 通过 `MachServices` 原生按需拉起。
+- **真机验证（`MRT-AL10` / `v1001683` / `hmruntime payloadSha256: 4e3833cadc0de387`）**：
+  - 冷启 `BOOT_READY = 13s`（与先前持平，无退化），`SpringBoard`、`backboardd`、`lsd`、`chronod`、`nsurlsessiond`、`iconservicesagent`、`PosterBoard`、`securityd`、`WidgetRenderer_Default` 均由 iOS `launchd` 原生按需拉起；打开天气后 `mDNSResponder`（pid=140）同样自动按需拉起（总进程数 53）。
+  - **壁纸排查新证据**：实测打开「设置 → 墙纸」唤醒 `PosterBoard` / `MercuryPosterExtension` 生成 3 个全彩 PNG `Snapshot.pks`（`Composite.atx` 含 `89 50 4E 47` PNG 头，1.9 MB）后，主屏立刻呈现完整全彩 iOS 27 Celosia 壁纸与 Liquid Glass 毛玻璃 Dock；但冷启直达桌面时仍为黑底，说明并非图形/PNG 解码损坏，而是冷启时 `SpringBoard` 尚未从 `PosterBoard` 拿到已缓存壁纸快照（待下一步专项排查 `SpringBoard` ↔ `PosterBoard` 冷启首帧通知/加载路径）。
+
 ### 2026-12-29 合并 `origin/main` + 零编译警告清理 + 修复 `FacadeKind::Heap` Metal 注册崩溃（`v1001680` → `v1001681`）
 
 - **根因定位与修复**：

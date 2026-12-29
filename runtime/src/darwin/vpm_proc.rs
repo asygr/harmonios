@@ -3379,7 +3379,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         native_profile.push_str(";watch_nfc=off");
     }
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=8;native={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=9;native={}\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready),
@@ -3672,23 +3672,6 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.donotdisturbd",
         "com.apple.chronod",
     ];
-    // Keep only guaranteed zero-delay SpringBoard/backboardd boot dependencies
-    // in RunAtLoad so launchd does not flood t=0..5s with 29 concurrent spawns
-    // (on-demand daemons like chronod, PosterBoard, kbd, securityd, tccd, and
-    // profiled remain in launchd.plist and spawn lazily when first contacted).
-    const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
-        "com.apple.lsd",
-        "com.apple.iconservices.iconservicesagent",
-        "com.apple.PosterBoard",
-        "com.apple.distnoted.xpc.daemon",
-        "com.apple.mobilegestalt.xpc",
-        "com.apple.localizationswitcherd",
-        "com.apple.systemstatusd",
-        "com.apple.coreservicesd",
-        "com.apple.splashboard",
-        "com.apple.mDNSResponder.reloaded",
-        "com.apple.trustd",
-    ];
     let mut removed = 0u32;
     for section in ["LaunchDaemons", "LaunchAgents", "XPCServices"] {
         let Some(lds) = doc
@@ -3864,12 +3847,6 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     }
                     job.remove("StartInterval");
                     job.remove("StartCalendarInterval");
-                } else if job
-                    .get("Label")
-                    .and_then(plist::Value::as_string)
-                    .is_some_and(|l| FORCE_RUN_AT_LOAD_LABELS.contains(&l))
-                {
-                    job.insert("RunAtLoad".to_string(), plist::Value::Boolean(true));
                 }
                 if job
                     .get("Label")
@@ -4072,7 +4049,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     {
         let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
         let stamp_final = format!(
-            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=8;native={}\n",
+            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=9;native={}\n",
             targets_arr.len(),
             new_cache_len,
             u8::from(pkd_daemon_ready),
