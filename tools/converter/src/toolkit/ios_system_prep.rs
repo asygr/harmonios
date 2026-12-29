@@ -1979,6 +1979,9 @@ fn collect_framework_execs(
                 continue;
             }
             let rel = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy();
+            // Directory entries use host separators, but both the filter and guest paths use POSIX.
+            #[cfg(windows)]
+            let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
             if !framework_file(&rel) || !has_macho_header(&path)? {
                 continue;
             }

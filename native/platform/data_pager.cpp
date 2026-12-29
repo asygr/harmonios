@@ -1124,26 +1124,25 @@ void HmDataPager::StartReclaimThread() {
 #endif
         size_t rrCursor = 0;
         int64_t prevMajFlt = 0;
-        uint64_t prevTickSec = MonotonicSec();
+        uint64_t prevTickMs = MonotonicMs();
         struct rusage ruInit {};
         if (getrusage(RUSAGE_SELF, &ruInit) == 0) {
             prevMajFlt = ruInit.ru_majflt;
         }
         // Let boot finish (including SpringBoard post-launch asset init) without
-        // contending on mmap_lock / zRAM swap, unless VmRSS approaches HarmonyOS's
-        // ~5GB RSS_THRESHOLD_KILLER.
+        // contending on mmap_lock / zRAM swap, unless RSS reaches the emergency threshold.
         for (int i = 0; i < 225 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
-            if (i >= 15 && (i % 5) == 0 && HmDataPager::CurrentVmRssMb() >= 4500) break;
+            if (i >= 15 && (i % 5) == 0 && HmDataPager::CurrentVmRssMb() >= kReclaimEmergencyRssMb) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
         while (!gReclaimStop.load(std::memory_order_acquire)) {
             const uint64_t rssNow = HmDataPager::CurrentVmRssMb();
-            const int sleepSteps = (rssNow >= 3500) ? 2 : (rssNow >= 3000 ? 5 : 25);
+            const int sleepSteps = (rssNow >= kReclaimEmergencyRssMb) ? 2 : (rssNow >= 2300 ? 3 : 8);
             for (int i = 0; i < sleepSteps && !gReclaimStop.load(std::memory_order_acquire); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
             }
             if (gReclaimStop.load(std::memory_order_acquire)) break;
-            HmDataPager::RunReclaimTick(rrCursor, prevMajFlt, prevTickSec);
+            HmDataPager::RunReclaimTick(rrCursor, prevMajFlt, prevTickMs);
         }
         gReclaimRunning.store(false, std::memory_order_release);
     });
@@ -1174,26 +1173,23 @@ bool HmDataPager::IsInInteractionQuietWindow() {
     return MonotonicMs() < gReclaimQuietUntilMs.load(std::memory_order_relaxed);
 }
 
-void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickSec) {
+void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickMs) {
     const HmPagerGlobalConfig cfg = HmDataPager::GetGlobalConfig();
     if (cfg.reclaimMode == HmPagerReclaimMode::None) return;
     const uint64_t vmRssMb = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
-    const bool rssEmergency = (vmRssMb >= 4100);
+    const bool rssEmergency = vmRssMb >= kReclaimEmergencyRssMb;
     if (!rssEmergency && MonotonicMs() < gReclaimQuietUntilMs.load(std::memory_order_relaxed)) return;
 
-    const uint64_t nowSec = MonotonicSec();
-    const uint64_t dtSec = (nowSec > prevTickSec) ? (nowSec - prevTickSec) : 1;
-    prevTickSec = nowSec;
+    const uint64_t nowMs = MonotonicMs();
+    const uint64_t nowSec = nowMs / 1000;
 
-    int64_t curMajFlt = prevMajFlt;
+    uint64_t majFltPerSec = 0;
     struct rusage ru {};
     if (getrusage(RUSAGE_SELF, &ru) == 0) {
-        curMajFlt = ru.ru_majflt;
+        majFltPerSec = ReclaimMajorFaultsPerSec(prevMajFlt, ru.ru_majflt, prevTickMs, nowMs);
+        prevMajFlt = ru.ru_majflt;
+        prevTickMs = nowMs;
     }
-    const uint64_t majFltPerSec = (curMajFlt > prevMajFlt)
-        ? static_cast<uint64_t>(curMajFlt - prevMajFlt) / dtSec
-        : 0;
-    prevMajFlt = curMajFlt;
 
     const uint64_t memAvailMb = ParseProcKb("/proc/meminfo", "MemAvailable:") / 1024;
     static std::atomic<uint64_t> s_cachedPssMb {0};
@@ -1216,41 +1212,17 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     }
     const uint64_t effectivePssMb = pssMb > 0 ? pssMb : vmRssMb;
 
-    int pressure = 0; // 0=low, 1=medium, 2=high
-    uint64_t budgetMb = cfg.reclaimBudgetMb;
-    uint64_t idleThreshold = cfg.coldIdleSec;
-    if (cfg.reclaimMode == HmPagerReclaimMode::Adaptive) {
-        // Gate reclaim primarily on OUR process's VmRSS/PSS so normal HarmonyOS
-        // MemAvailable (~1.6-2.0 GB) never traps BgReclaim in permanent p=2
-        // swap thrashing when VmRSS is already healthy (< 2.4 GB).
-        if (!rssEmergency && vmRssMb < 2400 && effectivePssMb < 1500 && memAvailMb > 1000) {
-            return;
-        }
-        if (rssEmergency || vmRssMb >= 4000 || effectivePssMb >= 2800 ||
-            (memAvailMb <= 800 && vmRssMb >= 2600)) {
-            pressure = 2;
-            budgetMb = rssEmergency ? 768 : std::max<uint64_t>(cfg.reclaimBudgetMb * 2, 256);
-            idleThreshold = rssEmergency ? 1 : 2;
-        } else if (vmRssMb >= 3200 || effectivePssMb >= 2200 ||
-                   (memAvailMb <= 1300 && vmRssMb >= 2400)) {
-            pressure = 1;
-            budgetMb = std::max<uint64_t>(cfg.reclaimBudgetMb, 96);
-            idleThreshold = cfg.coldIdleSec;
-        } else {
-            pressure = 0;
-            budgetMb = std::max<uint64_t>(cfg.reclaimBudgetMb / 2, 32);
-            idleThreshold = std::max<uint64_t>(cfg.coldIdleSec, 8);
-        }
-        if (!rssEmergency && majFltPerSec > 2000) {
-            budgetMb = std::max<uint64_t>(budgetMb / 2, 16);
-        }
-    }
+    const HmReclaimPlan plan = EvaluateReclaimPlan(
+        vmRssMb, effectivePssMb, memAvailMb, cfg.reclaimMode, cfg.reclaimBudgetMb, cfg.coldIdleSec, majFltPerSec);
+    if (plan.skip) return;
+    const int pressure = plan.pressure;
+    const uint64_t budgetMb = plan.budgetMb;
+    const uint64_t idleThreshold = plan.idleThresholdSec;
 
     const int bgAdvice = (cfg.reclaimMode == HmPagerReclaimMode::Cold) ? MADV_COLD : MADV_PAGEOUT;
     const bool bgSync = (bgAdvice == MADV_PAGEOUT);
     size_t remainingBytes = static_cast<size_t>(budgetMb) * 1024ULL * 1024ULL;
     const size_t maxTargets = rssEmergency ? 32 : 12;
-    const uint64_t minRecIntervalSec = rssEmergency ? 5 : 30;
 
     struct Target {
         HmDataPager *pager;
@@ -1275,16 +1247,17 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
             const uint64_t idleSec = (lastFault > 0 && nowSec >= lastFault) ? (nowSec - lastFault) : 0;
 
             if (isProt) {
-                // Never page out or MADV_COLD SpringBoard/backboardd/foreground
-                // unless we are actually in RSS emergency (>= 3400 MB).
+                // Never touch foreground/SpringBoard/backboardd except in
+                // RSS emergency (>= 2.95 GB); then page out clean/flushable pages.
                 if (!rssEmergency) continue;
-                if (idleSec < 15) continue;
-                if (lastRec > 0 && lastFault <= lastRec && (nowSec - lastRec) < 45) continue;
+                if (idleSec < 4) continue;
+                if (lastRec > 0 && (nowSec - lastRec) < 8) continue;
                 p->inReclaim_.fetch_add(1, std::memory_order_acq_rel);
-                targets.push_back({p, MADV_COLD, false});
+                const bool usePageout = cfg.reclaimMode != HmPagerReclaimMode::Cold;
+                targets.push_back({p, usePageout ? MADV_PAGEOUT : MADV_COLD, usePageout});
             } else {
                 if (idleSec < idleThreshold) continue;
-                if (lastRec > 0 && lastFault <= lastRec && (nowSec - lastRec) < minRecIntervalSec) continue;
+                if (lastRec > 0 && lastFault <= lastRec && (nowSec - lastRec) < plan.minRecIntervalSec) continue;
                 p->inReclaim_.fetch_add(1, std::memory_order_acq_rel);
                 targets.push_back({p, bgAdvice, bgSync});
             }

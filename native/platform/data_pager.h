@@ -44,6 +44,70 @@ struct HmPagerGlobalConfig {
     bool sparseMprotect = true;
 };
 
+constexpr uint64_t kReclaimEmergencyRssMb = 2950;
+
+// Use the actual interval between successful samples, including subsecond ticks.
+constexpr uint64_t ReclaimMajorFaultsPerSec(int64_t previous, int64_t current,
+    uint64_t previousMs, uint64_t nowMs) {
+    if (current <= previous || nowMs <= previousMs) return 0;
+    return static_cast<uint64_t>(current - previous) * 1000 / (nowMs - previousMs);
+}
+
+// Pure adaptive reclaim policy for HarmonyOS hosts where RSS_THRESHOLD_KILLER
+// can terminate a foreground process around 3.6-3.8 GB total RSS.
+// Reclaims only clean/flushed pager pages (MADV_PAGEOUT) without killing guest
+// processes, keeping background apps and SpringBoard scene state intact.
+struct HmReclaimPlan {
+    bool skip = false;
+    int pressure = 0;
+    bool emergency = false;
+    uint64_t budgetMb = 0;
+    uint64_t idleThresholdSec = 4;
+    uint64_t minRecIntervalSec = 20;
+};
+
+constexpr HmReclaimPlan EvaluateReclaimPlan(uint64_t vmRssMb, uint64_t pssMb, uint64_t memAvailMb,
+    HmPagerReclaimMode mode, uint64_t cfgBudgetMb, uint64_t cfgColdIdleSec, uint64_t majFltPerSec = 0) {
+    HmReclaimPlan plan;
+    if (mode == HmPagerReclaimMode::None) { plan.skip = true; return plan; }
+    plan.emergency = vmRssMb >= kReclaimEmergencyRssMb;
+    if (mode != HmPagerReclaimMode::Adaptive) {
+        plan.pressure = plan.emergency ? 2 : 1;
+        plan.budgetMb = plan.emergency ? 768 : cfgBudgetMb;
+        plan.idleThresholdSec = plan.emergency ? 0 : cfgColdIdleSec;
+        plan.minRecIntervalSec = plan.emergency ? 1 : 20;
+        return plan;
+    }
+    if (!plan.emergency && vmRssMb < 2050 && pssMb < 1200 && memAvailMb > 1100) {
+        plan.skip = true;
+        return plan;
+    }
+    if (plan.emergency) {
+        plan.pressure = 2;
+        plan.budgetMb = 768;
+        plan.idleThresholdSec = 0;
+        plan.minRecIntervalSec = 1;
+    } else if (vmRssMb >= 2650 || pssMb >= 1700 || (memAvailMb <= 900 && vmRssMb >= 2000)) {
+        plan.pressure = 2;
+        plan.budgetMb = 384;
+        plan.idleThresholdSec = 1;
+        plan.minRecIntervalSec = 3;
+    } else if (vmRssMb >= 2250 || pssMb >= 1400 || (memAvailMb <= 1300 && vmRssMb >= 1900)) {
+        plan.pressure = 1;
+        plan.budgetMb = cfgBudgetMb > 192 ? cfgBudgetMb : 192;
+        plan.idleThresholdSec = 2;
+        plan.minRecIntervalSec = 5;
+    } else {
+        plan.pressure = 0;
+        plan.budgetMb = (cfgBudgetMb / 2) > 48 ? (cfgBudgetMb / 2) : 48;
+        plan.idleThresholdSec = cfgColdIdleSec > 4 ? cfgColdIdleSec : 4;
+        plan.minRecIntervalSec = 20;
+    }
+    // Only adaptive budgets respond to refault pressure. Fixed modes returned above.
+    if (!plan.emergency && majFltPerSec > 2000) plan.budgetMb /= 2;
+    return plan;
+}
+
 struct HmHotCluster {
     uint32_t mappingIdx = 0;
     uint32_t clusterStartPage = 0;
@@ -123,7 +187,7 @@ private:
     Mapping *Find(uint64_t address, uint64_t size);
     bool Load(Mapping &mapping, uint64_t index);
     size_t ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, bool &completedSweep);
-    static void RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickSec);
+    static void RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t &prevTickMs);
     void WaitReclaimIdle();
 
     int fd_ = -1;
