@@ -22,6 +22,8 @@ pub(super) fn cleanup_process_iopol(pid: u32) {
 }
 pub(crate) mod abi;
 mod activity;
+pub mod acm;
+pub mod aks;
 mod csops;
 mod display;
 mod fcntl_ops;

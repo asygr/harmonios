@@ -1721,8 +1721,7 @@ pub fn dispatch_persona(process: &Process, frame: &mut TrapFrame) -> bool {
     sync_personas_from_ipc(table);
     // watchOS launchd spawns daemons without an explicit persona, yet system
     // daemons (containermanagerd, lsd, backboardd, pkd, bluetoothd) query the
-    // caller's persona and abort on ESRCH. Mirror XNU/iDroid: expose the
-    // kernel's PERSONA_SYSTEM (id 99, type 4) for watchOS guests.
+    // caller's persona and abort on ESRCH. 
     if super::sysctl::is_watchos()
         && !table.entries.iter().any(|e| persona_id_of(e) == PERSONA_SYSTEM_ID)
     {
@@ -2376,6 +2375,9 @@ pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
         "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
         "CA_DISABLE_COMPUTE_BLUR=1",
         "CA_DISABLE_BACKDROP_COMPUTE=1",
+        "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
+        "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1",
+        "CA_VIBRANT_CLAMP_LIMIT=1",
         "RB_DISABLE_GPU=1",
     ] {
         let key = required.split('=').next().unwrap_or(required);
@@ -3377,7 +3379,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         native_profile.push_str(";watch_nfc=off");
     }
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=1;native={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=6;native={}\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready),
@@ -3729,7 +3731,6 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     "com.apple.nanotimekitcompaniond",
                     "com.apple.watchpresenced",
                 ];
-                // Match iDroid `watchDisabledLabels`: healthlited asserts Apple's 125/3
                 // Mach timebase, locationd expects watch motion sensors not present in the
                 // virtual registry, and passd/phone-only services are disabled on watchOS.
                 const WATCH_DISABLED_LABELS: &[&str] = &[
@@ -3848,7 +3849,14 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                 if should_defer {
                     job.remove("RunAtLoad");
                     job.remove("KeepAlive");
-                    job.remove("LaunchEvents");
+                    // On iOS, weatherd relies on XPC activity and background URL session
+                    // LaunchEvents to wake and refresh WeatherKit data before Weather opens
+                    let keep_launch_events = !super::sysctl::is_watchos()
+                        && job.get("Label").and_then(plist::Value::as_string)
+                            == Some("com.apple.weatherd");
+                    if !keep_launch_events {
+                        job.remove("LaunchEvents");
+                    }
                     job.remove("StartInterval");
                     job.remove("StartCalendarInterval");
                 } else if job
@@ -3981,6 +3989,20 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "GradientBackgroundPosterExtension.appex",
         "PSECollectionExtension.appex",
         "MonogramPosterExtension.appex",
+        "SimpleDigitalPosterExtension.appex",
+        "SimpleClockPosterExtension.appex",
+        "InfographPoster.appex",
+        "PhotosMemoriesPoster.appex",
+        "CalendarPosterExtension.appex",
+        "ImagePlaygroundPosterExtension.appex",
+        "PhotosClockPoster.appex",
+        "WidgetFaceExtension.appex",
+        "WeatherFace.appex",
+        "AccessibilityControlsExtension.appex",
+        "ToggleAirplaneModeExtension.appex",
+        "MusicRecognitionControls.appex",
+        "pivtoken.appex",
+        "secelemtoken.appex",
         "Widget.appex",
         "Widgets.appex",
         "WidgetsExtension.appex",
@@ -4045,7 +4067,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     {
         let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
         let stamp_final = format!(
-            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=1;native={}\n",
+            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=6;native={}\n",
             targets_arr.len(),
             new_cache_len,
             u8::from(pkd_daemon_ready),

@@ -1,3 +1,16 @@
+### 2026-12-29 Apple Secure（`AppleKeyStore` + `AppleCredentialManager`）完整移植、`weatherd` `LaunchEvents` 与文件夹模糊降载（`v1001674` → `v1001675`）
+
+- **参考 `external_refs/iDroid` 实现 Apple Secure IOKit 服务**：
+  1. **[aks.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/aks.rs) + [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)（`AppleKeyStore`）**：完整移植 `iDroid` `kernel/aks.h` + `aks_crypto.h`，纯 Rust 实现 SHA-256、HMAC-SHA256、AES-256、RFC 3394 AES-KW、RFC 5649 AES-KWP、ChaCha20-Poly1305 AEAD、规范 ASN.1 DER 编解码与 ACL 策略校验（拒绝 `key_class_akpu = 12` 与锁屏口令/生物识别约束）；持久化 32 字节 `<ios_root>/../aks.key`（`0600`）；实现 selector 10/11（兼容旧 `'IDKW'`/`'HMKW'` 包装）与完整 selector 43（`0x2b` `aks_ref_key_*` 多路复用：`oc`/`oe`/`ow`/`od`/`ouw`/`ocwe`/`ocww`/`odel`，支持 32 KiB OOL 回复）。
+  2. **[acm.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/acm.rs) + [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)（`AppleCredentialManager`）**：完整移植 `iDroid` `kernel/acm.h` + `iokit.cpp` `DRCS` 命令分发（`0x02`/`0x03`/`0x05`/`0x06`/`0x09`/`0x0b`/`0x12`/`0x13`/`0x19`/`0x20`/`0x24`/`0x25`/`0x29`/`0x33`/`0x34`）与 selector 2 日志级别读取，注册 `AppleCredentialManager` IOKit 节点并开放用户态连接。
+  3. **`weatherd` `LaunchEvents` 与 QuartzCore 模糊降载**：[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 在非 watchOS 平台保留 `com.apple.weatherd` 的 `LaunchEvents`（对齐 `iDroid` `launchd.go:812`，`boot_fast=6`）；[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 与 [bootstrap.rs](file:///Users/oboard/Development/Harmonios/runtime/src/bootstrap.rs) 注入 `CA_DISABLE_COMPUTE_COPY_BASE_MIP=1`、`CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1`、`CA_VIBRANT_CLAMP_LIMIT=1`；[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) `has_non_black_poster_home_snapshot` 兼容 `-home.png`。
+- **单元测试与真机验证（`MRT-AL10` / `v1001675` / `hmruntime payloadSha256: b81aa01424fe0507`）**：
+  - `cargo test --manifest-path runtime/Cargo.toml --lib 'darwin::a'`：**11/11 通过**（`darwin::aks` 3/3 + `darwin::acm` 3/3 + `abi`/`activity`）。
+  - 真机冷启 `BOOT_READY = 16s`，`<ios_root>/../aks.key`（32 B, `0600`）已落盘；`SpringBoard` 首次直接打开 `AppleCredentialManager`（`SimIOServiceOpen: pid=25 cls=AppleCredentialManager -> port=0xc003`），`coreauthd` 正常启动且无 SIGSEGV；20+ 原生守护进程正常接入 `AppleKeyStore`。
+  - **天气与定位**：`Weather.app` 显示「深圳市 / 我的位置」，`weatherd` 收到 `PUT https://weather-edge.apple.com/v1/configs`（`HTTP 200`, `8560 bytes`, `cb=1`）。（注：Apple `weather-data.apple.com` 与 `weather-analytics-events.apple.com` 需硬件 Secure Enclave DeviceCheck/Mescal 证书签名，`iDroid` 同样禁用了 `com.apple.devicecheckd`，故原生天气温度仍为 `--`。）
+  - **滑动与文件夹帧率**：主屏左右滑动实测 **`82.7 FPS`**（`dtUs p50 = 11.6 ms`, `presentUs p50 = 0.63 ms`）；打开 `实用工具` 文件夹（`508 passes / 6600 draws`）实测 **`52.8 FPS`**（`dtUs p50 = 13.25 ms`, `sw = 0.67 ms`，较 `v1001673` 的 `11.8–34.6 FPS` / `dtUs p50 = 24.1 ms` 大幅改善）。
+  - **待续项（壁纸黑底）**：已拉取验证 `PRBPosterExtensionDataStore/61/Extensions/com.apple.MercuryPoster/configurations/BDDC6599-.../versions/0/RuntimeSnapshot-...-home.png`（`2.4 MB`, `852×1916 @2x` 全彩 iOS 27 壁纸，SQLite `SELECTED=1`）完好，但 `SpringBoard` 尚未渲染该快照，待后续专查 `PaperBoardUI` 快照加载路径。
+
 ### 2026-12-29 定位/天气链路修复（`weatherd` 无头 HTTP 泵 + `GEOMapItem` 时区回退）与文件夹/壁纸排查（`v1001673`）
 
 - **根因定位与修复**：
