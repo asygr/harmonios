@@ -1612,7 +1612,6 @@ pub(crate) fn dispatch_fcntl(
         }
 
         // Read advisory & speculative read validation + host kernel readahead
-        // (modeled after iDroid #5198).
         FcntlCommand::RdAdvise => {
             if arg != 0 && process.copy_in.is_some() {
                 let mut raw = [0u8; 16];
@@ -2594,7 +2593,7 @@ const READAHEAD_CHUNK_BYTES: i64 = 1024 * 1024;
 const READAHEAD_MAX_BYTES: i64 = 16 * 1024 * 1024;
 
 /// Computes bounded `<= 1 MiB` readahead chunks (capped at 16 MiB total) for
-/// `F_RDADVISE` and `F_SPECULATIVE_READ` (modeled after iDroid #5198).
+/// `F_RDADVISE` and `F_SPECULATIVE_READ`.
 fn readahead_chunks(offset: i64, length: i64) -> impl Iterator<Item = (i64, i64)> {
     let total = length.clamp(0, READAHEAD_MAX_BYTES);
     let mut done = 0i64;

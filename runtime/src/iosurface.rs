@@ -331,7 +331,9 @@ pub unsafe extern "C" fn hm_set_shared_fd_dir(dir: *const c_char) {
 
 #[cfg(unix)]
 pub fn create_shared_fd(size: u64) -> Option<i32> {
+    #[cfg(not(target_os = "macos"))]
     use std::ffi::CString;
+    #[cfg(not(target_os = "macos"))]
     extern "C" {
         fn open(path: *const c_char, oflag: i32, ...) -> i32;
         fn unlink(path: *const c_char) -> i32;

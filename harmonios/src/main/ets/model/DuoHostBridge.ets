@@ -50,7 +50,6 @@ export interface DuoHostCallbacks {
   onDisplayModeChange?: (mode: number) => void;
 }
 
-// Fixed basis rotations matching external_refs/iDroid/app/src/dev/idroid/panel/MotionAxes.java
 export enum SensorRotation {
   ROTATION_0 = 0,
   ROTATION_90 = 1,

@@ -6516,18 +6516,6 @@ pub unsafe extern "C" fn hm_metal_objc_work_counts_delta(
     let d_drw = cur
         .passes_not_inline_draws
         .saturating_sub(p.passes_not_inline_draws);
-    let d_et = cur
-        .render_log_ends_by_thread
-        .saturating_sub(p.render_log_ends_by_thread);
-    let d_ep = cur
-        .render_log_ends_by_program
-        .saturating_sub(p.render_log_ends_by_program);
-    let d_ct = cur
-        .render_log_commits_by_thread
-        .saturating_sub(p.render_log_commits_by_thread);
-    let d_cp = cur
-        .render_log_commits_by_program
-        .saturating_sub(p.render_log_commits_by_program);
     let d_wt = cur.render_log_waits.saturating_sub(p.render_log_waits);
     let d_p0 = cur
         .draws_pushing_set_zero

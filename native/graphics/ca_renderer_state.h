@@ -55,7 +55,7 @@ struct CATransform3D { double m[16]; };
 
 enum class FacadeKind {
     Device, Texture, Queue, CommandBuffer, Library, Function, Pipeline, Buffer, RenderEncoder,
-    Sampler, BlitEncoder, DepthStencil, ComputePipeline, ComputeEncoder, Count
+    Sampler, BlitEncoder, DepthStencil, ComputePipeline, ComputeEncoder, Heap, Count
 };
 constexpr size_t kFacadeCount = static_cast<size_t>(FacadeKind::Count);
 

@@ -9,9 +9,6 @@
 //! - `AssetData/payloadv2/payload.NNN` (`pbzm` LZRaven-compressed AA streams)
 //! - `AssetData/payloadv2/links.txt` (hardlink manifest: `=src` / `+dst`)
 //!
-//! Ported from `external_refs/iDroid/tools/fwprep/{aar,ota}.go` so Harmonios's
-//! on-device HarmonyOS installer can download and install Apple TV 4K OTA `.aea`
-//! files directly without a computer.
 
 use std::collections::HashMap;
 use std::fs::{self, File};

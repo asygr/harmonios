@@ -31,6 +31,7 @@ bool InstallGuestDateFormatterFallback(GuestSceneCalls &);
 bool InstallGuestBackgroundSessionFallback(GuestSceneCalls &);
 bool InstallGuestAppGroupContainerFallback(GuestSceneCalls &);
 void InstallGuestEarlyRuntimeHooks();
+void InstallWidgetExtSiriKitIntentBridge(GuestSceneCalls &);
 void GuestWidgetExtensionStartMachListener(void *selfObj, void *sel);
 void CacheGuestStubSelectors(GuestSceneCalls &);
 bool PublishGuestInterfaceStyle(GuestSceneCalls &, void *scene, int32_t style);

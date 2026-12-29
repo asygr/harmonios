@@ -129,10 +129,6 @@ pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-pub fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled, Ordering::Release);
-}
-
 /// Monotonic sequence incremented whenever the guest issues `SCAN_REQ` / `SCAN_REQ_MULTIPLE`.
 pub fn scan_request_seq() -> u64 {
     SCAN_REQUEST_SEQ.load(Ordering::Acquire)
@@ -166,16 +162,6 @@ fn effective_report(st: &WifiControlState) -> WifiReport {
         r.security = SEC_UNKNOWN;
     }
     r
-}
-
-/// Return the live host Wi-Fi report if HarmonyOS has delivered one.
-pub fn current_host_report() -> Option<WifiReport> {
-    let st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if st.has_report {
-        Some(effective_report(&st))
-    } else {
-        None
-    }
 }
 
 /// Convert Wi-Fi RSSI (dBm) to standard iOS status bar signal bars (`0..=3`).
@@ -1020,7 +1006,6 @@ pub fn try_ioctl(process: &Process, frame: &mut TrapFrame, req: u32, arg: u64) -
             if &buf[..name_end] != b"en0" {
                 return Some(process.complete_bsd_errno(frame, Errno::Enxio));
             }
-            let a_type = u32::from_le_bytes(buf[16..20].try_into().unwrap());
             let res = if req == SIOCGA80211 {
                 handle_get_a80211(process, arg, &mut buf)
             } else {

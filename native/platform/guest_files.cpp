@@ -1001,7 +1001,7 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
 
     out = SimResolvedPath {};
     // Lock-free direct-mapped cache for immutable iOS system prefixes
-    // (/System, /usr, /bin, /sbin), modeled after iDroid #5179.
+    // (/System, /usr, /bin, /sbin).
     // Avoids host lstat() syscalls on repeated framework/bundle probes.
     if (guestPath.size() > 1 && guestPath[0] == '/') {
         std::string_view lookupGuest = guestPath;

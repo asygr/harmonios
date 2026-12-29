@@ -96,7 +96,7 @@ export struct WatchShell {
       this.crownDetentBucket = detentBucket;
       this.onHaptic(false);
     }
-    // Mirror iDroid WatchCase: dragging finger down along the crown scrolls watchOS up.
+
     const scrollDelta = -deltaVp * 0.9;
     this.onScrollEvent(0, scrollDelta);
   }

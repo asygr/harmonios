@@ -5965,10 +5965,6 @@ impl MachHub {
         let sender_role = Self::cached_process_role_locked(&mut state, sender.pid);
         let dest_role = Self::cached_process_role_locked(&mut state, dest_pid);
         {
-            let port_svc = state
-                .port_lookup_names
-                .get(&remote_binding.global_id)
-                .map(String::as_str);
             let msg_id = read_u32(&bytes, 20);
             // Track launchd XPC lookup/checkin service names only on bootstrap lookup/checkin requests.
             if dest_pid == 1

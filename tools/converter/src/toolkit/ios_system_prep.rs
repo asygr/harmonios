@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use zip::write::FileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-const LAUNCHD_PRUNE_VERSION: &str = "p1-2-v12\n";
+const LAUNCHD_PRUNE_VERSION: &str = "p1-2-v13\n";
 const REGISTRY_VERSION_PHONE: &str = "6\n";
 
 const WATCH_KEEP_LABELS: &[&str] = &["com.apple.Carousel"];
@@ -118,6 +118,10 @@ pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
     "com.apple.systemstatusd",
     "com.apple.mobilegestalt.xpc",
     "com.apple.sleepd",
+    // WidgetKit `CHSIntentReference(intent:)` (ControlAction.swift:58) resolves AppIntents
+    // metadata through `com.apple.linkd.registry` / `.autoShortcut`; without linkd every
+    // widget/control extension traps with `nilError` and widgets render blank.
+    "com.apple.linkd",
 ];
 
 pub const LAUNCHD_DISABLED_LABELS: &[&str] = &[
@@ -216,7 +220,6 @@ pub const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.ospredictiond",
     "com.apple.intelligentroutingd",
     "com.apple.milod",
-    "com.apple.linkd",
     "com.apple.CommCenter",
     "com.apple.CommCenterMobileHelper",
     "com.apple.telephonyutilities.callservicesd",
@@ -3110,7 +3113,9 @@ fn compile_daemons_parallel(
                                     | "/usr/libexec/xpcproxy"
                                     | "/usr/libexec/backboardd"
                                     | "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
-                            ) || framework_file(guest_path) {
+                            ) || (framework_file(guest_path)
+                                && !guest_path.contains(".appex/")
+                                && !guest_path.contains("/PlugIns/")) {
                                 Err(format!("critical system target {guest_path} failed: {err}"))
                             } else {
                                 eprintln!("    [skip non-AOT daemon {guest_path}]: {err}");

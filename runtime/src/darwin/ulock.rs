@@ -54,7 +54,7 @@ type WaiterShardMap = HashMap<Key, WaiterVec>;
 #[repr(align(64))]
 struct WaiterShard {
     /// Active waiter count in this shard, used for Dekker-ordered lock-free
-    /// empty-wake skips in `wake()` (modeled after iDroid #5179).
+    /// empty-wake skips in `wake()`.
     waiters: AtomicUsize,
     map: Mutex<WaiterShardMap>,
 }

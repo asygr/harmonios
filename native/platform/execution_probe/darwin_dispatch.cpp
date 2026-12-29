@@ -584,7 +584,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             // madvise(addr, len, MADV_NORMAL..MADV_PAGEOUT):
             // Honor Darwin read-ahead / access-pattern hints (MADV_NORMAL=0,
             // MADV_RANDOM=1, MADV_SEQUENTIAL=2, MADV_WILLNEED=3) in <=1 MiB
-            // chunks capped at 16 MiB (modeled after iDroid #5198) to reduce
             // synchronous major page faults during cold app launch and asset
             // loading, while keeping MADV_DONTNEED..MADV_PAGEOUT as safe no-ops.
             const uint64_t addr = state.regs[0];
@@ -1271,8 +1270,11 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     const auto profile = hm::probe::ResolveProcessProfile(
         CurrentSession().profileFlags.load(std::memory_order_relaxed), curExe);
     const bool isUserApp = profile.has(hm::probe::kProfUserApp);
+    const bool isNonPosterWidgetExt =
+        CurrentSession().isWidgetExtension.load(std::memory_order_acquire) &&
+        !profile.has(hm::probe::kProfWallpaperPosterAppex);
 #if defined(HM_HAS_AOT_TARGET)
-    if (!guestWorker && isUserApp && frame.number == -47 &&
+    if (!guestWorker && (isUserApp || isNonPosterWidgetExt) && frame.number == -47 &&
             !CurrentSession().appCodeExecuted.load(std::memory_order_relaxed)) {
         if (const uintptr_t appCaller = FindAppCodeCallerOutsideDyld(state)) {
             MarkAppCodeExecuted(appCaller);
@@ -1282,15 +1284,23 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     const bool idleKitEligible =
         profile.has(hm::probe::kProfIdleKitTrigger) &&
         (!isUserApp || CurrentSession().appCodeExecuted);
+    const uint32_t migId = static_cast<uint32_t>(frame.arguments[4] >> 32);
+    const bool isChronod =
+        !CurrentSession().customArgv.empty() &&
+        CurrentSession().customArgv[0].find("/chronod") != std::string::npos;
     if (!guestWorker && !inspectingUiSnapshot &&
             frame.number == -47 &&
-            ((frame.arguments[4] >> 32) == 2862 ||
-             (idleKitEligible &&
-              (!isUserApp || SceneIdleStackMatches(state)) &&
-              (idleMachReceive ||
-               ((frame.arguments[1] & 3) == 2 &&
-                (isUserApp || trapCount.load(std::memory_order_relaxed) >= 600))))) &&
-            CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) &&
+            (((isNonPosterWidgetExt || isChronod) &&
+              (CurrentSession().appCodeExecuted.load(std::memory_order_relaxed) ||
+               trapCount.load(std::memory_order_relaxed) >= 500)) ||
+             ((migId == 2862 ||
+               (migId == 2889 && trapCount.load(std::memory_order_relaxed) >= 200) ||
+               (idleKitEligible &&
+                (!isUserApp || SceneIdleStackMatches(state)) &&
+                (idleMachReceive ||
+                 ((frame.arguments[1] & 3) == 2 &&
+                  (isUserApp || trapCount.load(std::memory_order_relaxed) >= 600))))) &&
+              CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire))) &&
             !CurrentSession().simMetalDeviceRegistered.exchange(true, std::memory_order_acq_rel)) {
         simMetalRegisterPending = true;
         sceneResumePc = resumePc;

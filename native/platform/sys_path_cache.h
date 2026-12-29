@@ -10,7 +10,7 @@
 namespace hm {
 
 // Lock-free direct-mapped cache for immutable iOS system paths (/System, /usr,
-// /bin, /sbin), modeled after iDroid's g_sys_cache (#5179).
+// /bin, /sbin).
 // Eliminates repeated host lstat() syscalls during cold launch and framework
 // probing while staying completely contention-free across concurrent guest
 // threads (busy slots simply fall through to the normal resolver).

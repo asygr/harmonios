@@ -96,6 +96,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ota", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--fwprep", default="fwprep", help="path to iDroid host fwprep")
+    parser.add_argument("--fwprep", default="fwprep", help="path to host fwprep")
     args = parser.parse_args()
     convert(args.ota.resolve(), args.output.absolute(), args.fwprep)

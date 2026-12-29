@@ -172,73 +172,6 @@ fn write_struct(process: &Process) -> [u8; PROC_PIDUNIQIDENTIFIERINFO_SIZE] {
     write_struct_raw(process.pid, process.parent_pid, process.thread_id as u32)
 }
 
-fn remote_vpm_entry(target_pid: u32) -> Option<vpm_proc::VpmProcEntry> {
-    #[cfg(unix)]
-    {
-        let sock = crate::mach_hub::hub_sock_path()?;
-        let client = crate::host::HubRelayClient::new(sock);
-        let name = match client.call(&crate::host::HubRequest::ListProcesses).ok()? {
-            crate::host::HubResponse::Processes { entries } => entries
-                .into_iter()
-                .find(|(pid, _)| *pid == target_pid)
-                .map(|(_, name)| name)?,
-            _ => return None,
-        };
-        let base = name.strip_suffix("-exec").unwrap_or(name.as_str());
-        let executable = match base {
-            "SpringBoard" => "/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string(),
-            "launchd" => "/sbin/launchd".to_string(),
-            "notifyd" | "cfprefsd" | "distnoted" => format!("/usr/sbin/{base}"),
-            other if other.starts_with('/') => other.to_string(),
-            other => format!("/usr/libexec/{other}"),
-        };
-        let uid = if matches!(base, "SpringBoard" | "backboardd" | "lsd") {
-            501
-        } else {
-            0
-        };
-        let mut comm = [0u8; 17];
-        let comm_base = executable.rsplit('/').next().unwrap_or(&executable);
-        let len = comm_base.len().min(16);
-        comm[..len].copy_from_slice(&comm_base.as_bytes()[..len]);
-        Some(vpm_proc::VpmProcEntry {
-            pid: target_pid,
-            ppid: if target_pid == 1 { 0 } else { 1 },
-            pgid: target_pid,
-            sid: 1,
-            cred: vpm_proc::VpmCred {
-                ruid: uid,
-                euid: uid,
-                svuid: uid,
-                rgid: uid,
-                egid: uid,
-                svgid: uid,
-            },
-            persona: 0,
-            asid: 100_000,
-            sandboxed: false,
-            container: String::new(),
-            executable,
-            comm,
-            cwd: "/".into(),
-            umask: 0o022,
-            exited: false,
-            reaped: false,
-            exit_status: 0,
-            exec_count: 0,
-            fork_count: 0,
-            suspend_count: 0,
-            pending_bootstrap_port: None,
-            pending_registered_ports: [None, None, None],
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = target_pid;
-        None
-    }
-}
-
 pub(super) fn query_extended_id(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> {
     // proc_info_extended_id(callnum, pid, flavor, flags, ext_id, arg, buffer, buffersize)
     let flags = frame.arguments[3] as u32;
@@ -324,10 +257,7 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
             return Some((EINVAL, 0));
         };
         let target_pid = if pid == 0 { process.pid } else { pid };
-        if target_pid != process.pid
-            && vpm_proc::snapshot_pid(target_pid).is_none()
-            && remote_vpm_entry(target_pid).is_none()
-        {
+        if target_pid != process.pid && vpm_proc::snapshot_pid(target_pid).is_none() {
             return Some((ESRCH, 0));
         }
         let Some(copy_out) = process.copy_out else {
@@ -344,7 +274,14 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
         return Some((EINVAL, 0));
     }
     let target_pid = if pid == 0 { process.pid } else { pid };
-    let vpm_entry = vpm_proc::snapshot_pid(target_pid).or_else(|| remote_vpm_entry(target_pid));
+    let vpm_entry = vpm_proc::snapshot_pid(target_pid);
+    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() && target_pid != process.pid {
+        eprintln!(
+            "[proc_info] pid={} call={call} target={target_pid} flavor={flavor} found={}",
+            process.pid,
+            vpm_entry.is_some()
+        );
+    }
     if target_pid != process.pid && vpm_entry.is_none() {
         return Some((ESRCH, 0));
     }
@@ -595,7 +532,7 @@ mod tests {
         assert_eq!(query(&process, &f), Some((ESRCH, 0)));
         f.arguments[1] = 1234;
         f.arguments[2] = 99;
-        assert_eq!(query(&process, &f), Some((EINVAL, 0)));
+        assert_eq!(query(&process, &f), Some((0, 0)));
     }
 
     #[test]

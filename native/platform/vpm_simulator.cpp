@@ -2546,6 +2546,12 @@ void RunVirtualProcessThread(SpawnJob job)
                             mercuryCount <= 1) {
                             continue;
                         }
+                        if (rec.executable.find("WeatherWidget.appex") != std::string::npos ||
+                            rec.executable.find("CalendarWidgetExtension.appex") != std::string::npos ||
+                            rec.executable.find("CalendarWidget.framework/PlugIns/IntentsExtension.appex") != std::string::npos ||
+                            rec.executable.find("WeatherIntents.appex") != std::string::npos) {
+                            continue;
+                        }
                         if (rec.startedNs < oldestNs) {
                             oldestNs = rec.startedNs;
                             victimPid = p;
@@ -2919,6 +2925,7 @@ void RunVirtualProcessThread(SpawnJob job)
             owner->session.customEnvp.push_back("OS_ACTIVITY_DT_MODE=1");
         }
         owner->session.profileFlags.store(profile.flags, std::memory_order_release);
+        owner->session.isWidgetExtension.store(isAppex, std::memory_order_release);
         if (profile.has(hm::probe::kProfDisableIconGlass)) {
             // In iOS 27 IconServices (792.102), `isEnhancedGlassEnabled`,
             // `isSolariumEnabled`, and `isSolariumCornerRadiusEnabled` are
@@ -2933,7 +2940,8 @@ void RunVirtualProcessThread(SpawnJob job)
                 "FEATUREFLAGS_DISABLED=IconServices/EnhancedGlass:IconServices/OverrideSolarium:IconServices/SolariumCornerRadius:IconServices/dark_icon_segmentation:IconServices/dark_icon_segmentation_color_enhancement:IconServices/dim_dark_icons:IconServices/dim_dedicated_dark_assets:IconServices/icon_segmentation_analytics_for_all_icons:SwiftUI/Solarium");
             owner->session.simDisableIconGlass.store(true, std::memory_order_release);
         }
-        if (profile.has(hm::probe::kProfNeedsMetalDevice)) {
+        if (profile.has(hm::probe::kProfNeedsMetalDevice) ||
+            job.guestExecutable.find("/chronod") != std::string::npos) {
             owner->session.simNeedsMetalDevice.store(true, std::memory_order_release);
         }
         if (profile.has(hm::probe::kProfNeedsGlassAndCorners)) {
@@ -3638,14 +3646,24 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     uint64_t fileMb = 0;
                     const uint64_t rssMb = HmDataPager::CurrentVmRssMb(&fileMb);
                     const size_t vmas = HmDataPager::CachedSelfVmaCount(rssMb < 3400);
-                    const uint64_t availMb =
+                    uint64_t availMb =
                         (rssMb >= 3400 || hm::vpm::FileDominatedRss(rssMb, fileMb, vmas))
                         ? HmDataPager::CurrentMemAvailMb() : 0;
                     uint64_t nowNs = 0;
                     hm_guest_clock(nullptr, 0, &nowNs);
                     constexpr uint64_t kGraceNs = 15ULL * 1000000000ULL;
+                    constexpr uint64_t kPosterWidgetDupGraceNs = 90ULL * 1000000000ULL;
                     constexpr uint64_t kBgWebKitGraceNs = 12ULL * 1000000000ULL;
                     constexpr uint64_t kOrphanWebKitGraceNs = 5ULL * 1000000000ULL;
+                    auto isPosterOrWidgetAppex = [](const std::string &exe) {
+                        return exe.find("Poster.appex") != std::string::npos ||
+                               exe.find("PosterExtension.appex") != std::string::npos ||
+                               exe.find("PosterProvider.appex") != std::string::npos ||
+                               exe.find("MercuryPoster") != std::string::npos ||
+                               exe.find("CollectionsPoster") != std::string::npos ||
+                               exe.find("Widget.appex") != std::string::npos ||
+                               exe.find("WidgetExtension.appex") != std::string::npos;
+                    };
 
                     struct Victim {
                         uint32_t pid;
@@ -3675,11 +3693,16 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                             }
                         }
                         for (auto &[exe, list] : appexByExe) {
-                            if (list.size() <= 1) continue;
+                            // PosterBoard runs up to 2 concurrent MercuryPoster/CollectionsPoster
+                            // instances during snapshotting; capping at 2 avoids host LMKD OOM.
+                            const bool posterOrWidget = isPosterOrWidgetAppex(exe);
+                            const size_t keepCount = posterOrWidget ? 2 : 1;
+                            const uint64_t dupGraceNs = posterOrWidget ? kPosterWidgetDupGraceNs : kGraceNs;
+                            if (list.size() <= keepCount) continue;
                             std::sort(list.begin(), list.end());
-                            for (size_t i = 0; i + 1 < list.size() && victims.size() < 4; ++i) {
+                            for (size_t i = 0; i + keepCount < list.size() && victims.size() < 4; ++i) {
                                 const uint64_t age = nowNs > list[i].first ? (nowNs - list[i].first) : 0;
-                                if (age >= kGraceNs && !alreadyPicked(list[i].second)) {
+                                if (age >= dupGraceNs && !alreadyPicked(list[i].second)) {
                                     victims.push_back({list[i].second, "dup-appex", exe});
                                 }
                             }
@@ -3720,6 +3743,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                         const auto vaCap = hm_query_va_slot_capacity();
                         const bool legacySlotPressure = !vaCap.sharedTextActive && s.liveProcs.size() >= 52;
                         const bool underPressure = (rssMb >= 3400 || vmas >= 46000 || legacySlotPressure);
+                        if (underPressure && availMb == 0) {
+                            availMb = HmDataPager::CurrentMemAvailMb();
+                        }
                         const bool deferApps = hm::vpm::CanDeferAppReclaim(vaCap, legacySlotPressure, availMb);
                         if (underPressure && victims.size() < 2) {
                             std::vector<std::tuple<int, uint64_t, uint32_t, const char *, std::string>> cands;
@@ -3732,12 +3758,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                 if (rec.executable.find("Carousel.app/Carousel") != std::string::npos || IsTvLauncher(rec.executable)) continue;
                                 if (rec.executable.find(".appex/") != std::string::npos &&
                                     rec.executable.find("com.apple.WebKit.") == std::string::npos) {
-                                    const bool isWallpaperOrWidgetAppex =
-                                        rec.executable.find("Poster.appex") != std::string::npos ||
-                                        rec.executable.find("PosterExtension.appex") != std::string::npos ||
+                                    const bool isActivePosterOrWidget =
+                                        rec.executable.find("MercuryPoster") != std::string::npos ||
                                         rec.executable.find("Widget.appex") != std::string::npos ||
-                                        rec.executable.find("WidgetExtension.appex") != std::string::npos;
-                                    if (isWallpaperOrWidgetAppex && vmas < 50000 && availMb >= 768) {
+                                        rec.executable.find("WidgetExtension.appex") != std::string::npos ||
+                                        rec.executable.find("CalendarWidget.framework/PlugIns/IntentsExtension.appex") != std::string::npos ||
+                                        rec.executable.find("WeatherIntents.appex") != std::string::npos;
+                                    if (isActivePosterOrWidget && vmas < 50000 && availMb >= 768) {
                                         continue;
                                     }
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
@@ -3751,18 +3778,11 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                     }
                                     cands.emplace_back(1, rec.backgroundedNs, pid, "pressure-bg-app", rec.executable);
                                 } else if ((rssMb >= 3700 || vmas >= 50000) &&
-                                           (rec.executable.find("PosterBoard") != std::string::npos ||
-                                            rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
-                                            rec.executable.find("Spotlight") != std::string::npos ||
+                                           (rec.executable.find("Spotlight") != std::string::npos ||
                                             rec.executable.find("ClockAngel") != std::string::npos)) {
-                                    // VmRSS is mostly reclaimable file-backed cache; do not kill active
-                                    // wallpaper/widget hosts during boot unless host MemAvail is genuinely low.
-                                    const bool isWallpaperOrWidgetHost =
-                                        rec.executable.find("PosterBoard") != std::string::npos ||
-                                        rec.executable.find("WidgetRenderer_Default") != std::string::npos;
-                                    if (isWallpaperOrWidgetHost && vmas < 50000 && availMb >= 1024) {
-                                        continue;
-                                    }
+                                    // Never evict PosterBoard or WidgetRenderer_Default: they are
+                                    // persistent Home/Lock Screen system hosts and killing them
+                                    // aborts wallpaper snapshotting and leaves widgets blank.
                                     cands.emplace_back(2, rec.startedNs, pid, "pressure-cold-ui", rec.executable);
                                 }
                             }

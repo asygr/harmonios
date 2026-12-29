@@ -818,6 +818,7 @@ pub unsafe extern "C" fn vm_remap(
         let mut target = unsafe { *target_address };
         let mut cur: libc::vm_prot_t = 0;
         let mut max: libc::vm_prot_t = 0;
+        #[allow(deprecated)]
         let self_task = unsafe { libc::mach_task_self() };
         let kr = unsafe {
             mach_vm_remap(

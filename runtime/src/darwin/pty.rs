@@ -3794,6 +3794,7 @@ fn cmd_probe(args: &[String], st: &mut ShellState) -> (bool, String) {
             return (true, out);
         }
         // Snapshot up to 2s of follow updates so non-interactive shells return cleanly.
+        #[cfg_attr(not(any(target_env = "ohos", target_os = "android")), allow(unused_mut))]
         let mut combined = out;
         #[cfg(any(target_env = "ohos", target_os = "android"))]
         unsafe {
