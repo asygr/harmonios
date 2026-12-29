@@ -1001,10 +1001,10 @@ fn check_acl(ed: Option<&[u8]>, op: Option<&[u8]>) -> i32 {
 
 fn derive_wrap_kek(master_key: &[u8; K_MASTER_KEY_SIZE], keybag_handle: i32, key_class: u32) -> [u8; 32] {
     const LABEL: &[u8] = b"harmonios-aks-wrap-v1";
-    let mut msg = [0u8; 18 + 8];
-    msg[..18].copy_from_slice(LABEL);
-    msg[18..22].copy_from_slice(&(keybag_handle as u32).to_le_bytes());
-    msg[22..26].copy_from_slice(&key_class.to_le_bytes());
+    let mut msg = [0u8; LABEL.len() + 8];
+    msg[..LABEL.len()].copy_from_slice(LABEL);
+    msg[LABEL.len()..LABEL.len() + 4].copy_from_slice(&(keybag_handle as u32).to_le_bytes());
+    msg[LABEL.len() + 4..].copy_from_slice(&key_class.to_le_bytes());
     crypto::hmac_sha256(master_key, &msg)
 }
 
@@ -1197,11 +1197,11 @@ fn derive_ref_key(
     key_id: &[u8; K_REF_KEY_ID_SIZE],
 ) -> [u8; 32] {
     const LABEL: &[u8] = b"harmonios-aks-refkey-v1";
-    let mut msg = [0u8; 20 + 8 + K_REF_KEY_ID_SIZE];
-    msg[..20].copy_from_slice(LABEL);
-    msg[20..24].copy_from_slice(&(keybag_handle as u32).to_le_bytes());
-    msg[24..28].copy_from_slice(&key_class.to_le_bytes());
-    msg[28..].copy_from_slice(key_id);
+    let mut msg = [0u8; LABEL.len() + 8 + K_REF_KEY_ID_SIZE];
+    msg[..LABEL.len()].copy_from_slice(LABEL);
+    msg[LABEL.len()..LABEL.len() + 4].copy_from_slice(&(keybag_handle as u32).to_le_bytes());
+    msg[LABEL.len() + 4..LABEL.len() + 8].copy_from_slice(&key_class.to_le_bytes());
+    msg[LABEL.len() + 8..].copy_from_slice(key_id);
     crypto::hmac_sha256(master_key, &msg)
 }
 

@@ -1,3 +1,13 @@
+### 2026-12-29 全局切回原生 Apple `CFNetwork` + `mDNSResponder`/`trustd`/`nsurlsessiond` + 真实 BSD Socket 并修复 `aks.rs` 标签长度 panic（`v1001678` → `v1001679`）
+
+- **根因定位与修复**：
+  1. **`securityd` `SIGABRT` 修复（[aks.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/aks.rs)）**：`derive_wrap_kek`（`b"harmonios-aks-wrap-v1"`, 21 B）与 `derive_ref_key`（`b"harmonios-aks-refkey-v1"`, 23 B）此前硬编码切片长度 `18`/`20`，在 `securityd` 触发密钥派生时产生 `copy_from_slice` 长度不匹配 panic。改为使用 `LABEL.len()`，11/11 `darwin::a*` 单元测试通过。
+  2. **全局默认走 Apple 原生网络栈（[urlsession_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/urlsession_kit.cpp)）**：`InstallUrlSessionKit` 改为默认关闭（仅 `HM_URLSESSION_KIT=1` 时作为显式回退启用），让所有进程统一走原生 `CFNetwork` + `com.apple.nsurlsessiond` + `trustd`/`securityd` + 真实 BSD socket。
+  3. **早期拉起 `mDNSResponder` 与 `trustd`（[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)）**：将 `com.apple.mDNSResponder.reloaded` 与 `com.apple.trustd` 加入 `EAGER_CORE_BOOT_LABELS` 与 `FORCE_RUN_AT_LOAD_LABELS`（`boot_fast=7`），避免开机后 VA 槽位占满导致 `mDNSResponder` 无法启动。
+- **真机验证（`MRT-AL10` / `v1001679` / `hmruntime payloadSha256: de88d82629bca274`）**：
+  - 冷启 `BOOT_READY = 16s`，零 `securityd` `SIGABRT`；全部 6 个原生网络/安全守护进程（`trustd` pid=36、`mDNSResponder` pid=39、`trustdFileHelper` pid=44、`nehelper` pid=45、`nsurlsessiond` pid=52、`securityd` pid=60）在 3.9s 内全部就绪常驻。
+  - 全局日志确认 `Installed Network kits (dns=1 url=0)`，`Weather.app`（pid=81）+ `WeatherWidget`（pid=83）+ `weatherd`（pid=174）均正常拉起并显示「深圳市 / 我的位置」（原生天气温度数据仍为 `--`，待继续跟踪原生 `CFNetwork` / `weatherd` 与 `weatherkit.apple.com` 鉴权链路）。
+
 ### 2026-12-29 Apple Secure（`AppleKeyStore` + `AppleCredentialManager`）完整移植、`weatherd` `LaunchEvents` 与文件夹模糊降载（`v1001674` → `v1001675`）
 
 - **参考 `external_refs/iDroid` 实现 Apple Secure IOKit 服务**：
