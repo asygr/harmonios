@@ -631,6 +631,226 @@ impl Controller {
     }
 }
 
+// The virtual controller does not implement ACL/SCO/ISO links. Still frame
+// these H4 packets before discarding them: arbitrary data bytes may look like
+// a command indicator. Keep the discard budget finite independently of the
+// length encoded by the sender; no unsupported payload is allocated or parsed.
+const MAX_UNSUPPORTED_H4_PAYLOAD: usize = 4096;
+const MAX_HCI_COMMAND_PARAMS: usize = u8::MAX as usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum H4PacketType {
+    Command,
+    Acl,
+    Synchronous,
+    Event,
+    Iso,
+}
+
+impl H4PacketType {
+    fn from_indicator(indicator: u8) -> Option<Self> {
+        match indicator {
+            1 => Some(Self::Command),
+            2 => Some(Self::Acl),
+            3 => Some(Self::Synchronous),
+            4 => Some(Self::Event),
+            5 => Some(Self::Iso),
+            _ => None,
+        }
+    }
+
+    // Counts the HCI header, excluding the one-byte H4 indicator. Bluetooth
+    // Core Vol 4, Part A §2 (H4), Part E §5.4 (packet formats).
+    fn header_len(self) -> usize {
+        match self {
+            Self::Command | Self::Synchronous => 3,
+            Self::Acl | Self::Iso => 4,
+            Self::Event => 2,
+        }
+    }
+
+    fn payload_len(self, header: &[u8; 4]) -> usize {
+        match self {
+            Self::Command | Self::Synchronous => usize::from(header[2]),
+            Self::Event => usize::from(header[1]),
+            Self::Acl => usize::from(u16::from_le_bytes([header[2], header[3]])),
+            // Data_Total_Length occupies the low 14 bits. The remaining bits
+            // are not part of the length; this discard-only parser never
+            // interprets ISO flags, timestamps or SDU contents.
+            Self::Iso => usize::from(u16::from_le_bytes([header[2], header[3]]) & 0x3fff),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum H4InputError {
+    UnknownIndicator,
+    ExcessivePayload,
+    TruncatedPacket,
+    OutputClosed,
+}
+
+#[derive(Clone, Copy)]
+enum H4InputPhase {
+    Indicator,
+    Header {
+        kind: H4PacketType,
+        have: usize,
+    },
+    Command {
+        opcode: u16,
+        len: usize,
+        have: usize,
+    },
+    Discard {
+        remaining: usize,
+    },
+    Failed(H4InputError),
+}
+
+/// Incremental host-to-controller H4 framing. Only complete Command packets
+/// are delivered; all known unsupported kinds (including direction-invalid
+/// host-originated Events) are skipped by their lengths. Unknown indicators
+/// or over-budget packets poison this transport rather than guessing a new
+/// packet boundary inside untrusted data.
+struct H4Input {
+    phase: H4InputPhase,
+    header: [u8; 4],
+    params: [u8; MAX_HCI_COMMAND_PARAMS],
+}
+
+impl H4Input {
+    fn new() -> Self {
+        Self {
+            phase: H4InputPhase::Indicator,
+            header: [0; 4],
+            params: [0; MAX_HCI_COMMAND_PARAMS],
+        }
+    }
+
+    fn fail(&mut self, reason: H4InputError) -> Result<(), H4InputError> {
+        self.phase = H4InputPhase::Failed(reason);
+        Err(reason)
+    }
+
+    /// Read at most the next framing boundary in the pipe worker. This keeps
+    /// its existing command-by-command poll/scan-demand cadence, while feed()
+    /// also handles arbitrary fragmentation or coalescing safely.
+    fn read_budget(&self) -> usize {
+        match self.phase {
+            H4InputPhase::Indicator => 1,
+            H4InputPhase::Header { kind, have } => kind.header_len() - have,
+            H4InputPhase::Command { len, have, .. } => len - have,
+            H4InputPhase::Discard { remaining } => remaining,
+            H4InputPhase::Failed(_) => 0,
+        }
+    }
+
+    fn complete_command(
+        &mut self,
+        opcode: u16,
+        len: usize,
+        on_command: &mut impl FnMut(u16, &[u8]) -> bool,
+    ) -> Result<(), H4InputError> {
+        if !on_command(opcode, &self.params[..len]) {
+            return self.fail(H4InputError::OutputClosed);
+        }
+        self.phase = H4InputPhase::Indicator;
+        Ok(())
+    }
+
+    fn feed(
+        &mut self,
+        mut bytes: &[u8],
+        mut on_command: impl FnMut(u16, &[u8]) -> bool,
+    ) -> Result<(), H4InputError> {
+        if let H4InputPhase::Failed(reason) = self.phase {
+            return Err(reason);
+        }
+        while !bytes.is_empty() {
+            match self.phase {
+                H4InputPhase::Indicator => {
+                    let Some(kind) = H4PacketType::from_indicator(bytes[0]) else {
+                        return self.fail(H4InputError::UnknownIndicator);
+                    };
+                    self.phase = H4InputPhase::Header { kind, have: 0 };
+                    bytes = &bytes[1..];
+                }
+                H4InputPhase::Header { kind, have } => {
+                    let take = (kind.header_len() - have).min(bytes.len());
+                    let end = have + take;
+                    self.header[have..end].copy_from_slice(&bytes[..take]);
+                    bytes = &bytes[take..];
+                    if end < kind.header_len() {
+                        self.phase = H4InputPhase::Header { kind, have: end };
+                        continue;
+                    }
+                    let len = kind.payload_len(&self.header);
+                    if kind == H4PacketType::Command {
+                        let opcode = u16::from_le_bytes([self.header[0], self.header[1]]);
+                        if len == 0 {
+                            self.complete_command(opcode, 0, &mut on_command)?;
+                        } else {
+                            self.phase = H4InputPhase::Command {
+                                opcode,
+                                len,
+                                have: 0,
+                            };
+                        }
+                    } else {
+                        if len > MAX_UNSUPPORTED_H4_PAYLOAD {
+                            return self.fail(H4InputError::ExcessivePayload);
+                        }
+                        self.phase = if len == 0 {
+                            H4InputPhase::Indicator
+                        } else {
+                            H4InputPhase::Discard { remaining: len }
+                        };
+                    }
+                }
+                H4InputPhase::Command { opcode, len, have } => {
+                    let take = (len - have).min(bytes.len());
+                    let end = have + take;
+                    self.params[have..end].copy_from_slice(&bytes[..take]);
+                    bytes = &bytes[take..];
+                    if end == len {
+                        self.complete_command(opcode, len, &mut on_command)?;
+                    } else {
+                        self.phase = H4InputPhase::Command {
+                            opcode,
+                            len,
+                            have: end,
+                        };
+                    }
+                }
+                H4InputPhase::Discard { remaining } => {
+                    let take = remaining.min(bytes.len());
+                    // Deliberately do not copy, inspect, log or reply to data.
+                    bytes = &bytes[take..];
+                    self.phase = if take == remaining {
+                        H4InputPhase::Indicator
+                    } else {
+                        H4InputPhase::Discard {
+                            remaining: remaining - take,
+                        }
+                    };
+                }
+                H4InputPhase::Failed(reason) => return Err(reason),
+            }
+        }
+        Ok(())
+    }
+
+    /// The transport is not recoverable after EOF with a partial packet.
+    fn finish(&mut self) -> Result<(), H4InputError> {
+        match self.phase {
+            H4InputPhase::Indicator => Ok(()),
+            H4InputPhase::Failed(reason) => Err(reason),
+            _ => self.fail(H4InputError::TruncatedPacket),
+        }
+    }
+}
+
 #[cfg(unix)]
 fn serve_transport(cmd_fd: i32, evt_fd: i32) {
     extern "C" {
@@ -648,8 +868,8 @@ fn serve_transport(cmd_fd: i32, evt_fd: i32) {
     const POLLIN: i16 = 0x0001;
 
     let mut ctrl = Controller::default();
-    let mut pkt = [0u8; 259];
-    let mut have = 0usize;
+    let mut input = H4Input::new();
+    let mut read_buf = [0u8; 1024];
 
     let write_ev = |bytes: &[u8]| -> bool {
         let rc = unsafe { write(evt_fd, bytes.as_ptr(), bytes.len()) };
@@ -707,28 +927,29 @@ fn serve_transport(cmd_fd: i32, evt_fd: i32) {
         if (pfd.revents & POLLIN) == 0 {
             break;
         }
-        let need = if have < 4 { 4 } else { 4 + pkt[3] as usize + usize::from(pkt[0] == 2) };
-        let n = unsafe { read(cmd_fd, pkt.as_mut_ptr().add(have), need - have) };
+        let need = input.read_budget().min(read_buf.len());
+        if need == 0 {
+            break;
+        }
+        let n = unsafe { read(cmd_fd, read_buf.as_mut_ptr(), need) };
         if n <= 0 {
             break;
         }
-        have += n as usize;
-        if pkt[0] == 1 {
-            if have < 4 || have < 4 + pkt[3] as usize {
-                continue;
-            }
-            let opcode = u16::from(pkt[1]) | (u16::from(pkt[2]) << 8);
-            let params = &pkt[4..4 + pkt[3] as usize];
-            if let Some(reply) = ctrl.handle_command(opcode, params) {
-                if !write_ev(&reply) {
-                    break;
+        if input
+            .feed(&read_buf[..n as usize], |opcode, params| {
+                if let Some(reply) = ctrl.handle_command(opcode, params) {
+                    return write_ev(&reply);
                 }
-            }
-            have = 0;
-        } else {
-            have = 0;
+                true
+            })
+            .is_err()
+        {
+            break;
         }
     }
+    // Preserve a failed/partial framing state until closing this endpoint;
+    // never attempt to resynchronise to a command-looking byte in its payload.
+    let _ = input.finish();
 
     SCAN_WANT_BITS.store(0, Ordering::Release);
     SNAPSHOT_LE_ACTIVE.store(false, Ordering::Release);
@@ -865,6 +1086,307 @@ pub extern "C" fn hm_bt_scan_want_state() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn command(opcode: u16, params: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![1, opcode as u8, (opcode >> 8) as u8, params.len() as u8];
+        bytes.extend_from_slice(params);
+        bytes
+    }
+
+    fn h4_data(indicator: u8, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len() as u16;
+        let [lo, hi] = len.to_le_bytes();
+        let mut bytes = match indicator {
+            2 | 5 => vec![indicator, 0x01, 0x00, lo, hi],
+            3 => vec![indicator, 0x01, 0x00, lo],
+            4 => vec![indicator, 0x0e, lo],
+            _ => panic!("not a test data indicator"),
+        };
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn collect(
+        input: &mut H4Input,
+        bytes: &[u8],
+        out: &mut Vec<(u16, Vec<u8>)>,
+    ) -> Result<(), H4InputError> {
+        input.feed(bytes, |opcode, params| {
+            out.push((opcode, params.to_vec()));
+            true
+        })
+    }
+
+    #[test]
+    fn h4_commands_survive_every_fragmentation_boundary_and_max_params() {
+        let max_params: Vec<u8> = (0..=254).map(|i| i as u8).collect();
+        let mut stream = command(0x1001, &[]);
+        stream.extend(command(0x0c01, &max_params));
+        stream.extend(command(0x200c, &[1, 0]));
+        let expected = vec![(0x1001, vec![]), (0x0c01, max_params), (0x200c, vec![1, 0])];
+        for split in 0..=stream.len() {
+            let (mut input, mut out) = (H4Input::new(), Vec::new());
+            collect(&mut input, &stream[..split], &mut out).unwrap();
+            collect(&mut input, &stream[split..], &mut out).unwrap();
+            assert_eq!(input.finish(), Ok(()));
+            assert_eq!(out, expected, "split {split}");
+        }
+    }
+
+    #[test]
+    fn h4_coalesced_data_cannot_be_interpreted_as_commands() {
+        let impostor = command(0x0c03, &[]);
+        let mut stream = command(0x1001, &[]);
+        for indicator in [2, 3, 4, 5] {
+            let mut payload = vec![0, 0xff];
+            payload.extend(&impostor);
+            payload.extend(command(0x200c, &[1, 0]));
+            stream.extend(h4_data(indicator, &payload));
+        }
+        stream.extend(command(0x1009, &[]));
+        for chunk_size in 1..=stream.len() {
+            let (mut input, mut out) = (H4Input::new(), Vec::new());
+            for chunk in stream.chunks(chunk_size) {
+                collect(&mut input, chunk, &mut out).unwrap();
+            }
+            assert_eq!(input.finish(), Ok(()));
+            assert_eq!(
+                out,
+                vec![(0x1001, vec![]), (0x1009, vec![])],
+                "chunk {chunk_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn h4_acl_uses_full_little_endian_length() {
+        let mut payload = vec![0xaa; 260]; // nonzero high length byte
+        payload[250..254].copy_from_slice(&command(0x0c03, &[]));
+        let mut stream = h4_data(2, &payload);
+        stream.extend(command(0x1001, &[]));
+        let (mut input, mut out) = (H4Input::new(), Vec::new());
+        // Cut in the middle of the high-byte-length body and inside its fake command.
+        for chunk in stream.chunks(7) {
+            collect(&mut input, chunk, &mut out).unwrap();
+        }
+        assert_eq!(input.finish(), Ok(()));
+        assert_eq!(out, vec![(0x1001, vec![])]);
+    }
+
+    #[test]
+    fn h4_iso_uses_only_14_bit_length_field() {
+        let impostor = command(0x0c03, &[]);
+        let mut stream = h4_data(5, &impostor);
+        // RFU bits are outside Data_Total_Length; they are not body length.
+        stream[4] |= 0xc0;
+        stream.extend(command(0x1001, &[]));
+        let (mut input, mut out) = (H4Input::new(), Vec::new());
+        collect(&mut input, &stream, &mut out).unwrap();
+        assert_eq!(input.finish(), Ok(()));
+        assert_eq!(out, vec![(0x1001, vec![])]);
+    }
+
+    #[test]
+    fn h4_zero_length_dropped_packets_do_not_consume_next_indicator() {
+        let mut stream = Vec::new();
+        for indicator in [2, 3, 4, 5] {
+            stream.extend(h4_data(indicator, &[]));
+        }
+        stream.extend(command(0x1001, &[]));
+        let (mut input, mut out) = (H4Input::new(), Vec::new());
+        collect(&mut input, &stream, &mut out).unwrap();
+        assert_eq!(input.finish(), Ok(()));
+        assert_eq!(out, vec![(0x1001, vec![])]);
+    }
+
+    #[test]
+    fn h4_unknown_indicator_poisoned_instead_of_scanning_for_commands() {
+        for unknown in [0, 6, 0x7f, 0xff] {
+            let mut stream = command(0x1001, &[]);
+            stream.push(unknown);
+            stream.extend(command(0x0c03, &[]));
+            let (mut input, mut out) = (H4Input::new(), Vec::new());
+            assert_eq!(
+                collect(&mut input, &stream, &mut out),
+                Err(H4InputError::UnknownIndicator)
+            );
+            assert_eq!(out, vec![(0x1001, vec![])]);
+            assert_eq!(
+                collect(&mut input, &command(0x1009, &[]), &mut out),
+                Err(H4InputError::UnknownIndicator)
+            );
+            assert_eq!(input.finish(), Err(H4InputError::UnknownIndicator));
+            assert_eq!(input.read_budget(), 0);
+        }
+    }
+
+    #[test]
+    fn h4_discard_budget_inclusive_and_oversize_only_header_is_enough_to_reject() {
+        for indicator in [2, 5] {
+            let mut stream = h4_data(indicator, &vec![0x01; MAX_UNSUPPORTED_H4_PAYLOAD]);
+            stream.extend(command(0x1001, &[]));
+            let (mut input, mut out) = (H4Input::new(), Vec::new());
+            for chunk in stream.chunks(103) {
+                collect(&mut input, chunk, &mut out).unwrap();
+            }
+            assert_eq!(out, vec![(0x1001, vec![])]);
+            assert_eq!(input.finish(), Ok(()));
+
+            let len = (MAX_UNSUPPORTED_H4_PAYLOAD as u16 + 1).to_le_bytes();
+            let mut bad = vec![indicator, 0, 0, len[0], len[1]];
+            bad.extend(command(0x0c03, &[]));
+            let (mut input, mut out) = (H4Input::new(), Vec::new());
+            // No unsupported data ever buffered; fail as soon as full header arrives.
+            collect(&mut input, &bad[..4], &mut out).unwrap();
+            assert_eq!(
+                collect(&mut input, &bad[4..], &mut out),
+                Err(H4InputError::ExcessivePayload)
+            );
+            assert!(out.is_empty());
+            assert_eq!(input.read_budget(), 0);
+            assert_eq!(input.finish(), Err(H4InputError::ExcessivePayload));
+        }
+    }
+
+    #[test]
+    fn h4_eof_rejects_every_incomplete_header_or_payload_prefix() {
+        let mut packets = vec![command(0x200c, &[1, 0])];
+        let impostor = command(0x0c03, &[]);
+        for indicator in [2, 3, 4, 5] {
+            packets.push(h4_data(indicator, &impostor));
+        }
+        for packet in packets {
+            for prefix in 1..packet.len() {
+                let (mut input, mut out) = (H4Input::new(), Vec::new());
+                collect(&mut input, &packet[..prefix], &mut out).unwrap();
+                assert!(out.is_empty());
+                assert_eq!(input.finish(), Err(H4InputError::TruncatedPacket));
+                assert_eq!(
+                    collect(&mut input, &packet[prefix..], &mut out),
+                    Err(H4InputError::TruncatedPacket)
+                );
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn h4_output_failure_does_not_dispatch_later_command() {
+        let mut stream = command(0x1001, &[]);
+        stream.extend(command(0x1009, &[]));
+        let mut input = H4Input::new();
+        let mut calls = 0;
+        assert_eq!(
+            input.feed(&stream, |_, _| {
+                calls += 1;
+                false
+            }),
+            Err(H4InputError::OutputClosed)
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(
+            input.feed(&[], |_, _| {
+                calls += 1;
+                true
+            }),
+            Err(H4InputError::OutputClosed)
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn h4_worker_budget_never_crosses_current_packet_boundary() {
+        let mut stream = command(0x1001, &[]);
+        stream.extend(h4_data(2, &vec![0x01; 300]));
+        stream.extend(command(0x200c, &[1, 0]));
+        let (mut input, mut out) = (H4Input::new(), Vec::new());
+        let mut unread = stream.as_slice();
+        while !unread.is_empty() {
+            let budget = input.read_budget();
+            assert!(budget > 0);
+            let chunk = budget.min(31).min(unread.len());
+            let before = out.len();
+            collect(&mut input, &unread[..chunk], &mut out).unwrap();
+            assert!(out.len() - before <= 1);
+            unread = &unread[chunk..];
+        }
+        assert_eq!(input.read_budget(), 1);
+        assert_eq!(input.finish(), Ok(()));
+        assert_eq!(out, vec![(0x1001, vec![]), (0x200c, vec![1, 0])]);
+    }
+
+    // Exercise the actual virtual worker with private *local* anonymous pipes,
+    // not Bluetooth, hardware, HDC or guest device state. This also verifies
+    // close-on-invalid input, not merely a helper result.
+    #[cfg(unix)]
+    fn worker_replies(chunks: &[&[u8]]) -> Vec<u8> {
+        use std::fs::File;
+        use std::io::{Read, Write};
+        use std::os::fd::FromRawFd;
+        extern "C" {
+            fn pipe(fds: *mut i32) -> i32;
+        }
+        let (mut cmd, mut evt) = ([-1; 2], [-1; 2]);
+        assert_eq!(unsafe { pipe(cmd.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { pipe(evt.as_mut_ptr()) }, 0);
+        let mut writer = unsafe { File::from_raw_fd(cmd[1]) };
+        let mut reader = unsafe { File::from_raw_fd(evt[0]) };
+        let (cmd_read, evt_write) = (cmd[0], evt[1]);
+        let worker = std::thread::spawn(move || serve_transport(cmd_read, evt_write));
+        for chunk in chunks {
+            writer.write_all(chunk).unwrap();
+        }
+        drop(writer); // EOF is observable and must not invent a partial packet.
+        let mut replies = Vec::new();
+        reader.read_to_end(&mut replies).unwrap();
+        worker.join().unwrap();
+        replies
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h4_virtual_pipe_worker_dispatches_only_real_commands_and_closes_on_unknown() {
+        let reset = command(0x0c03, &[]);
+        let version = command(0x1001, &[]);
+        let mut mixed = h4_data(2, &[1, 3, 12, 0, 1, 9, 16, 0]);
+        mixed.extend(h4_data(3, &reset));
+        mixed.extend(h4_data(5, &reset));
+        mixed.extend(version.clone());
+        let mut stop = vec![0xff];
+        stop.extend(reset.clone());
+        // Commands before malformed indicator are delivered; bytes after it
+        // are not. Use one final write to avoid a race with worker closing.
+        let mut coalesced = mixed[3..].to_vec();
+        coalesced.extend(stop);
+        let got = worker_replies(&[&reset, &mixed[..3], &coalesced]);
+        let mut ctrl = Controller::default();
+        let mut expected = ctrl.handle_command(0x0c03, &[]).unwrap();
+        expected.extend(ctrl.handle_command(0x1001, &[]).unwrap());
+        assert_eq!(got, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h4_virtual_pipe_worker_never_dispatches_acl_high_length_byte() {
+        // Former four-byte read/drop left a 0x01 high ACL length byte at the
+        // start of the next read. These synthetic data bytes form an apparent
+        // Reset command on that bad boundary; there is no actual HCI Command.
+        let mut payload = vec![0; 256];
+        payload[..3].copy_from_slice(&[0x03, 0x0c, 0x00]);
+        let acl = h4_data(2, &payload);
+        assert!(worker_replies(&[&acl]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h4_virtual_pipe_worker_drops_truncated_data_without_fake_reply() {
+        let version = command(0x1001, &[]);
+        let mut truncated = h4_data(2, &command(0x0c03, &[]));
+        truncated[3] += 1; // one declared byte never arrives
+        let got = worker_replies(&[&version, &truncated]);
+        let expected = Controller::default().handle_command(0x1001, &[]).unwrap();
+        assert_eq!(got, expected);
+    }
 
     #[test]
     fn controller_answers_reset_version_and_le_scan() {
