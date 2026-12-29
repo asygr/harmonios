@@ -46,8 +46,8 @@ jobs:
             bin: harmonios
             archive: tar.gz
 
-          # macOS (build both arm64 and x64 on one macos-27 runner)
-          - os: macos-27
+          # macOS (build both arm64 and x64 on one xcode-27 / macOS 27 runner)
+          - os: xcode-27
             target: aarch64-apple-darwin,x86_64-apple-darwin
             name: macos
             bin: harmonios
