@@ -52,6 +52,8 @@ if(HM_CACHE_MEMORY_PROBE)
         "${HM_ROOT}/native/platform/cache_image.cpp"
         "${HM_ROOT}/native/platform/target_image.cpp"
         "${HM_ROOT}/native/platform/data_pager.cpp"
+        "${HM_ROOT}/native/platform/data_pager_reclaim.cpp"
+        "${HM_ROOT}/native/platform/data_pager_stats.cpp"
         "${HM_ROOT}/native/platform/objc_aot.cpp"
         "${HM_ROOT}/native/abi/pac_sign.S")
     target_compile_definitions(multiguest_kernel PRIVATE HM_CACHE_MEMORY_PROBE=1 HM_HAS_IOS_CACHE=1 HM_HAS_AOT_TARGET=1)
