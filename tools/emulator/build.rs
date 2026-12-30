@@ -58,6 +58,30 @@ fn main() {
             assert!(st.success(), "compiling {src} failed");
             println!("cargo:rustc-link-arg={}", obj.display());
         }
+
+        // Native macOS Metal.framework vgpu passthrough backend.
+        println!("cargo:rerun-if-changed=cpp/macos_metal_passthrough.mm");
+        let metal_obj = out.join("macos_metal_passthrough.o");
+        let st_metal = Command::new(&cxx)
+            .args(include_args)
+            .args([
+                "-x",
+                "objective-c++",
+                "-fobjc-arc",
+                "-c",
+                "cpp/macos_metal_passthrough.mm",
+                "-o",
+            ])
+            .arg(&metal_obj)
+            .status()
+            .unwrap_or_else(|e| panic!("run {cxx} (macos_metal_passthrough.mm): {e}"));
+        assert!(
+            st_metal.success(),
+            "compiling cpp/macos_metal_passthrough.mm failed"
+        );
+        println!("cargo:rustc-link-arg={}", metal_obj.display());
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=c++");
     }
 }

@@ -137,6 +137,7 @@ fn new_shaped_texture(
 /// `texture` must be a live texture handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_texture_clone(texture: u64) -> u64 {
+    crate::vgpu_dispatch!(texture_clone(texture));
     protect(0, || {
         Ok(owned_handle(
             unsafe { handle_ref::<Texture>(texture, "texture")? }.clone(),
@@ -205,6 +206,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_copy_on_command_buffer(
     texture: u64,
     command_buffer: u64,
 ) -> u64 {
+    crate::vgpu_dispatch!(texture_copy_on_command_buffer(texture, command_buffer));
     use metal2vulkan_runtime::{Origin, Size};
     protect(0, || {
         let source = unsafe { handle_ref::<Texture>(texture, "texture")? };
@@ -260,6 +262,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_copy_to_buffer_on_command_buffer(
     bytes_per_row: u64,
     bytes_per_image: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(texture_copy_to_buffer_on_command_buffer(texture, buffer, command_buffer, bytes_per_row, bytes_per_image));
     use metal2vulkan_runtime::{BlitOption, Origin, Size};
     protect(1, || {
         let source = unsafe { handle_ref::<Texture>(texture, "texture")? };
@@ -312,6 +315,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_copy_to_buffer_on_command_buffer(
 /// `texture` must be zero or a live texture handle owned by the caller.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_texture_release(texture: u64) {
+    crate::vgpu_dispatch!(texture_release(texture));
     protect((), || {
         unsafe { release_handle::<Texture>(texture) };
         Ok(())
@@ -324,6 +328,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_release(texture: u64) {
 /// `texture` must be a live texture handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_texture_device(texture: u64) -> u64 {
+    crate::vgpu_dispatch!(texture_device(texture));
     protect(0, || {
         Ok(owned_handle(
             unsafe { handle_ref::<Texture>(texture, "texture")? }
@@ -342,6 +347,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_info(
     texture: u64,
     info: *mut HmMetalTextureInfo,
 ) -> i32 {
+    crate::vgpu_dispatch!(texture_info(texture, info));
     protect(1, || {
         if info.is_null() {
             return Err("null texture info output".into());
@@ -387,6 +393,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_get_bytes(
     level: u64,
     slice: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(texture_get_bytes(texture, output, output_len, bytes_per_row, bytes_per_image, region, level, slice));
     protect(1, || {
         if output.is_null() || region.is_null() {
             return Err("null texture readback argument".into());
@@ -524,6 +531,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_replace_region(
     level: u64,
     slice: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(texture_replace_region(texture, bytes, bytes_len, bytes_per_row, bytes_per_image, region, level, slice));
     protect(1, || {
         if bytes.is_null() || region.is_null() {
             return Err("null texture upload argument".into());
@@ -555,6 +563,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_replace_region(
 /// zero; this runtime does not manufacture protected resources).
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_texture_protection_options(texture: u64) -> u64 {
+    crate::vgpu_dispatch!(texture_protection_options(texture));
     protect(0, || {
         Ok(unsafe { handle_ref::<Texture>(texture, "texture")? }.protection_options())
     })
@@ -620,6 +629,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_texture_ex2(
     storage_mode: u64,
     swizzle: u32,
 ) -> u64 {
+    crate::vgpu_dispatch!(device_new_texture_ex2(device, width, height, depth, mipmap_level_count, array_length, sample_count, texture_type, usage, pixel_format, storage_mode, swizzle));
     protect(0, || {
         if width == 0 || height == 0 || depth == 0 {
             return Err("texture dimensions must be nonzero".into());
@@ -725,6 +735,7 @@ pub unsafe extern "C" fn hm_metal_objc_buffer_new_texture(
     bytes_per_image: u64,
     is_linear_spi: u64,
 ) -> u64 {
+    crate::vgpu_dispatch!(buffer_new_texture(buffer, width, height, depth, mipmap_level_count, array_length, sample_count, texture_type, usage, pixel_format, swizzle, offset, bytes_per_row, bytes_per_image, is_linear_spi));
     protect(0, || {
         if width == 0 || height == 0 || depth == 0 {
             return Err("buffer texture dimensions must be nonzero".into());
@@ -761,6 +772,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_new_view(
     texture: u64,
     pixel_format: u64,
 ) -> u64 {
+    crate::vgpu_dispatch!(texture_new_view(texture, pixel_format));
     protect(0, || {
         let tex = unsafe { handle_ref::<Texture>(texture, "texture")? };
         let raw_fmt = u32::try_from(pixel_format).map_err(|e| e.to_string())?;
@@ -780,6 +792,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_new_view_range(
     slice_start: u64,
     slice_len: u64,
 ) -> u64 {
+    crate::vgpu_dispatch!(texture_new_view_range(texture, pixel_format, texture_type, level_start, level_len, slice_start, slice_len));
     protect(0, || {
         let tex = unsafe { handle_ref::<Texture>(texture, "texture")? };
         let raw_fmt = u32::try_from(pixel_format).map_err(|e| e.to_string())?;
@@ -806,6 +819,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_new_view_swizzle(
     slice_len: u64,
     swizzle: u32,
 ) -> u64 {
+    crate::vgpu_dispatch!(texture_new_view_swizzle(texture, pixel_format, texture_type, level_start, level_len, slice_start, slice_len, swizzle));
     protect(0, || {
         let tex = unsafe { handle_ref::<Texture>(texture, "texture")? };
         let raw_fmt = u32::try_from(pixel_format).map_err(|e| e.to_string())?;
@@ -824,6 +838,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_new_view_swizzle(
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_texture_swizzle(texture: u64) -> u32 {
+    crate::vgpu_dispatch!(texture_swizzle(texture));
     protect(encode_swizzle(TextureSwizzleChannels::DEFAULT), || {
         let tex = unsafe { handle_ref::<Texture>(texture, "texture")? };
         Ok(encode_swizzle(tex.swizzle()))

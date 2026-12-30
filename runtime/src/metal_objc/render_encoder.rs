@@ -65,6 +65,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder(
 /// Drop an encoder abandoned without `endEncoding`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_encoder_release(encoder: u64) {
+    crate::vgpu_dispatch!(encoder_release(encoder));
     protect((), || {
         unsafe { release_handle::<RenderCommandEncoder>(encoder) };
         Ok(())
@@ -73,6 +74,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_release(encoder: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_encoder_set_pipeline(encoder: u64, pipeline: u64) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_pipeline(encoder, pipeline));
     protect(1, || {
         let pipeline = unsafe { handle_ref::<RenderPipelineState>(pipeline, "pipeline")? };
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
@@ -90,6 +92,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_buffer(
     index: u64,
     fragment: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_buffer(encoder, buffer, offset, index, fragment));
     protect(1, || {
         let buffer = if buffer == 0 {
             None
@@ -119,6 +122,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_fragment_texture(
     texture: u64,
     index: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_fragment_texture(encoder, texture, index));
     protect(1, || {
         let texture = if texture == 0 {
             None
@@ -170,6 +174,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_fragment_sampler(
     sampler: u64,
     index: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_fragment_sampler(encoder, sampler, index));
     protect(1, || {
         let sampler = if sampler == 0 {
             None
@@ -194,6 +199,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_viewport(
     znear: f64,
     zfar: f64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_viewport(encoder, origin_x, origin_y, width, height, znear, zfar));
     protect(1, || {
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
             .set_viewport(Viewport::new(
@@ -213,6 +219,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_draw(
     instance_count: u64,
     base_instance: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_draw(encoder, primitive_type, vertex_start, vertex_count, instance_count, base_instance));
     protect(1, || {
         let primitive_type =
             PrimitiveType::try_from(u32::try_from(primitive_type).map_err(|e| e.to_string())?)
@@ -238,6 +245,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_draw(
 /// matching `RenderCommandEncoder::end_encoding(self)`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_encoder_end(encoder: u64) -> i32 {
+    crate::vgpu_dispatch!(encoder_end(encoder));
     protect(1, || {
         if encoder == 0 || encoder > usize::MAX as u64 {
             return Err(format!("invalid render encoder handle {encoder:#x}"));
@@ -256,6 +264,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_scissor(
     width: u64,
     height: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_scissor(encoder, x, y, width, height));
     protect(1, || {
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
             .set_scissor_rect(ScissorRect::new(x, y, width, height))
@@ -271,6 +280,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_buffer_offset(
     index: u64,
     fragment: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_buffer_offset(encoder, offset, index, fragment));
     protect(1, || {
         let index = u32::try_from(index).map_err(|e| e.to_string())?;
         let encoder = unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? };
@@ -296,6 +306,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_draw_indexed(
     base_vertex: i64,
     base_instance: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_draw_indexed(encoder, primitive_type, index_count, index_type, index_buffer, index_buffer_offset, instance_count, base_vertex, base_instance));
     protect(1, || {
         let primitive_type =
             PrimitiveType::try_from(u32::try_from(primitive_type).map_err(|e| e.to_string())?)
@@ -328,6 +339,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder_ex(
     command_buffer: u64,
     pass_info: *const HmMetalRenderPassInfoEx,
 ) -> u64 {
+    crate::vgpu_dispatch!(command_buffer_render_encoder_ex(command_buffer, pass_info));
     protect(0, || {
         if pass_info.is_null() {
             return Err("null render pass descriptor".into());
@@ -463,6 +475,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_bytes(
     index: u64,
     fragment: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_bytes(encoder, bytes, length, index, fragment));
     protect(1, || {
         if bytes.is_null() && length > 0 {
             return Err("null inline bytes pointer".into());
@@ -491,6 +504,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_vertex_texture(
     texture: u64,
     index: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_vertex_texture(encoder, texture, index));
     protect(1, || {
         let texture = if texture == 0 {
             None
@@ -520,6 +534,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_vertex_sampler(
     sampler: u64,
     index: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_vertex_sampler(encoder, sampler, index));
     protect(1, || {
         let sampler = if sampler == 0 {
             None
@@ -539,6 +554,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_depth_stencil_state(
     encoder: u64,
     state: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_depth_stencil_state(encoder, state));
     protect(1, || {
         let state = if state == 0 {
             None
@@ -557,6 +573,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_stencil_reference_value(
     encoder: u64,
     value: u32,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_stencil_reference_value(encoder, value));
     protect(1, || {
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
             .set_stencil_reference_value(value);
@@ -570,6 +587,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_stencil_reference_values(
     front: u32,
     back: u32,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_stencil_reference_values(encoder, front, back));
     protect(1, || {
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
             .set_stencil_reference_values(front, back);
@@ -579,6 +597,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_stencil_reference_values(
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_encoder_set_cull_mode(encoder: u64, mode: u64) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_cull_mode(encoder, mode));
     protect(1, || {
         let mode = CullMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -593,6 +612,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_front_facing_winding(
     encoder: u64,
     winding: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_front_facing_winding(encoder, winding));
     protect(1, || {
         let winding = Winding::try_from(u32::try_from(winding).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -607,6 +627,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_triangle_fill_mode(
     encoder: u64,
     mode: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_triangle_fill_mode(encoder, mode));
     protect(1, || {
         let mode = TriangleFillMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -622,6 +643,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_depth_clip_mode(
     encoder: u64,
     mode: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_depth_clip_mode(encoder, mode));
     protect(1, || {
         let mode = DepthClipMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -640,6 +662,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_blend_color(
     blue: f32,
     alpha: f32,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_blend_color(encoder, red, green, blue, alpha));
     protect(1, || {
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
             .set_blend_color(red, green, blue, alpha);
@@ -653,6 +676,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_color_store_action(
     action: u64,
     index: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_color_store_action(encoder, action, index));
     protect(1, || {
         let parsed = StoreAction::from_raw(action).map_err(|e| e.to_string())?;
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
@@ -668,6 +692,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_depth_store_action(
     encoder: u64,
     action: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_depth_store_action(encoder, action));
     protect(1, || {
         let parsed = StoreAction::from_raw(action).map_err(|e| e.to_string())?;
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
@@ -682,6 +707,7 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_stencil_store_action(
     encoder: u64,
     action: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(encoder_set_stencil_store_action(encoder, action));
     protect(1, || {
         let parsed = StoreAction::from_raw(action).map_err(|e| e.to_string())?;
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }

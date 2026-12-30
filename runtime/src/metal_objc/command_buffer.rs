@@ -21,6 +21,7 @@ pub(super) fn command_buffer_failure(command_buffer: &CommandBuffer) -> String {
 /// `queue` must be a live command queue handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_queue_clone(queue: u64) -> u64 {
+    crate::vgpu_dispatch!(queue_clone(queue));
     protect(0, || {
         Ok(owned_handle(
             unsafe { handle_ref::<CommandQueue>(queue, "command queue")? }.clone(),
@@ -34,6 +35,7 @@ pub unsafe extern "C" fn hm_metal_objc_queue_clone(queue: u64) -> u64 {
 /// `queue` must be zero or a live queue handle owned by the caller.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_queue_release(queue: u64) {
+    crate::vgpu_dispatch!(queue_release(queue));
     protect((), || {
         unsafe { release_handle::<CommandQueue>(queue) };
         Ok(())
@@ -46,6 +48,7 @@ pub unsafe extern "C" fn hm_metal_objc_queue_release(queue: u64) {
 /// `queue` must be a live command queue handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_queue_device(queue: u64) -> u64 {
+    crate::vgpu_dispatch!(queue_device(queue));
     protect(0, || {
         Ok(owned_handle(
             unsafe { handle_ref::<CommandQueue>(queue, "command queue")? }
@@ -61,6 +64,7 @@ pub unsafe extern "C" fn hm_metal_objc_queue_device(queue: u64) -> u64 {
 /// `queue` must be a live command queue handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_queue_command_buffer(queue: u64) -> u64 {
+    crate::vgpu_dispatch!(queue_command_buffer(queue));
     protect(0, || {
         let command_buffer = unsafe { handle_ref::<CommandQueue>(queue, "command queue")? }
             .command_buffer()
@@ -75,6 +79,7 @@ pub unsafe extern "C" fn hm_metal_objc_queue_command_buffer(queue: u64) -> u64 {
 /// `command_buffer` must be zero or a live command buffer owned by the caller.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_command_buffer_clone(command_buffer: u64) -> u64 {
+    crate::vgpu_dispatch!(command_buffer_clone(command_buffer));
     protect(0, || {
         Ok(owned_handle(
             unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }.clone(),
@@ -84,6 +89,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_clone(command_buffer: u64)
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_command_buffer_release(command_buffer: u64) {
+    crate::vgpu_dispatch!(command_buffer_release(command_buffer));
     protect((), || {
         unsafe { release_handle::<CommandBuffer>(command_buffer) };
         Ok(())
@@ -96,6 +102,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_release(command_buffer: u6
 /// `command_buffer` must be a live command buffer handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_command_buffer_device(command_buffer: u64) -> u64 {
+    crate::vgpu_dispatch!(command_buffer_device(command_buffer));
     protect(0, || {
         Ok(owned_handle(
             unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }
@@ -111,6 +118,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_device(command_buffer: u64
 /// `command_buffer` must be a live command buffer handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_command_buffer_commit(command_buffer: u64) -> i32 {
+    crate::vgpu_dispatch!(command_buffer_commit(command_buffer));
     protect(1, || {
         unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }
             .commit()
@@ -130,6 +138,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_wait(
     command_buffer: u64,
     timeout_ms: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(command_buffer_wait(command_buffer, timeout_ms));
     protect(1, || {
         let command_buffer =
             unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? };
@@ -155,6 +164,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_wait(
 /// `command_buffer` must be a live command buffer handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_command_buffer_status(command_buffer: u64) -> i32 {
+    crate::vgpu_dispatch!(command_buffer_status(command_buffer));
     protect(-1, || {
         Ok(
             unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }
@@ -175,6 +185,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_error(
     output: *mut c_char,
     output_len: usize,
 ) -> i32 {
+    crate::vgpu_dispatch!(command_buffer_error(command_buffer, output, output_len));
     protect(1, || {
         let command_buffer =
             unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? };
@@ -194,6 +205,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_set_protection_options(
     command_buffer: u64,
     options: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(command_buffer_set_protection_options(command_buffer, options));
     protect(1, || {
         unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }
             .set_protection_options(options)

@@ -338,6 +338,15 @@ pub(crate) fn sync_gpu_iosurface_to_cpu(
     bytes_per_row: u32,
     current_seed: u32,
 ) -> bool {
+    crate::vgpu_dispatch!(sync_iosurface_to_cpu(
+        surface_id,
+        dst_ptr,
+        alloc_size,
+        width,
+        height,
+        bytes_per_row,
+        current_seed,
+    ));
     if surface_id == 0 || dst_ptr.is_null() || width == 0 || height == 0 || bytes_per_row == 0 {
         return false;
     }
@@ -430,6 +439,76 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
     storage_mode: u64,
     owner_pid: u32,
 ) -> u64 {
+    #[cfg(target_os = "macos")]
+    if let Some(ops) = crate::vgpu::native_metal_ops() {
+        let tex_handle = unsafe {
+            (ops.iosurface_ensure_texture)(
+                device,
+                surface_id,
+                width,
+                height,
+                pixel_format,
+                usage,
+                storage_mode,
+                owner_pid,
+            )
+        };
+        if tex_handle != 0 {
+            let seed = crate::iosurface::table().surface_seed(surface_id);
+            let prev_seed = iosurface_cpu_seeds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&surface_id)
+                .copied()
+                .unwrap_or(0);
+            if seed > prev_seed {
+                let uploaded = crate::iosurface::table()
+                    .with_surface_pixels(surface_id, |props, pixels| {
+                        if props.width == 0 || props.height == 0 || props.bytes_per_row == 0 {
+                            return false;
+                        }
+                        let raw_fmt = u32::try_from(pixel_format).unwrap_or(80);
+                        let pf = PixelFormat::try_from(raw_fmt).unwrap_or(PixelFormat::BGRA8Unorm);
+                        let block_h = (props.element_height as usize)
+                            .max(pixel_format_block_height(pf))
+                            .max(1);
+                        let rows = (props.height as usize).div_ceil(block_h);
+                        let needed = (props.bytes_per_row as usize).saturating_mul(rows);
+                        if pixels.len() < needed {
+                            return false;
+                        }
+                        let region = super::types::HmMetalRegion {
+                            origin_x: 0,
+                            origin_y: 0,
+                            origin_z: 0,
+                            width: props.width.min(width),
+                            height: props.height.min(height),
+                            depth: 1,
+                        };
+                        unsafe {
+                            (ops.texture_replace_region)(
+                                tex_handle,
+                                pixels.as_ptr().cast(),
+                                needed,
+                                props.bytes_per_row,
+                                0,
+                                &region,
+                                0,
+                                0,
+                            ) == 0
+                        }
+                    })
+                    .unwrap_or(false);
+                if uploaded {
+                    iosurface_cpu_seeds()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(surface_id, seed);
+                }
+            }
+        }
+        return tex_handle;
+    }
     protect(0, || {
         ensure_iosurface_release_hook();
         if surface_id == 0 || width == 0 || height == 0 {

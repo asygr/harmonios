@@ -14,6 +14,7 @@ struct BlitHandle {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_command_buffer_blit_encoder(command_buffer: u64) -> u64 {
+    crate::vgpu_dispatch!(command_buffer_blit_encoder(command_buffer));
     protect(0, || {
         let command = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? };
         let encoder = command.blit_command_encoder().map_err(|e| e.to_string())?;
@@ -23,6 +24,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_blit_encoder(command_buffe
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_blit_release(encoder: u64) {
+    crate::vgpu_dispatch!(blit_release(encoder));
     protect((), || {
         unsafe { release_handle::<BlitHandle>(encoder) };
         Ok(())
@@ -31,6 +33,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_release(encoder: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_blit_end(encoder: u64) -> i32 {
+    crate::vgpu_dispatch!(blit_end(encoder));
     protect(1, || {
         if encoder == 0 || encoder > usize::MAX as u64 {
             return Err(format!("invalid blit encoder handle {encoder:#x}"));
@@ -50,6 +53,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_copy_buffer_to_buffer(
     dst_offset: u64,
     size: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(blit_copy_buffer_to_buffer(encoder, src_buffer, src_offset, dst_buffer, dst_offset, size));
     protect(1, || {
         let src = unsafe { handle_ref::<Buffer>(src_buffer, "source buffer")? };
         let dst = unsafe { handle_ref::<Buffer>(dst_buffer, "destination buffer")? };
@@ -77,6 +81,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_copy_buffer_to_texture(
     dst_y: u64,
     dst_z: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(blit_copy_buffer_to_texture(encoder, src_buffer, src_offset, src_bytes_per_row, src_bytes_per_image, w, h, d, dst_texture, dst_slice, dst_level, dst_x, dst_y, dst_z));
     protect(1, || {
         let src = unsafe { handle_ref::<Buffer>(src_buffer, "source buffer")? };
         let dst = unsafe { handle_ref::<Texture>(dst_texture, "destination texture")? };
@@ -117,6 +122,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_copy_texture_to_buffer(
     dst_bytes_per_row: u64,
     dst_bytes_per_image: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(blit_copy_texture_to_buffer(encoder, src_texture, src_slice, src_level, src_x, src_y, src_z, w, h, d, dst_buffer, dst_offset, dst_bytes_per_row, dst_bytes_per_image));
     protect(1, || {
         let src = unsafe { handle_ref::<Texture>(src_texture, "source texture")? };
         let dst = unsafe { handle_ref::<Buffer>(dst_buffer, "destination buffer")? };
@@ -157,6 +163,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_copy_texture_to_texture(
     dst_y: u64,
     dst_z: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(blit_copy_texture_to_texture(encoder, src_texture, src_slice, src_level, src_x, src_y, src_z, w, h, d, dst_texture, dst_slice, dst_level, dst_x, dst_y, dst_z));
     protect(1, || {
         let src = unsafe { handle_ref::<Texture>(src_texture, "source texture")? };
         let dst = unsafe { handle_ref::<Texture>(dst_texture, "destination texture")? };
@@ -184,6 +191,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_generate_mipmaps(
     encoder: u64,
     texture: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(blit_generate_mipmaps(encoder, texture));
     protect(1, || {
         let tex = unsafe { handle_ref::<Texture>(texture, "texture")? };
         unsafe { handle_mut::<BlitHandle>(encoder, "blit encoder")? }.encoder
@@ -267,6 +275,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_compute_encoder(
     command_buffer: u64,
     dispatch_type: u64,
 ) -> u64 {
+    crate::vgpu_dispatch!(command_buffer_compute_encoder(command_buffer, dispatch_type));
     protect(0, || {
         let cb = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? };
         let encoder = cb
@@ -284,6 +293,7 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_compute_encoder(
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_compute_release(encoder: u64) {
+    crate::vgpu_dispatch!(compute_release(encoder));
     protect((), || {
         unsafe { release_handle::<ComputeHandle>(encoder) };
         Ok(())
@@ -292,6 +302,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_release(encoder: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_compute_end(encoder: u64) -> i32 {
+    crate::vgpu_dispatch!(compute_end(encoder));
     protect(1, || {
         if encoder == 0 || encoder > usize::MAX as u64 {
             return Err(format!("invalid compute encoder handle {encoder:#x}"));
@@ -307,6 +318,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_pipeline(
     encoder: u64,
     pipeline: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(compute_set_pipeline(encoder, pipeline));
     protect(1, || {
         let pso = unsafe { handle_ref::<ComputePipelineState>(pipeline, "compute pipeline")? };
         let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
@@ -324,6 +336,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_buffer(
     offset: u64,
     index: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(compute_set_buffer(encoder, buffer, offset, index));
     protect(1, || {
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
         let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
@@ -344,6 +357,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_buffer_offset(
     offset: u64,
     index: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(compute_set_buffer_offset(encoder, offset, index));
     protect(1, || {
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
         unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? }.encoder
@@ -360,6 +374,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_bytes(
     length: u64,
     index: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(compute_set_bytes(encoder, bytes, length, index));
     protect(1, || {
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
         let len = usize::try_from(length).map_err(|e| e.to_string())?;
@@ -384,6 +399,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_texture(
     texture: u64,
     index: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(compute_set_texture(encoder, texture, index));
     protect(1, || {
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
         let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
@@ -404,6 +420,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_sampler(
     sampler: u64,
     index: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(compute_set_sampler(encoder, sampler, index));
     protect(1, || {
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
         let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
@@ -423,6 +440,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_threadgroup_memory_length(
     length: u64,
     index: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(compute_set_threadgroup_memory_length(encoder, length, index));
     protect(1, || {
         let len = u32::try_from(length).map_err(|e| e.to_string())?;
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
@@ -443,6 +461,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_dispatch_threadgroups(
     ty: u64,
     tz: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(compute_dispatch_threadgroups(encoder, gx, gy, gz, tx, ty, tz));
     protect(1, || {
         let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
         enc.encoder.dispatch_threadgroups(Size::new(gx, gy, gz), Size::new(tx, ty, tz))
@@ -484,6 +503,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_dispatch_threads(
     ty: u64,
     tz: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(compute_dispatch_threads(encoder, wx, wy, wz, tx, ty, tz));
     protect(1, || {
         let max_inv = crate::gpu::capabilities().max_compute_work_group_invocations as u64;
         let (tx, ty, tz) = clamp_compute_threadgroup_size(tx, ty, tz, max_inv);
@@ -502,6 +522,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_memory_barrier_scope(
     encoder: u64,
     scope: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(compute_memory_barrier_scope(encoder, scope));
     protect(1, || {
         let raw = u32::try_from(scope).unwrap_or(0);
         let parsed = BarrierScope::try_from(raw).unwrap_or(BarrierScope::BUFFERS | BarrierScope::TEXTURES);
@@ -520,6 +541,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_dispatch_threadgroups_indirect(
     ty: u64,
     tz: u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(compute_dispatch_threadgroups_indirect(encoder, buffer, offset, tx, ty, tz));
     protect(1, || {
         let buf = unsafe { handle_ref::<Buffer>(buffer, "indirect buffer")? };
         let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
@@ -538,6 +560,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_fill_buffer(
     length: u64,
     value: u8,
 ) -> i32 {
+    crate::vgpu_dispatch!(blit_fill_buffer(encoder, buffer, location, length, value));
     protect(1, || {
         let buf = unsafe { handle_ref::<Buffer>(buffer, "fill buffer")? };
         let end = location.saturating_add(length);

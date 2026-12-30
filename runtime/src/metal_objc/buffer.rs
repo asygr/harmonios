@@ -18,6 +18,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_buffer(
     length: u64,
     options: u64,
 ) -> u64 {
+    crate::vgpu_dispatch!(device_new_buffer(device, bytes, length, options));
     protect(0, || {
         let device = unsafe { handle_ref::<Device>(device, "device")? };
         let options = ResourceOptions::from_raw(options).map_err(|e| e.to_string())?;
@@ -44,6 +45,7 @@ pub unsafe extern "C" fn hm_metal_objc_buffer_clone(buffer: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_buffer_release(buffer: u64) {
+    crate::vgpu_dispatch!(buffer_release(buffer));
     protect((), || {
         unsafe { release_handle::<Buffer>(buffer) };
         Ok(())
@@ -63,6 +65,7 @@ pub unsafe extern "C" fn hm_metal_objc_buffer_device(buffer: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_buffer_length(buffer: u64) -> u64 {
+    crate::vgpu_dispatch!(buffer_length(buffer));
     protect(0, || {
         Ok(unsafe { handle_ref::<Buffer>(buffer, "buffer")? }.length())
     })
@@ -70,6 +73,7 @@ pub unsafe extern "C" fn hm_metal_objc_buffer_length(buffer: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_buffer_contents(buffer: u64) -> *mut c_void {
+    crate::vgpu_dispatch!(buffer_contents(buffer));
     protect(ptr::null_mut(), || {
         let contents = unsafe { handle_ref::<Buffer>(buffer, "buffer")? }
             .contents()

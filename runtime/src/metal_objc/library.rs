@@ -313,6 +313,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_data(
     data: *const u8,
     data_len: usize,
 ) -> u64 {
+    crate::vgpu_dispatch!(device_new_library_with_data(device, data, data_len));
     protect(0, || {
         if data.is_null() || data_len == 0 {
             return Err("library data is empty".into());
@@ -364,6 +365,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_source(
     source: *const u8,
     source_len: usize,
 ) -> u64 {
+    crate::vgpu_dispatch!(device_new_library_with_source(device, source, source_len));
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -540,6 +542,7 @@ pub unsafe extern "C" fn hm_metal_objc_library_new_function(
     library: u64,
     name: *const c_char,
 ) -> u64 {
+    crate::vgpu_dispatch!(library_new_function(library, name));
     protect(0, || {
         if name.is_null() {
             return Err("null function name".into());
@@ -573,6 +576,7 @@ pub unsafe extern "C" fn hm_metal_objc_library_new_function_descriptor(
     constants: *const HmMetalFunctionConstantValue,
     constant_count: u64,
 ) -> u64 {
+    crate::vgpu_dispatch!(library_new_function_descriptor(library, name, options, has_constant_values, constants, constant_count));
     protect(0, || {
         if name.is_null() || (constant_count != 0 && constants.is_null()) {
             return Err("null function descriptor argument".into());
@@ -627,6 +631,7 @@ pub unsafe extern "C" fn hm_metal_objc_library_new_function_descriptor(
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_function_type(function: u64) -> u64 {
+    crate::vgpu_dispatch!(function_type(function));
     protect(0, || {
         let kind = unsafe { handle_ref::<Function>(function, "function")? }
             .function_type()
@@ -641,6 +646,7 @@ pub unsafe extern "C" fn hm_metal_objc_function_name(
     output: *mut c_char,
     output_len: usize,
 ) -> i32 {
+    crate::vgpu_dispatch!(function_name(function, output, output_len));
     protect(1, || {
         let name = unsafe { handle_ref::<Function>(function, "function")? }.name();
         unsafe { copy_c_string(name, output, output_len)? };
@@ -699,6 +705,7 @@ pub unsafe extern "C" fn hm_metal_objc_function_vertex_attributes(
     out: *mut HmMetalVertexAttrReflection,
     capacity: usize,
 ) -> usize {
+    crate::vgpu_dispatch!(function_vertex_attributes(function, out, capacity));
     protect(0, || {
         let func = unsafe { handle_ref::<Function>(function, "function")? };
         let Some(attrs) = func.vertex_attributes().map_err(|e| e.to_string())? else {
@@ -723,6 +730,7 @@ pub unsafe extern "C" fn hm_metal_objc_function_vertex_attributes(
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_library_clone(library: u64) -> u64 {
+    crate::vgpu_dispatch!(library_clone(library));
     protect(0, || {
         Ok(owned_handle(
             unsafe { handle_ref::<Library>(library, "library")? }.clone(),
@@ -732,6 +740,7 @@ pub unsafe extern "C" fn hm_metal_objc_library_clone(library: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_library_release(library: u64) {
+    crate::vgpu_dispatch!(library_release(library));
     protect((), || {
         if let Ok(mut cache) = mtl_function_cache().lock() {
             cache.remove_library(library);
@@ -743,6 +752,7 @@ pub unsafe extern "C" fn hm_metal_objc_library_release(library: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_function_clone(function: u64) -> u64 {
+    crate::vgpu_dispatch!(function_clone(function));
     protect(0, || {
         Ok(owned_handle(
             unsafe { handle_ref::<Function>(function, "function")? }.clone(),
@@ -752,6 +762,7 @@ pub unsafe extern "C" fn hm_metal_objc_function_clone(function: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_function_release(function: u64) {
+    crate::vgpu_dispatch!(function_release(function));
     protect((), || {
         unsafe { release_handle::<Function>(function) };
         Ok(())

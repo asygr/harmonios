@@ -327,6 +327,7 @@ fn get_or_create_shared_device() -> Result<Device, String> {
 /// Returns zero on failure.
 #[no_mangle]
 pub extern "C" fn hm_metal_objc_device_create() -> u64 {
+    crate::vgpu_dispatch!(device_create());
     protect(0, || {
         ensure_iosurface_release_hook();
         let shared = get_or_create_shared_device()?;
@@ -343,6 +344,7 @@ pub extern "C" fn hm_metal_objc_get_shared_device() -> u64 {
 /// Return a retained handle to the process-wide shared `CommandQueue` on the shared `Device`.
 #[no_mangle]
 pub extern "C" fn hm_metal_objc_get_shared_queue() -> u64 {
+    crate::vgpu_dispatch!(get_shared_queue());
     protect(0, || {
         if let Some(existing) = SHARED_QUEUE
             .lock()
@@ -420,6 +422,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_raw_vk_handles(
 /// `device` must be a live device handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_dual_source_blend(device: u64) -> bool {
+    crate::vgpu_dispatch!(device_dual_source_blend(device));
     protect(false, || {
         let device = unsafe { handle_ref::<Device>(device, "device")? };
         Ok(device.compile_device().profile().fragment().dual_src_blend)
@@ -432,6 +435,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_dual_source_blend(device: u64) -> 
 /// `device` must be a live device handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_clone(device: u64) -> u64 {
+    crate::vgpu_dispatch!(device_clone(device));
     protect(0, || {
         Ok(owned_handle(
             unsafe { handle_ref::<Device>(device, "device")? }.clone(),
@@ -479,6 +483,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_image_sites(device: u64, output: *
 /// `device` must be zero or a live device handle owned by the caller.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_release(device: u64) {
+    crate::vgpu_dispatch!(device_release(device));
     protect((), || {
         let release_vk_raw = {
             let dev = unsafe { handle_ref::<Device>(device, "device")? };
@@ -516,6 +521,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_name(
     output: *mut c_char,
     output_len: usize,
 ) -> i32 {
+    crate::vgpu_dispatch!(device_name(device, output, output_len));
     protect(1, || {
         let name = unsafe { handle_ref::<Device>(device, "device")? }.name();
         unsafe { copy_c_string(name, output, output_len)? };
@@ -529,6 +535,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_name(
 /// `device` must be a live device handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_registry_id(device: u64) -> u64 {
+    crate::vgpu_dispatch!(device_registry_id(device));
     protect(0, || {
         Ok(unsafe { handle_ref::<Device>(device, "device")? }.registry_id())
     })
@@ -540,6 +547,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_registry_id(device: u64) -> u64 {
 /// `device` must be a live device handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_max_buffer_length(device: u64) -> u64 {
+    crate::vgpu_dispatch!(device_max_buffer_length(device));
     protect(0, || {
         Ok(unsafe { handle_ref::<Device>(device, "device")? }
             .properties()
@@ -553,6 +561,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_max_buffer_length(device: u64) -> 
 /// `device` must be a live device handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_max_color_attachments(device: u64) -> u64 {
+    crate::vgpu_dispatch!(device_max_color_attachments(device));
     protect(0, || {
         let device = unsafe { handle_ref::<Device>(device, "device")? };
         let profile = device.compile_device().profile();
@@ -577,6 +586,21 @@ pub unsafe extern "C" fn hm_metal_objc_device_private_count(
     device: u64,
     name: *const c_char,
 ) -> u64 {
+    #[cfg(target_os = "macos")]
+    if crate::vgpu::native_metal_ops().is_some() {
+        if name.is_null() {
+            return 0;
+        }
+        let Ok(sel) = unsafe { std::ffi::CStr::from_ptr(name) }.to_str() else {
+            return 0;
+        };
+        return match sel {
+            "gpuCoreCount" => 16,
+            "maxComputeThreadgroupMemory" => 32 * 1024,
+            "maxColorAttachments" => 8,
+            _ => 0,
+        };
+    }
     protect(0, || {
         if name.is_null() {
             return Err("null private device property name".into());
@@ -616,6 +640,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_private_count(
 /// `device` must be a live device handle.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_new_command_queue(device: u64) -> u64 {
+    crate::vgpu_dispatch!(device_new_command_queue(device));
     protect(0, || {
         let dev = unsafe { handle_ref::<Device>(device, "device")? };
         let mut qslot = SHARED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -630,6 +655,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_command_queue(device: u64) -> 
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_max_threadgroup_memory_length(device: u64) -> u64 {
+    crate::vgpu_dispatch!(device_max_threadgroup_memory_length(device));
     protect(32 * 1024, || {
         let dev = unsafe { handle_ref::<Device>(device, "device")? };
         let len = dev.properties().max_threadgroup_memory_length;
@@ -644,6 +670,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_max_threads_per_threadgroup(
     out_h: *mut u64,
     out_d: *mut u64,
 ) -> i32 {
+    crate::vgpu_dispatch!(device_max_threads_per_threadgroup(device, out_w, out_h, out_d));
     protect(1, || {
         let dev = unsafe { handle_ref::<Device>(device, "device")? };
         let sz = dev.properties().max_threads_per_threadgroup;
@@ -662,6 +689,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_max_threads_per_threadgroup(
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_supports_family(device: u64, family: i64) -> bool {
+    crate::vgpu_dispatch!(device_supports_family(device, family));
     protect(false, || {
         Ok(unsafe { handle_ref::<Device>(device, "device")? }.supports_family(family))
     })
@@ -669,6 +697,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_supports_family(device: u64, famil
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_supports_sample_count(device: u64, count: u64) -> bool {
+    crate::vgpu_dispatch!(device_supports_sample_count(device, count));
     protect(false, || {
         let dev = unsafe { handle_ref::<Device>(device, "device")? };
         Ok(dev
@@ -685,6 +714,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_supports_sample_count(device: u64,
 /// attachments).
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_supports_framebuffer_fetch(device: u64) -> bool {
+    crate::vgpu_dispatch!(device_supports_framebuffer_fetch(device));
     protect(false, || {
         let _dev = unsafe { handle_ref::<Device>(device, "device")? };
         Ok(true)

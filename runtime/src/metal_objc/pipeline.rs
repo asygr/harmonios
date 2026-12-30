@@ -413,6 +413,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_sampler(
     device: u64,
     info: *const HmMetalSamplerInfo,
 ) -> u64 {
+    crate::vgpu_dispatch!(device_new_sampler(device, info));
     protect(0, || {
         if info.is_null() {
             return Err("null sampler descriptor".into());
@@ -456,6 +457,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_sampler(
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_sampler_release(sampler: u64) {
+    crate::vgpu_dispatch!(sampler_release(sampler));
     protect((), || {
         unsafe { release_handle::<SamplerState>(sampler) };
         Ok(())
@@ -464,6 +466,7 @@ pub unsafe extern "C" fn hm_metal_objc_sampler_release(sampler: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_pipeline_clone(pipeline: u64) -> u64 {
+    crate::vgpu_dispatch!(pipeline_clone(pipeline));
     protect(0, || {
         Ok(owned_handle(
             unsafe { handle_ref::<RenderPipelineState>(pipeline, "pipeline")? }.clone(),
@@ -473,6 +476,7 @@ pub unsafe extern "C" fn hm_metal_objc_pipeline_clone(pipeline: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_pipeline_release(pipeline: u64) {
+    crate::vgpu_dispatch!(pipeline_release(pipeline));
     protect((), || {
         unsafe { release_handle::<RenderPipelineState>(pipeline) };
         Ok(())
@@ -495,6 +499,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_compute_pipeline(
     device: u64,
     compute_function: u64,
 ) -> u64 {
+    crate::vgpu_dispatch!(device_new_compute_pipeline(device, compute_function));
     protect(0, || {
         let dev_ref = unsafe { handle_ref::<Device>(device, "device")? };
         let function = unsafe { handle_ref::<Function>(compute_function, "compute function")? };
@@ -530,6 +535,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_compute_pipeline(
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_compute_pipeline_release(pipeline: u64) {
+    crate::vgpu_dispatch!(compute_pipeline_release(pipeline));
     protect((), || {
         unsafe { release_handle::<ComputePipelineState>(pipeline) };
         Ok(())
@@ -538,6 +544,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_pipeline_release(pipeline: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_compute_pipeline_max_total_threads(pipeline: u64) -> u64 {
+    crate::vgpu_dispatch!(compute_pipeline_max_total_threads(pipeline));
     protect(0, || {
         let pso = unsafe { handle_ref::<ComputePipelineState>(pipeline, "compute pipeline")? };
         Ok(u64::from(pso.max_total_threads_per_threadgroup()))
@@ -548,6 +555,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_pipeline_max_total_threads(pipeli
 pub unsafe extern "C" fn hm_metal_objc_compute_pipeline_thread_execution_width(
     pipeline: u64,
 ) -> u64 {
+    crate::vgpu_dispatch!(compute_pipeline_thread_execution_width(pipeline));
     protect(0, || {
         let pso = unsafe { handle_ref::<ComputePipelineState>(pipeline, "compute pipeline")? };
         Ok(u64::from(pso.thread_execution_width()))
@@ -558,6 +566,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_pipeline_thread_execution_width(
 pub unsafe extern "C" fn hm_metal_objc_compute_pipeline_static_threadgroup_memory(
     pipeline: u64,
 ) -> u64 {
+    crate::vgpu_dispatch!(compute_pipeline_static_threadgroup_memory(pipeline));
     protect(0, || {
         let pso = unsafe { handle_ref::<ComputePipelineState>(pipeline, "compute pipeline")? };
         Ok(u64::from(pso.static_threadgroup_memory_length()))
@@ -578,6 +587,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline_ex(
     stencil_pixel_format: u64,
     raster_sample_count: u64,
 ) -> u64 {
+    crate::vgpu_dispatch!(device_new_render_pipeline_ex(device, vertex, fragment, attachment_info, attributes, attribute_count, layouts, layout_count, depth_pixel_format, stencil_pixel_format, raster_sample_count));
     protect(0, || {
         if attachment_info.is_null() {
             return Err("null render pipeline color attachment".into());
@@ -700,6 +710,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_depth_stencil_state(
     device: u64,
     info: *const HmMetalDepthStencilInfo,
 ) -> u64 {
+    crate::vgpu_dispatch!(device_new_depth_stencil_state(device, info));
     protect(0, || {
         if info.is_null() {
             return Err("null depth stencil descriptor".into());
@@ -745,6 +756,7 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_depth_stencil_state(
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_depth_stencil_release(state: u64) {
+    crate::vgpu_dispatch!(depth_stencil_release(state));
     protect((), || {
         unsafe { release_handle::<DepthStencilState>(state) };
         Ok(())
@@ -753,6 +765,7 @@ pub unsafe extern "C" fn hm_metal_objc_depth_stencil_release(state: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_render_pipeline_compiled_reflection(pipeline: u64) -> u64 {
+    crate::vgpu_dispatch!(render_pipeline_compiled_reflection(pipeline));
     protect(0, || {
         let pipe = unsafe { handle_ref::<RenderPipelineState>(pipeline, "render pipeline")? };
         let refl = pipe.compiled_reflection().map_err(|e| e.to_string())?;
@@ -762,6 +775,7 @@ pub unsafe extern "C" fn hm_metal_objc_render_pipeline_compiled_reflection(pipel
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_reflection_release(refl: u64) {
+    crate::vgpu_dispatch!(reflection_release(refl));
     protect((), || {
         unsafe { release_handle::<metal2vulkan::reflection::RenderPipelineReflection>(refl) };
         Ok(())
@@ -770,6 +784,7 @@ pub unsafe extern "C" fn hm_metal_objc_reflection_release(refl: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_struct_type_release(st: u64) {
+    crate::vgpu_dispatch!(struct_type_release(st));
     protect((), || {
         unsafe { release_handle::<metal2vulkan::reflection::StructType>(st) };
         Ok(())
@@ -778,6 +793,7 @@ pub unsafe extern "C" fn hm_metal_objc_struct_type_release(st: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_array_type_release(arr: u64) {
+    crate::vgpu_dispatch!(array_type_release(arr));
     protect((), || {
         unsafe { release_handle::<metal2vulkan::reflection::ArrayType>(arr) };
         Ok(())
@@ -786,6 +802,7 @@ pub unsafe extern "C" fn hm_metal_objc_array_type_release(arr: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_reflection_binding_count(refl: u64, stage: u32) -> u64 {
+    crate::vgpu_dispatch!(reflection_binding_count(refl, stage));
     protect(0, || {
         let r = unsafe {
             handle_ref::<metal2vulkan::reflection::RenderPipelineReflection>(refl, "reflection")?
@@ -807,6 +824,7 @@ pub unsafe extern "C" fn hm_metal_objc_reflection_binding_info(
     idx: u64,
     out: *mut HmMetalBindingInfo,
 ) -> u64 {
+    crate::vgpu_dispatch!(reflection_binding_info(refl, stage, idx, out));
     protect(0, || {
         if out.is_null() {
             return Err("null binding info out".into());
@@ -857,6 +875,7 @@ pub unsafe extern "C" fn hm_metal_objc_reflection_binding_info(
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_struct_member_count(st: u64) -> u64 {
+    crate::vgpu_dispatch!(struct_member_count(st));
     protect(0, || {
         let s = unsafe { handle_ref::<metal2vulkan::reflection::StructType>(st, "struct type")? };
         Ok(s.members().len() as u64)
@@ -869,6 +888,7 @@ pub unsafe extern "C" fn hm_metal_objc_struct_member_info(
     idx: u64,
     out: *mut HmMetalStructMemberInfo,
 ) -> u64 {
+    crate::vgpu_dispatch!(struct_member_info(st, idx, out));
     protect(0, || {
         if out.is_null() {
             return Err("null struct member info out".into());
@@ -897,6 +917,7 @@ pub unsafe extern "C" fn hm_metal_objc_array_type_info(
     arr: u64,
     out: *mut HmMetalArrayTypeInfo,
 ) -> u64 {
+    crate::vgpu_dispatch!(array_type_info(arr, out));
     protect(0, || {
         if out.is_null() {
             return Err("null array type info out".into());

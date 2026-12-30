@@ -35,7 +35,21 @@ OPTIONS:
     --quiet               Do not echo guest console output to stderr.
 ";
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn hm_macos_native_metal_vgpu_ops() -> *const harmonios_runtime::vgpu::NativeMetalVgpuOps;
+}
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    {
+        let kind = harmonios_runtime::vgpu::register_macos_metal_vgpu(unsafe {
+            hm_macos_native_metal_vgpu_ops()
+        });
+        if std::env::var_os("HM_VGPU_LOG").is_some() {
+            eprintln!("[vgpu] active backend: {}", kind.as_str());
+        }
+    }
     let mut args = std::env::args().skip(1);
     let mut options = Options::default();
     let mut path = None;

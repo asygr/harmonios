@@ -24,6 +24,8 @@ pub mod gpu;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod metal_objc;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
+pub mod vgpu;
+#[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod metal_probe;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod ohos_swapchain;
