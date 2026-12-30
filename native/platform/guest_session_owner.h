@@ -16,6 +16,7 @@ struct HmGuestSessionOwner {
     std::atomic<bool> executionActive {false};
     HmCacheImage cache;
     hm::probe::GuestSessionState session;
+    ~HmGuestSessionOwner();
     std::string Prepare(const HmTargetDescriptor *,const uint8_t *expected,size_t expectedSize);
 private:
     std::string Pin(const void *anchor);

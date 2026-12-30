@@ -186,6 +186,10 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
         return false;
     }
 #endif
+    const bool rootTimeShared = CurrentSession().timeSharedSlot >= 0;
+    if (rootTimeShared && !guestGateHeld) {
+        GuestWaitEnter();
+    }
     if (sigsetjmp(jump, 1) == 0) {
         activeProbe = &jump;
         // The App's entry is never called directly: original Apple dyld owns linking.
@@ -212,6 +216,9 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
         }
         // Do not re-enter UIKit after cancellation/fault with stopped workers.
         // Scene delivery belongs to the live main-thread trampoline above.
+    }
+    if (guestGateHeld) {
+        GuestWaitLeave();
     }
 #if defined(__aarch64__)
     const std::string workerDiagnostics = workersStarted ? workers.Finish() : "";

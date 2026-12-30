@@ -31,6 +31,8 @@ struct HmCacheImage {
     bool fullSimulatorRoot = false;
     std::vector<uint8_t> entitlementsXml;
     std::vector<uint8_t> entitlementsDer;
+    struct ExtraWritable { uint64_t offset, size, fileOffset, filesz; uint32_t prot; int fd; };
+    std::vector<ExtraWritable> timeSharedWritables;
     std::string error;
 };
 void hm_set_shared_cache_overlay_library(const char *path);
@@ -44,12 +46,15 @@ HmCacheImage hm_prepare_cache_image();
 // Target metadata arrays are borrowed; their library must remain loaded.
 HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase = nullptr,
     const HmTargetDescriptor *target = nullptr, const HmObjcAotMapping *objc = nullptr,
-    const HmLazyExecSegment *lazyExec = nullptr, size_t lazyExecCount = 0);
+    const HmLazyExecSegment *lazyExec = nullptr, size_t lazyExecCount = 0,
+    bool timeShared = false);
 bool hm_guest_pac_is_stripped();
 uint64_t hm_guest_sign_pointer(uint64_t value, uint64_t modifier, uint32_t key);
 void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages);
 void hm_cache_set_data_ephemeral_anon(HmCacheImage &image, bool ephemeral);
 void hm_cache_set_data_foreground(HmCacheImage &image, bool foreground);
+void hm_cache_set_data_time_shared(HmCacheImage &image, bool enabled);
+class HmDataPager *hm_cache_data_pager(const HmCacheImage &image);
 void hm_cache_set_record_hot_clusters(HmCacheImage &image, bool record);
 bool hm_cache_adopt_prewarmed_pager(HmCacheImage &image, std::unique_ptr<class HmDataPager> pager);
 std::unique_ptr<class HmDataPager> hm_build_prewarmed_pager(

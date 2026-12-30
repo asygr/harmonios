@@ -434,7 +434,7 @@ pub fn effective_max_process_slots() -> u32 {
 #[inline]
 pub fn is_under_legacy_va_slot_pressure() -> bool {
     let cap = va_slot_capacity();
-    if cap.shared_text_active {
+    if cap.shared_text_active || cap.max_slots > LEGACY_VA_SLOT_CAP {
         return false;
     }
     let pressure_threshold = cap.max_slots.saturating_sub(3);
@@ -443,12 +443,12 @@ pub fn is_under_legacy_va_slot_pressure() -> bool {
 
 /// Returns `true` when a background daemon spawn is permitted at `live_count` active
 /// guest processes.
-/// - In Shared-TEXT mode: uncapped up to `effective_max_process_slots()` (100–512+ procs).
+/// - In Shared-TEXT or Time-Shared mode: uncapped up to `effective_max_process_slots()` (100–512+ procs).
 /// - In legacy mode: enforces the 55-slot ceiling to preserve foreground reserve slots.
 #[inline]
 pub fn can_spawn_background_daemon(live_count: u32) -> bool {
     let cap = va_slot_capacity();
-    if cap.shared_text_active {
+    if cap.shared_text_active || cap.max_slots > LEGACY_VA_SLOT_CAP {
         live_count < cap.max_slots
     } else {
         live_count < cap.max_slots.min(LEGACY_VA_SLOT_CAP)

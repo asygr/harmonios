@@ -1,4 +1,5 @@
 #include "execution_probe/internal.h"
+#include "signed_guest_view.h"
 #include "execution_probe/kit_bridges.h"
 #include "../graphics/ca_layer_renderer.h"
 #if defined(__aarch64__)
@@ -102,7 +103,18 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld image prepared; memoryContext=per-image-v1 targetContext=scoped-v1 executionSession=per-guest-v1 objcContext=per-image-v1");
     if (!cache.bootstrapBase) { result.status = "requires-standalone-dyld"; return result; }
     cache.sysroot = sysroot.c_str();
+    if (session.timeSharedSlot >= 0) {
+        hm_cache_set_data_time_shared(cache, true);
+        hm_timeshare_slot_acquire(session.timeSharedSlot, &session, nullptr);
+    }
     const auto cacheData = hm_prepare_cache_data(cache);
+    if (session.timeSharedSlot >= 0) {
+        if (cacheData.empty()) {
+            session.timeSharedPager = hm_cache_data_pager(cache);
+            hm_timeshare_slot_bind_pager(session.timeSharedSlot, &session, session.timeSharedPager);
+        }
+        hm_timeshare_slot_release(session.timeSharedSlot);
+    }
     if (!cacheData.empty()) { result.status = cacheData; return result; }
     const auto dynamicData = hm_prepare_cache_dynamic_data(cache);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld dynamic data prepared");

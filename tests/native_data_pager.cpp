@@ -92,6 +92,8 @@ void TestReadableFileGap(const char *pack) {
 }
 }
 
+extern "C" uint64_t hm_mach_hub_lock_holder(uint32_t *, uint32_t *, uint32_t *) { return 0; }
+
 int main(int argc, char **argv) {
     assert(argc == 6);
     // Load() reads this once, before the first fault in TestReadableFileGap.
@@ -179,6 +181,55 @@ int main(int argc, char **argv) {
     uuid[0] ^= 1;
     assert(!pager.Open(argv[1], base, SPAN, uuid, Sign));
     pager.Reset();
+
+    // Time-Shared Same-VA Slot Swap test: two HmDataPager instances share the
+    // EXACT same VA `base` with 100% isolated writable __DATA pages and single-slide
+    // pointer identity.
+    uuid[0] ^= 1;
+    {
+        HmPagerGlobalConfig cfg = HmDataPager::GetGlobalConfig();
+        cfg.backingMode = HmPagerBackingMode::TempFile;
+        HmDataPager::ConfigureGlobal(cfg);
+        HmDataPager::SetBackingDir(".");
+
+        HmDataPager pagerA, pagerB;
+        pagerA.SetTimeShared(true);
+        pagerB.SetTimeShared(true);
+        assert(pagerA.Open(argv[1], base, SPAN, uuid, Sign));
+        assert(pagerB.Open(argv[1], base, SPAN, uuid, Sign));
+
+        // Slot initially owned by A: fault RW page (3 * PAGE) and write A's pattern.
+        const uint64_t rwAddr = reinterpret_cast<uintptr_t>(base + 3 * PAGE);
+        assert(pagerA.Access(rwAddr, 16, 3));
+        std::memcpy(base + 3 * PAGE, "PROC_A_DATA_0001", 16);
+        assert(pagerA.Fault(address));
+        assert(pagerA.Protect(address, PAGE, 3) == 0);
+        std::memcpy(base + PAGE + 128, "PROC_A_CONST_RW!", 16);
+        assert(pagerA.Protect(address, PAGE, 1) == 0); // flip back to RO
+
+        // Swap slot to B: B has not touched anything yet, so A's pages are wiped to PROT_NONE.
+        assert(pagerB.SwapInFrom(&pagerA));
+        assert(pagerB.Access(rwAddr, 16, 3));
+        assert(std::memcmp(base + 3 * PAGE, "other!!!", 8) == 0); // fresh clean pack data, NOT A's data!
+        std::memcpy(base + 3 * PAGE, "PROC_B_DATA_9999", 16);
+
+        // Ping-pong 100 swaps and verify 100% byte-for-byte isolation and permission preservation.
+        for (int round = 0; round < 50; ++round) {
+            assert(pagerA.SwapInFrom(&pagerB));
+            assert(std::memcmp(base + 3 * PAGE, "PROC_A_DATA_0001", 16) == 0);
+            assert(std::memcmp(base + PAGE + 128, "PROC_A_CONST_RW!", 16) == 0);
+            assert(pagerB.SwapInFrom(&pagerA));
+            assert(std::memcmp(base + 3 * PAGE, "PROC_B_DATA_9999", 16) == 0);
+        }
+        uint64_t swaps = 0, totalUs = 0, maps = 0;
+        HmDataPager::GetTimeShareStats(swaps, totalUs, maps);
+        assert(swaps >= 101);
+        std::cout << "time-shared slot swap: " << swaps << " swaps, avg="
+                  << (totalUs / swaps) << "us, avgMaps=" << (maps / swaps) << " passed\n";
+        pagerA.Reset();
+        pagerB.Reset();
+    }
+
     munmap(base, SPAN);
     std::cout << "data pager: real CPU fault retry, readable ELF gap, PAC, CRC and protection checks passed\n";
 }

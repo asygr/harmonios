@@ -1,4 +1,5 @@
 #include "session_state.h"
+#include "../signed_guest_view.h"
 #include "../execution/core/code_registry.h"
 #include "../../graphics/ca_renderer_state.h"
 #include "../../graphics/harmony_surface_state.h"
@@ -45,15 +46,22 @@ void SetSessionProcess(HmProcess *process) {
 }
 extern "C" void GuestWaitLeave() {
     if (guestGateHeld) {
-        CurrentSession().guestGateOwnerTid.store(0, std::memory_order_release);
+        auto &sess = CurrentSession();
+        sess.guestGateOwnerTid.store(0, std::memory_order_release);
         guestGateHeld=false;
         auto *gate=heldGate;heldGate=nullptr;
         pthread_mutex_unlock(gate);
+        if (sess.timeSharedSlot >= 0) {
+            hm_timeshare_slot_release(sess.timeSharedSlot);
+        }
     }
 }
 extern "C" void GuestWaitEnter() {
     if (!guestGateHeld) {
         auto &sess = CurrentSession();
+        if (sess.timeSharedSlot >= 0) {
+            hm_timeshare_slot_acquire(sess.timeSharedSlot, &sess, sess.timeSharedPager);
+        }
         auto *gate=&sess.guestGate;
         pthread_mutex_lock(gate);
         heldGate=gate;

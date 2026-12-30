@@ -1,5 +1,7 @@
+use super::parse_clap;
 use super::shell::ShellState;
 use super::IOS_TTY_SERVER_PORT;
+use clap::{Parser, Subcommand};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -133,15 +135,187 @@ pub extern "C" fn hm_sim_take_hinge_angle() -> i32 {
     PENDING_HINGE.swap(-1, std::sync::atomic::Ordering::AcqRel)
 }
 
+#[derive(Parser)]
+#[command(
+    name = "input",
+    about = "Inject touch, gesture, key, and hinge events into the iOS simulator",
+    disable_version_flag = true,
+    subcommand_required = true,
+    override_usage = "input <hinge 0..180 | tap x y | doubletap x y | longpress x y [ms] | swipe x1 y1 x2 y2 [ms] | drag x1 y1 x2 y2 [ms] | keyevent <key>>"
+)]
+struct InputCli {
+    #[command(subcommand)]
+    command: InputCmd,
+}
+
+#[derive(Subcommand)]
+enum InputCmd {
+    /// Set Duo hinge angle in degrees (0..180).
+    Hinge {
+        #[arg(allow_hyphen_values = true)]
+        angle: Option<String>,
+    },
+    /// Tap at normalized (0..1) or pixel coordinates.
+    Tap {
+        #[arg(allow_hyphen_values = true)]
+        x: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        y: Option<String>,
+    },
+    /// Double-tap at normalized (0..1) or pixel coordinates.
+    Doubletap {
+        #[arg(allow_hyphen_values = true)]
+        x: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        y: Option<String>,
+    },
+    /// Long-press at normalized (0..1) or pixel coordinates.
+    Longpress {
+        #[arg(allow_hyphen_values = true)]
+        x: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        y: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        ms: Option<String>,
+    },
+    /// Swipe from (x1, y1) to (x2, y2).
+    Swipe {
+        #[arg(allow_hyphen_values = true)]
+        x1: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        y1: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        x2: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        y2: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        ms: Option<String>,
+    },
+    /// Drag and drop from (x1, y1) to (x2, y2).
+    #[command(alias = "draganddrop")]
+    Drag {
+        #[arg(allow_hyphen_values = true)]
+        x1: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        y1: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        x2: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        y2: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        ms: Option<String>,
+    },
+    /// Send a hardware button or system gesture keyevent.
+    #[command(alias = "key")]
+    Keyevent {
+        #[arg(allow_hyphen_values = true)]
+        key: Option<String>,
+    },
+    /// Hardware keyboard text injection (not yet supported).
+    Text {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _text: Vec<String>,
+    },
+}
+
+#[derive(Parser)]
+#[command(
+    about = "Open an iOS app by bundle ID, name, or URL",
+    disable_version_flag = true,
+    override_usage = "open [--list | -b <bundle-id> | -a <app-name> | --url <url> | <bundle-id|name|url>]"
+)]
+struct OpenCli {
+    /// List installed apps.
+    #[arg(short = 'l', long = "list")]
+    list: bool,
+    /// Open app by bundle identifier.
+    #[arg(short = 'b')]
+    bundle: Option<String>,
+    /// Open app by display name.
+    #[arg(short = 'a')]
+    app: Option<String>,
+    /// Open a URL scheme.
+    #[arg(short = 'u', long = "url")]
+    url: Option<String>,
+    /// Bundle ID, app name, or URL.
+    target: Option<String>,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "simctl",
+    about = "Control the Harmonios iOS simulator",
+    disable_version_flag = true,
+    subcommand_required = true,
+    override_usage = "simctl <list|listapps|launch|terminate|spawn|openurl|get_app_container|status|location> ..."
+)]
+struct SimctlCli {
+    #[command(subcommand)]
+    command: SimctlCmd,
+}
+
+#[derive(Subcommand)]
+enum SimctlCmd {
+    /// List devices or installed apps.
+    List {
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+    },
+    /// List installed apps.
+    Listapps {
+        #[arg(trailing_var_arg = true)]
+        _args: Vec<String>,
+    },
+    /// Open a URL in the simulator.
+    Openurl {
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+    },
+    /// Print an app's bundle or data container path.
+    #[command(name = "get_app_container")]
+    GetAppContainer {
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+    },
+    /// Spawn a guest executable directly.
+    Spawn {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Launch an app by bundle ID or name.
+    Launch {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Terminate a running app by bundle ID or name.
+    Terminate {
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+    },
+    /// Print simulator status, display geometry, and memory info.
+    Status,
+    /// Set the simulated host location.
+    Location {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
 pub(super) fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) {
-    let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    let cli = match parse_clap::<InputCli>(args, st) {
+        Ok(c) => c,
+        Err(msg) => return (true, msg),
+    };
     let dm = crate::darwin::iokit_sim::render_display_metrics();
     let (w, h) = (dm.native_width, dm.native_height);
 
-    match sub {
-        "hinge" => {
-            let Some(deg) = args.get(2).and_then(|s| s.parse::<i32>().ok())
-                .filter(|angle| (0..=180).contains(angle)) else {
+    match cli.command {
+        InputCmd::Hinge { angle } => {
+            let Some(deg) = angle
+                .as_deref()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|angle| (0..=180).contains(angle))
+            else {
                 st.last_status = 1;
                 return (true, "usage: input hinge <0..180>\n".into());
             };
@@ -152,9 +326,16 @@ pub(super) fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) 
             PENDING_HINGE.store(deg, std::sync::atomic::Ordering::Release);
             (true, format!("hinge queued {deg} degrees\n"))
         }
-        "tap" if args.len() >= 4 => {
-            let x = args[2].parse::<f32>().unwrap_or(-1.0);
-            let y = args[3].parse::<f32>().unwrap_or(-1.0);
+        InputCmd::Tap { x, y } => {
+            let (Some(x_s), Some(y_s)) = (x, y) else {
+                st.last_status = 1;
+                return (
+                    true,
+                    "usage: input tap <x> <y> (normalized 0..1 or pixels)\n".to_string(),
+                );
+            };
+            let x = x_s.parse::<f32>().unwrap_or(-1.0);
+            let y = y_s.parse::<f32>().unwrap_or(-1.0);
             if x < 0.0 || y < 0.0 {
                 st.last_status = 1;
                 return (
@@ -173,9 +354,13 @@ pub(super) fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) 
             unsafe { crate::darwin::iokit_sim::hm_iokit_hid_queue_state(&mut h1, &mut t1) };
             (true, format!("tap ({nx:.3}, {ny:.3}) q=({h0},{t0})->({h1},{t1})\n"))
         }
-        "doubletap" if args.len() >= 4 => {
-            let x = args[2].parse::<f32>().unwrap_or(-1.0);
-            let y = args[3].parse::<f32>().unwrap_or(-1.0);
+        InputCmd::Doubletap { x, y } => {
+            let (Some(x_s), Some(y_s)) = (x, y) else {
+                st.last_status = 1;
+                return (true, "usage: input doubletap <x> <y>\n".to_string());
+            };
+            let x = x_s.parse::<f32>().unwrap_or(-1.0);
+            let y = y_s.parse::<f32>().unwrap_or(-1.0);
             if x < 0.0 || y < 0.0 {
                 st.last_status = 1;
                 return (true, "usage: input doubletap <x> <y>\n".to_string());
@@ -192,15 +377,19 @@ pub(super) fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) 
             }
             (true, format!("doubletap ({nx:.3}, {ny:.3})\n"))
         }
-        "longpress" if args.len() >= 4 => {
-            let x = args[2].parse::<f32>().unwrap_or(-1.0);
-            let y = args[3].parse::<f32>().unwrap_or(-1.0);
+        InputCmd::Longpress { x, y, ms } => {
+            let (Some(x_s), Some(y_s)) = (x, y) else {
+                st.last_status = 1;
+                return (true, "usage: input longpress <x> <y> [ms]\n".to_string());
+            };
+            let x = x_s.parse::<f32>().unwrap_or(-1.0);
+            let y = y_s.parse::<f32>().unwrap_or(-1.0);
             if x < 0.0 || y < 0.0 {
                 st.last_status = 1;
                 return (true, "usage: input longpress <x> <y> [ms]\n".to_string());
             }
-            let dur_ms = args
-                .get(4)
+            let dur_ms = ms
+                .as_deref()
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(600)
                 .clamp(100, 5000);
@@ -211,13 +400,20 @@ pub(super) fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) 
             sim_send_touch(0, 2, nx, ny);
             (true, format!("longpress ({nx:.3}, {ny:.3}) {dur_ms}ms\n"))
         }
-        "swipe" if args.len() >= 6 => {
-            let x1 = args[2].parse::<f32>().unwrap_or(0.5);
-            let y1 = args[3].parse::<f32>().unwrap_or(0.5);
-            let x2 = args[4].parse::<f32>().unwrap_or(0.5);
-            let y2 = args[5].parse::<f32>().unwrap_or(0.5);
-            let dur_ms = args
-                .get(6)
+        InputCmd::Swipe { x1, y1, x2, y2, ms } => {
+            let (Some(x1_s), Some(y1_s), Some(x2_s), Some(y2_s)) = (x1, y1, x2, y2) else {
+                st.last_status = 1;
+                return (
+                    true,
+                    "usage: input swipe <x1> <y1> <x2> <y2> [ms]\n".to_string(),
+                );
+            };
+            let x1 = x1_s.parse::<f32>().unwrap_or(0.5);
+            let y1 = y1_s.parse::<f32>().unwrap_or(0.5);
+            let x2 = x2_s.parse::<f32>().unwrap_or(0.5);
+            let y2 = y2_s.parse::<f32>().unwrap_or(0.5);
+            let dur_ms = ms
+                .as_deref()
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(200)
                 .clamp(40, 2000);
@@ -233,13 +429,20 @@ pub(super) fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) 
                 format!("swipe ({nx1:.3},{ny1:.3}) -> ({nx2:.3},{ny2:.3}) {dur_ms}ms\n"),
             )
         }
-        "drag" | "draganddrop" if args.len() >= 6 => {
-            let x1 = args[2].parse::<f32>().unwrap_or(0.5);
-            let y1 = args[3].parse::<f32>().unwrap_or(0.5);
-            let x2 = args[4].parse::<f32>().unwrap_or(0.5);
-            let y2 = args[5].parse::<f32>().unwrap_or(0.5);
-            let dur_ms = args
-                .get(6)
+        InputCmd::Drag { x1, y1, x2, y2, ms } => {
+            let (Some(x1_s), Some(y1_s), Some(x2_s), Some(y2_s)) = (x1, y1, x2, y2) else {
+                st.last_status = 1;
+                return (
+                    true,
+                    "usage: input drag <x1> <y1> <x2> <y2> [ms]\n".to_string(),
+                );
+            };
+            let x1 = x1_s.parse::<f32>().unwrap_or(0.5);
+            let y1 = y1_s.parse::<f32>().unwrap_or(0.5);
+            let x2 = x2_s.parse::<f32>().unwrap_or(0.5);
+            let y2 = y2_s.parse::<f32>().unwrap_or(0.5);
+            let dur_ms = ms
+                .as_deref()
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(500)
                 .clamp(100, 3000);
@@ -264,8 +467,12 @@ pub(super) fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) 
                 format!("drag ({nx1:.3},{ny1:.3}) -> ({nx2:.3},{ny2:.3}) {dur_ms}ms\n"),
             )
         }
-        "keyevent" | "key" if args.len() >= 3 => {
-            let key = args[2].to_ascii_lowercase();
+        InputCmd::Keyevent { key } => {
+            let Some(raw_key) = key else {
+                st.last_status = 1;
+                return (true, "usage: input keyevent <key>\n".to_string());
+            };
+            let key = raw_key.to_ascii_lowercase();
             match key.as_str() {
                 "home" | "keycode_home" | "3" => {
                     sim_swipe(0.5, 0.99, 0.5, 0.65, 144, 0);
@@ -355,19 +562,11 @@ pub(super) fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) 
                 }
             }
         }
-        "text" => {
+        InputCmd::Text { .. } => {
             st.last_status = 1;
             (
                 true,
                 "input text: hardware keyboard HID injection is not yet supported; use `input tap` on the on-screen keyboard\n"
-                    .to_string(),
-            )
-        }
-        _ => {
-            st.last_status = 1;
-            (
-                true,
-                "usage: input <hinge 0..180 | tap x y | doubletap x y | longpress x y [ms] | swipe x1 y1 x2 y2 [ms] | drag x1 y1 x2 y2 [ms] | keyevent <key>>\n"
                     .to_string(),
             )
         }
@@ -401,28 +600,14 @@ fn resolve_app_bundle(target: &str) -> Option<(String, String)> {
 }
 
 pub(super) fn cmd_open_app(cmd: &str, args: &[String], st: &mut ShellState) -> (bool, String) {
-    let list_only = args.iter().any(|a| a == "--list" || a == "-l");
-    if list_only || (cmd == "uiopen" && args.len() < 2) {
+    let cli = match parse_clap::<OpenCli>(args, st) {
+        Ok(c) => c,
+        Err(msg) => return (true, msg),
+    };
+    if cli.list || (cmd == "uiopen" && args.len() < 2) {
         return (true, format_installed_apps_list());
     }
-    let mut target: Option<&str> = None;
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-b" | "-a" | "--url" | "-u" => {
-                if i + 1 < args.len() {
-                    target = Some(args[i + 1].as_str());
-                    i += 2;
-                    continue;
-                }
-            }
-            s if !s.starts_with('-') => {
-                target = Some(s);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
+    let target = cli.url.or(cli.bundle).or(cli.app).or(cli.target);
     let Some(target) = target else {
         st.last_status = 1;
         return (
@@ -431,14 +616,14 @@ pub(super) fn cmd_open_app(cmd: &str, args: &[String], st: &mut ShellState) -> (
         );
     };
     if target.contains("://") {
-        return if sim_open_app_bundle(target) {
+        return if sim_open_app_bundle(&target) {
             (true, format!("opened url {target}\n"))
         } else {
             st.last_status = 1;
             (true, format!("{cmd}: failed to queue url {target}\n"))
         };
     }
-    let Some((bundle_id, display_name)) = resolve_app_bundle(target) else {
+    let Some((bundle_id, display_name)) = resolve_app_bundle(&target) else {
         st.last_status = 1;
         return (true, format!("{cmd}: app not found: {target}\n"));
     };
@@ -451,8 +636,13 @@ pub(super) fn cmd_open_app(cmd: &str, args: &[String], st: &mut ShellState) -> (
 }
 
 pub(super) fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String) {
-    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
-    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push("simctl".to_string());
+    argv.extend_from_slice(args);
+    let cli = match parse_clap::<SimctlCli>(&argv, st) {
+        Ok(c) => c,
+        Err(msg) => return (true, msg),
+    };
     // Standard `simctl <subcmd> [booted] ...` ignores optional device selector `booted`.
     fn strip_booted(slice: &[String]) -> &[String] {
         if slice
@@ -465,8 +655,8 @@ pub(super) fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String)
         }
     }
 
-    match sub {
-        "list" => {
+    match cli.command {
+        SimctlCmd::List { args: rest } => {
             if rest
                 .first()
                 .is_some_and(|s| s.eq_ignore_ascii_case("devices"))
@@ -481,9 +671,9 @@ pub(super) fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String)
                 (true, format_installed_apps_list())
             }
         }
-        "listapps" => (true, format_installed_apps_list()),
-        "openurl" => {
-            let tail = strip_booted(rest);
+        SimctlCmd::Listapps { .. } => (true, format_installed_apps_list()),
+        SimctlCmd::Openurl { args: rest } => {
+            let tail = strip_booted(&rest);
             let Some(url) = tail.first().map(|s| s.as_str()) else {
                 st.last_status = 1;
                 return (
@@ -502,8 +692,8 @@ pub(super) fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String)
                 (true, format!("simctl openurl: failed to queue {url}\n"))
             }
         }
-        "get_app_container" => {
-            let tail = strip_booted(rest);
+        SimctlCmd::GetAppContainer { args: rest } => {
+            let tail = strip_booted(&rest);
             let Some(target) = tail.first().map(|s| s.as_str()) else {
                 st.last_status = 1;
                 return (
@@ -531,8 +721,8 @@ pub(super) fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String)
                 }
             }
         }
-        "spawn" => {
-            let tail = strip_booted(rest);
+        SimctlCmd::Spawn { args: rest } => {
+            let tail = strip_booted(&rest);
             let Some(path) = tail.first().map(|s| s.as_str()) else {
                 st.last_status = 1;
                 return (
@@ -548,8 +738,8 @@ pub(super) fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String)
                 }
             }
         }
-        "launch" => {
-            let tail = strip_booted(rest);
+        SimctlCmd::Launch { args: rest } => {
+            let tail = strip_booted(&rest);
             let Some(target) = tail.first().map(|s| s.as_str()) else {
                 st.last_status = 1;
                 return (
@@ -568,8 +758,8 @@ pub(super) fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String)
                 (true, format!("simctl launch: failed to queue {bundle_id}\n"))
             }
         }
-        "terminate" => {
-            let tail = strip_booted(rest);
+        SimctlCmd::Terminate { args: rest } => {
+            let tail = strip_booted(&rest);
             let Some(target) = tail.first().map(|s| s.as_str()) else {
                 st.last_status = 1;
                 return (
@@ -607,7 +797,7 @@ pub(super) fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String)
             }
             (true, out)
         }
-        "status" => {
+        SimctlCmd::Status => {
             let procs = crate::darwin::vpm_proc::snapshot_processes();
             let live_procs = procs.iter().filter(|p| !p.exited).count();
             let mem = crate::darwin::sysctl::host_memory_pressure_snapshot();
@@ -643,8 +833,8 @@ pub(super) fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String)
                 ),
             )
         }
-        "location" => {
-            let tail = strip_booted(rest);
+        SimctlCmd::Location { args: rest } => {
+            let tail = strip_booted(&rest);
             if tail.first().map(|s| s.as_str()) == Some("set") && tail.len() >= 3 {
                 let Ok(lat) = tail[1].parse::<f64>() else {
                     st.last_status = 1;
@@ -660,13 +850,6 @@ pub(super) fn cmd_simctl(args: &[String], st: &mut ShellState) -> (bool, String)
                 st.last_status = 1;
                 (true, "usage: simctl location [booted] set <lat> <lon>\n".to_string())
             }
-        }
-        _ => {
-            st.last_status = 1;
-            (
-                true,
-                "usage: simctl <list|listapps|launch|terminate|spawn|openurl|get_app_container|status|location> ...\n".to_string(),
-            )
         }
     }
 }

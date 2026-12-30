@@ -31,14 +31,17 @@ struct HmSignedGuestView {
     void *base = reinterpret_cast<void *>(-1);
     size_t size = 0;
     int arenaSlot = -1;
+    int timeSharedSlot = -1;
     size_t smallPoolLen = 0;
     bool sharedTextGlobal = false;
     HmSharedTextDataSlot sharedTextDataSlot {};
     void *entry = nullptr;
     void *originalEntry = nullptr;
     struct Range { uintptr_t start, end; uint32_t flags; };
+    struct WritableSegment { uint64_t offset, size, fileOffset, filesz; uint32_t prot; int fd; };
     std::vector<Range> ranges;
     std::vector<HmLazyExecSegment> lazyExecSegments;
+    std::vector<WritableSegment> timeSharedWritableSegments;
     void Clear() noexcept;
     uint8_t *Alias(const void *original,size_t count=1,uint32_t flags=4) const noexcept;
     void *originalBase=nullptr;
@@ -111,3 +114,13 @@ bool hm_acquire_shared_text_data_slots_batch(size_t count, size_t dataBytes,
 void hm_release_shared_text_data_slot(HmSharedTextDataSlot &slot) noexcept;
 void hm_release_shared_text_data_slots_batch(size_t count, HmSharedTextDataSlot *slots) noexcept;
 HmVaSlotCapacity hm_query_va_slot_capacity() noexcept;
+
+class HmDataPager;
+// Same-VA Time-Shared Cache Slots: multiple low-frequency background daemons
+// share one 6.6 GiB single-slide VA slot (__TEXT immutable & shared; per-process
+// dirty __DATA pages swapped via HmDataPager::SwapInFrom on GuestWaitEnter).
+size_t hm_timeshare_slot_count() noexcept;
+void hm_timeshare_slot_acquire(int slot, void *session, HmDataPager *pager) noexcept;
+void hm_timeshare_slot_release(int slot) noexcept;
+void hm_timeshare_slot_bind_pager(int slot, void *session, HmDataPager *pager) noexcept;
+void hm_timeshare_slot_detach(int slot, void *session, HmDataPager *pager) noexcept;

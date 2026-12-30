@@ -276,3 +276,75 @@ fn universal_automation_commands_and_shell_operators() {
     assert_eq!(st.last_status, 0);
     assert!(log_stats.contains("logd ring buffer:") && log_stats.contains("error="), "{log_stats}");
 }
+
+#[test]
+fn launchctl_extended_subcommands() {
+    let mut st = make_test_shell();
+
+    assert_eq!(eval_to_string(&mut st, "launchctl managerpid").trim(), "1");
+    assert_eq!(eval_to_string(&mut st, "launchctl manageruid").trim(), "0");
+    assert_eq!(eval_to_string(&mut st, "launchctl managername").trim(), "System");
+    assert_eq!(eval_to_string(&mut st, "launchctl variant").trim(), "RELEASE");
+
+    let ver = eval_to_string(&mut st, "launchctl version");
+    assert_eq!(st.last_status, 0);
+    assert!(ver.contains("Darwin Bootstrapper"), "{ver}");
+
+    let help = eval_to_string(&mut st, "launchctl help");
+    assert!(help.contains("bootstrap") && help.contains("dumpjpcategory") && help.contains("resolveport"), "{help}");
+    let help_kill = eval_to_string(&mut st, "launchctl help kill");
+    assert!(help_kill.contains("Usage: launchctl kill"), "{help_kill}");
+
+    let err = eval_to_string(&mut st, "launchctl error 113");
+    assert!(err.contains("Could not find specified service"), "{err}");
+
+    let _ = eval_to_string(&mut st, "launchctl setenv HM_TEST_KEY hello_launchd");
+    assert_eq!(st.last_status, 0);
+    assert_eq!(eval_to_string(&mut st, "launchctl getenv HM_TEST_KEY").trim(), "hello_launchd");
+    let _ = eval_to_string(&mut st, "launchctl unsetenv HM_TEST_KEY");
+    let _ = eval_to_string(&mut st, "launchctl getenv HM_TEST_KEY");
+    assert_eq!(st.last_status, 1);
+
+    let _ = eval_to_string(&mut st, "launchctl disable system/com.example.demo");
+    let pd = eval_to_string(&mut st, "launchctl print-disabled system");
+    assert!(pd.contains("\"com.example.demo\" => disabled"), "{pd}");
+    let _ = eval_to_string(&mut st, "launchctl enable system/com.example.demo");
+    let pd2 = eval_to_string(&mut st, "launchctl print-disabled system");
+    assert!(pd2.contains("\"com.example.demo\" => enabled"), "{pd2}");
+
+    let lim = eval_to_string(&mut st, "launchctl limit maxfiles");
+    assert!(lim.contains("maxfiles") && lim.contains("256"), "{lim}");
+    let _ = eval_to_string(&mut st, "launchctl limit maxfiles 1024 4096");
+    let lim2 = eval_to_string(&mut st, "launchctl limit maxfiles");
+    assert!(lim2.contains("1024") && lim2.contains("4096"), "{lim2}");
+
+    let _ = eval_to_string(&mut st, "launchctl config system umask 022");
+    assert_eq!(eval_to_string(&mut st, "launchctl config system umask").trim(), "022");
+
+    let host = eval_to_string(&mut st, "launchctl hostinfo");
+    assert!(host.contains("va slots") && host.contains("global ports"), "{host}");
+
+    let cache = eval_to_string(&mut st, "launchctl print-cache");
+    assert!(cache.contains("registered services"), "{cache}");
+
+    let xsc = eval_to_string(&mut st, "launchctl dump-xsc");
+    assert!(xsc.contains("xpc string cache"), "{xsc}");
+
+    let dump = eval_to_string(&mut st, "launchctl dumpstate");
+    assert!(dump.contains("launchd state dump") && dump.contains("system = {"), "{dump}");
+
+    let dom_print = eval_to_string(&mut st, "launchctl print system");
+    assert!(dom_print.contains("system = {") && dom_print.contains("services = {"), "{dom_print}");
+
+    let _ = eval_to_string(&mut st, "launchctl submit -l com.example.job -- /usr/bin/true");
+    let job_print = eval_to_string(&mut st, "launchctl print system/com.example.job");
+    assert!(job_print.contains("com.example.job"), "{job_print}");
+    assert_eq!(eval_to_string(&mut st, "launchctl blame system/com.example.job").trim(), "submitted");
+    let _ = eval_to_string(&mut st, "launchctl remove com.example.job");
+    assert_eq!(st.last_status, 0);
+
+    let bs = eval_to_string(&mut st, "launchctl bsexec 1 echo via_bsexec");
+    assert_eq!(bs.trim(), "via_bsexec");
+    let au = eval_to_string(&mut st, "launchctl asuser 501 echo via_asuser");
+    assert_eq!(au.trim(), "via_asuser");
+}

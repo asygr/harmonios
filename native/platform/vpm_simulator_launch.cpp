@@ -1105,6 +1105,12 @@ void RunVirtualProcessThread(SpawnJob job)
         // is still mapped, then hand the 6.1 GiB VA slot + read-only/exec
         // cache segments directly to the exec'd target without 3.8 GiB unmap/remap.
         if (execReplaced && owner->cacheView.entry != nullptr) {
+            if (owner->session.timeSharedSlot >= 0) {
+                hm_timeshare_slot_detach(owner->session.timeSharedSlot,
+                    &owner->session, owner->session.timeSharedPager);
+                owner->session.timeSharedSlot = -1;
+                owner->session.timeSharedPager = nullptr;
+            }
             owner->cache = HmCacheImage{};
             reusedCacheView = std::move(owner->cacheView);
         }

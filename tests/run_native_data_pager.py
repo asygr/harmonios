@@ -48,7 +48,10 @@ def main():
             make_pack(path)
         subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-pthread",
                         "-Inative/platform", "-Inative/include", "tests/native_data_pager.cpp",
-                        "native/platform/data_pager.cpp", "-o", binary], cwd=root, check=True)
+                        "native/platform/data_pager.cpp",
+                        "native/platform/data_pager_reclaim.cpp",
+                        "native/platform/data_pager_stats.cpp",
+                        "-o", binary], cwd=root, check=True)
         subprocess.run([binary, *packs], cwd=temp, check=True)
 
 

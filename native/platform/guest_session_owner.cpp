@@ -1,4 +1,5 @@
 #include "guest_session_owner.h"
+#include "data_pager.h"
 #include "guest_files.h"
 #include "execution_probe.h"
 #include "../graphics/harmony_surface_state.h"
@@ -84,6 +85,14 @@ extern "C" uint64_t hm_pac_strip_instruction(uint64_t);
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && (defined(HM_HAS_BOOT_DYLD) || defined(HM_HAS_DYNAMIC_IOS_BOOT)) && defined(HM_HAS_AOT_TARGET)
 #include "ios_boot_loader.h"
 #endif
+HmGuestSessionOwner::~HmGuestSessionOwner() {
+    if (session.timeSharedSlot >= 0) {
+        hm_timeshare_slot_detach(session.timeSharedSlot, &session, session.timeSharedPager);
+        session.timeSharedSlot = -1;
+        session.timeSharedPager = nullptr;
+    }
+}
+
 std::string HmGuestSessionOwner::Pin(const void *anchor) {
     Dl_info info {};
     if(!anchor||!dladdr(anchor,&info)||!info.dli_fname)return "guest-library-origin";
@@ -239,8 +248,25 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
         objc.pools.push_back(pool);
     }
 #endif
+    if (cacheView.timeSharedSlot >= 0) {
+        session.timeSharedSlot = cacheView.timeSharedSlot;
+        hm_timeshare_slot_acquire(cacheView.timeSharedSlot, &session, nullptr);
+        if (session.timeSharedPager) {
+            hm_timeshare_slot_bind_pager(cacheView.timeSharedSlot, &session, nullptr);
+            session.timeSharedPager->WipeSlot();
+            session.timeSharedPager = nullptr;
+        }
+    }
+    const bool isTimeShared = cacheView.timeSharedSlot >= 0;
     cache=hm_prepare_cache_view(static_cast<uint8_t *>(cacheView.entry),bootstrap,&descriptor,&objc,
-        cacheView.lazyExecSegments.data(),cacheView.lazyExecSegments.size());
+        cacheView.lazyExecSegments.data(),cacheView.lazyExecSegments.size(), isTimeShared);
+    if (isTimeShared) {
+        cache.timeSharedWritables.reserve(cacheView.timeSharedWritableSegments.size());
+        for (const auto &ws : cacheView.timeSharedWritableSegments) {
+            cache.timeSharedWritables.push_back({ws.offset, ws.size, ws.fileOffset, ws.filesz, ws.prot, ws.fd});
+        }
+        hm_timeshare_slot_release(cacheView.timeSharedSlot);
+    }
     if(!cache.error.empty())return cache.error;
     auto &host=hm::probe::LegacySession();
     session.g_safeTop=host.g_safeTop.load();session.g_safeLeft=host.g_safeLeft.load();

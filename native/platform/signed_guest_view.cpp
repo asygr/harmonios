@@ -20,8 +20,12 @@
 #include <vector>
 
 #include "signed_guest_view.h"
+#include "data_pager.h"
 #include "ios_boot_loader.h"
 #include "hm_log.h"
+#include <pthread.h>
+#include <cstdio>
+#include <cstdlib>
 
 namespace {
 constexpr uintptr_t kDarwinPageZeroEnd = 0x100000000ULL;
@@ -136,13 +140,63 @@ void ReleaseSmallPoolRegion(void *addr, size_t len) noexcept {
     p.usedBytes = (p.usedBytes >= need) ? (p.usedBytes - need) : 0;
 }
 
+struct TimeSharedSlotState {
+    pthread_mutex_t slotGate = PTHREAD_MUTEX_INITIALIZER;
+    uintptr_t base = 0;
+    size_t stride = 0;
+    size_t refCount = 0;
+    bool baseMapped = false;
+    void *entry = nullptr;
+    void *originalEntry = nullptr;
+    void *originalBase = nullptr;
+    std::vector<HmSignedGuestView::Range> ranges;
+    std::vector<HmLazyExecSegment> lazyExecSegments;
+    std::vector<HmSignedGuestView::WritableSegment> writableSegments;
+    void *activeSession = nullptr;
+    HmDataPager *activePager = nullptr;
+};
+
 struct VaSlotArena {
     std::mutex mutex;
     bool initialized = false;
     size_t slotStride = 0;
+    size_t dedicatedSlotCount = 0;
+    bool timeShareAllBg = false;
     std::vector<uintptr_t> slotBases;
     std::vector<bool> used;
+    std::vector<std::unique_ptr<TimeSharedSlotState>> timeShared;
 };
+
+void LoadTimeShareConfig(size_t &outSlots, bool &outAllBg) noexcept {
+    // Default: 8 spillover time-shared slots (keeping ~47 dedicated zero-swap
+    // hot slots for SpringBoard/backboardd/core daemons/foreground Apps while
+    // lifting total concurrency from 56 to 180-300+ with zero pointer splitting).
+    // Set HM_TIMESHARE_SLOTS=0 (or slots=0 in hm_timeshare.cfg) to disable.
+    outSlots = 8;
+    outAllBg = false;
+    bool explicitSlots = false;
+    if (const char *envSlots = std::getenv("HM_TIMESHARE_SLOTS")) {
+        outSlots = static_cast<size_t>(std::max(0L, std::strtol(envSlots, nullptr, 10)));
+        explicitSlots = true;
+    }
+    if (const char *envAllBg = std::getenv("HM_TIMESHARE_ALL_BG")) {
+        outAllBg = (envAllBg[0] == '1');
+    }
+    if (!explicitSlots) {
+        if (FILE *fp = std::fopen("/data/storage/el2/base/files/hm_timeshare.cfg", "r")) {
+            char buf[256] {};
+            if (std::fgets(buf, sizeof(buf), fp)) {
+                if (const char *p = std::strstr(buf, "slots=")) {
+                    outSlots = static_cast<size_t>(std::max(0L, std::strtol(p + 6, nullptr, 10)));
+                }
+                if (const char *p = std::strstr(buf, "all_bg=")) {
+                    outAllBg = (p[7] == '1');
+                }
+            }
+            std::fclose(fp);
+        }
+    }
+}
 
 VaSlotArena &Arena() {
     static VaSlotArena arena;
@@ -158,9 +212,10 @@ enum class ArenaAcquireStatus {
 };
 
 ArenaAcquireStatus AcquireArenaSlot(size_t span, size_t alignment, bool foregroundPriority,
-                                    void *&outAddr, int &outSlot) noexcept {
+                                    void *&outAddr, int &outSlot, int &outTimeSharedSlot) noexcept {
     outAddr = nullptr;
     outSlot = -1;
+    outTimeSharedSlot = -1;
     if (span < kArenaMinSpan) return ArenaAcquireStatus::Unavailable;
     auto &a = Arena();
     std::lock_guard<std::mutex> lock(a.mutex);
@@ -216,24 +271,62 @@ ArenaAcquireStatus AcquireArenaSlot(size_t span, size_t alignment, bool foregrou
             a.slotBases.pop_back();
             a.used.pop_back();
         }
+        size_t reqTsSlots = 0;
+        bool reqAllBg = false;
+        LoadTimeShareConfig(reqTsSlots, reqAllBg);
+        const size_t maxTsSlots = a.slotBases.size() / 2;
+        const size_t tsSlots = std::min(reqTsSlots, maxTsSlots);
+        a.dedicatedSlotCount = a.slotBases.size() - tsSlots;
+        a.timeShareAllBg = reqAllBg;
+        for (size_t t = 0; t < tsSlots; ++t) {
+            auto st = std::make_unique<TimeSharedSlotState>();
+            st->base = a.slotBases[a.dedicatedSlotCount + t];
+            st->stride = stride;
+            a.timeShared.push_back(std::move(st));
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-            "CacheVaArena reserved slots=%{public}zu (fgReserve=%{public}zu) stride=%{public}zuMB total=%{public}zuGB",
-            a.slotBases.size(), kArenaForegroundReserve, stride >> 20,
-            (a.slotBases.size() * stride) >> 30);
+            "CacheVaArena reserved slots=%{public}zu (dedicated=%{public}zu timeShared=%{public}zu allBg=%{public}d fgReserve=%{public}zu) stride=%{public}zuMB total=%{public}zuGB",
+            a.slotBases.size(), a.dedicatedSlotCount, a.timeShared.size(), int(a.timeShareAllBg),
+            kArenaForegroundReserve, stride >> 20, (a.slotBases.size() * stride) >> 30);
     }
     if (a.slotBases.empty() || span > a.slotStride) {
         return ArenaAcquireStatus::Unavailable;
     }
+    auto pickTimeShared = [&]() -> bool {
+        if (a.timeShared.empty()) return false;
+        size_t bestIdx = SIZE_MAX;
+        size_t bestRefs = SIZE_MAX;
+        for (size_t t = 0; t < a.timeShared.size(); ++t) {
+            if ((a.timeShared[t]->base % alignment) != 0) continue;
+            if (a.timeShared[t]->refCount < bestRefs) {
+                bestRefs = a.timeShared[t]->refCount;
+                bestIdx = t;
+            }
+        }
+        if (bestIdx == SIZE_MAX) return false;
+        a.timeShared[bestIdx]->refCount += 1;
+        outTimeSharedSlot = static_cast<int>(bestIdx);
+        outSlot = -1;
+        outAddr = reinterpret_cast<void *>(a.timeShared[bestIdx]->base);
+        return true;
+    };
+    if (!foregroundPriority && a.timeShareAllBg && pickTimeShared()) {
+        return ArenaAcquireStatus::Ok;
+    }
     size_t freeCount = 0;
     int firstFree = -1;
-    for (size_t i = 0; i < a.slotBases.size(); ++i) {
+    for (size_t i = 0; i < a.dedicatedSlotCount; ++i) {
         if (!a.used[i] && (a.slotBases[i] % alignment) == 0) {
             if (firstFree < 0) firstFree = static_cast<int>(i);
             ++freeCount;
         }
     }
-    if (firstFree < 0) return ArenaAcquireStatus::Unavailable;
+    if (firstFree < 0) {
+        if (pickTimeShared()) return ArenaAcquireStatus::Ok;
+        return ArenaAcquireStatus::Unavailable;
+    }
     if (!foregroundPriority && freeCount <= kArenaForegroundReserve) {
+        if (pickTimeShared()) return ArenaAcquireStatus::Ok;
         return ArenaAcquireStatus::ReservedForForeground;
     }
     a.used[static_cast<size_t>(firstFree)] = true;
@@ -311,6 +404,16 @@ void HmSignedGuestView::Clear() noexcept {
     if (sharedTextGlobal) {
         hm_release_shared_text_data_slot(sharedTextDataSlot);
         sharedTextGlobal = false;
+    } else if (timeSharedSlot >= 0) {
+        // Time-shared slot __TEXT remains mapped while other processes share it;
+        // decrement the slot refCount now that this view no longer holds it.
+        auto &a = Arena();
+        std::lock_guard<std::mutex> lock(a.mutex);
+        if (static_cast<size_t>(timeSharedSlot) < a.timeShared.size() &&
+            a.timeShared[static_cast<size_t>(timeSharedSlot)]->refCount > 0) {
+            a.timeShared[static_cast<size_t>(timeSharedSlot)]->refCount -= 1;
+        }
+        timeSharedSlot = -1;
     } else if (arenaSlot >= 0) {
         ReleaseArenaSlot(arenaSlot);
         arenaSlot = -1;
@@ -321,10 +424,12 @@ void HmSignedGuestView::Clear() noexcept {
         munmap(base, size);
     }
     base = MAP_FAILED; size = 0; entry = originalEntry = originalBase = nullptr;
+    arenaSlot = -1;
+    timeSharedSlot = -1;
     smallPoolLen = 0;
     sharedTextGlobal = false;
     sharedTextDataSlot = {};
-    ranges.clear(); lazyExecSegments.clear();
+    ranges.clear(); lazyExecSegments.clear(); timeSharedWritableSegments.clear();
 }
 HmSignedGuestView::~HmSignedGuestView() { Clear(); }
 uint8_t *HmSignedGuestView::Alias(const void *original,size_t count,uint32_t flags) const noexcept {
@@ -400,11 +505,13 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
     struct Rollback { HmSignedGuestView &view;bool &complete;~Rollback(){if(!complete)view.Clear();} } rollback{alias,complete};
     alias.size = span;
     int slot = -1;
+    int tsSlot = -1;
     void *arenaAddr = nullptr;
-    const auto arenaSt = AcquireArenaSlot(span, alignment, limits.foregroundPriority, arenaAddr, slot);
+    const auto arenaSt = AcquireArenaSlot(span, alignment, limits.foregroundPriority, arenaAddr, slot, tsSlot);
     if (arenaSt == ArenaAcquireStatus::Ok && arenaAddr) {
         alias.base = arenaAddr;
         alias.arenaSlot = slot;
+        alias.timeSharedSlot = tsSlot;
     } else if (arenaSt == ArenaAcquireStatus::ReservedForForeground) {
         alias.base = MAP_FAILED;
         return error("reserve-alias-fg-reserved");
@@ -423,6 +530,28 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
         alias.base = reinterpret_cast<void *>(aligned);
         alias.arenaSlot = -1;
         alias.smallPoolLen = 0;
+    }
+    struct TsGateGuard {
+        pthread_mutex_t *m = nullptr;
+        void unlock() { if (m) { pthread_mutex_unlock(m); m = nullptr; } }
+        ~TsGateGuard() { unlock(); }
+    } tsGateGuard;
+    if (tsSlot >= 0) {
+        auto &a = Arena();
+        TimeSharedSlotState *ts = a.timeShared[static_cast<size_t>(tsSlot)].get();
+        pthread_mutex_lock(&ts->slotGate);
+        tsGateGuard.m = &ts->slotGate;
+        if (ts->baseMapped) {
+            alias.entry = ts->entry;
+            alias.originalEntry = ts->originalEntry;
+            alias.originalBase = ts->originalBase;
+            alias.ranges = ts->ranges;
+            alias.lazyExecSegments = ts->lazyExecSegments;
+            alias.timeSharedWritableSegments = ts->writableSegments;
+            tsGateGuard.unlock();
+            complete = true;
+            return {};
+        }
     }
     const int sharedFd = limits.lazyExec ? AcquireSharedReadOnlyFd(info.dli_fname) : -1;
     for (const auto &segment : segments) {
@@ -450,6 +579,20 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
             });
             continue;
         }
+        if (tsSlot >= 0 && (segment.p_flags & PF_W)) {
+            // Defer writable PT_LOAD segments to per-process HmDataPager backingFd_
+            // so sibling processes in the same time-shared VA slot stay 100% isolated.
+            const int roFd = AcquireSharedReadOnlyFd(info.dli_fname);
+            alias.timeSharedWritableSegments.push_back({
+                start - offset,
+                memoryEnd - start,
+                down(segment.p_offset),
+                segment.p_filesz ? (fileEnd - start) : 0,
+                static_cast<uint32_t>(protection),
+                roFd,
+            });
+            continue;
+        }
         if (segment.p_filesz && mmap(static_cast<char *>(alias.base) + start, fileEnd - start,
             protection, MAP_PRIVATE | MAP_FIXED, fd, down(segment.p_offset)) == MAP_FAILED)
             return error("map-signed-file-segment");
@@ -464,6 +607,18 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
     }
     alias.entry=static_cast<char *>(alias.base)+offset;
     alias.originalEntry=original;alias.originalBase=info.dli_fbase;
+    if (tsSlot >= 0) {
+        auto &a = Arena();
+        TimeSharedSlotState *ts = a.timeShared[static_cast<size_t>(tsSlot)].get();
+        ts->entry = alias.entry;
+        ts->originalEntry = alias.originalEntry;
+        ts->originalBase = alias.originalBase;
+        ts->ranges = alias.ranges;
+        ts->lazyExecSegments = alias.lazyExecSegments;
+        ts->writableSegments = alias.timeSharedWritableSegments;
+        ts->baseMapped = true;
+        tsGateGuard.unlock();
+    }
     complete=true;return {};
 #endif
 }
@@ -523,6 +678,7 @@ HmSignedGuestView::HmSignedGuestView(HmSignedGuestView &&other) noexcept
     : base(other.base),
       size(other.size),
       arenaSlot(other.arenaSlot),
+      timeSharedSlot(other.timeSharedSlot),
       smallPoolLen(other.smallPoolLen),
       sharedTextGlobal(other.sharedTextGlobal),
       sharedTextDataSlot(other.sharedTextDataSlot),
@@ -530,10 +686,12 @@ HmSignedGuestView::HmSignedGuestView(HmSignedGuestView &&other) noexcept
       originalEntry(other.originalEntry),
       ranges(std::move(other.ranges)),
       lazyExecSegments(std::move(other.lazyExecSegments)),
+      timeSharedWritableSegments(std::move(other.timeSharedWritableSegments)),
       originalBase(other.originalBase) {
     other.base = reinterpret_cast<void *>(-1);
     other.size = 0;
     other.arenaSlot = -1;
+    other.timeSharedSlot = -1;
     other.smallPoolLen = 0;
     other.sharedTextGlobal = false;
     other.sharedTextDataSlot = {};
@@ -548,6 +706,7 @@ HmSignedGuestView &HmSignedGuestView::operator=(HmSignedGuestView &&other) noexc
     base = other.base;
     size = other.size;
     arenaSlot = other.arenaSlot;
+    timeSharedSlot = other.timeSharedSlot;
     smallPoolLen = other.smallPoolLen;
     sharedTextGlobal = other.sharedTextGlobal;
     sharedTextDataSlot = other.sharedTextDataSlot;
@@ -555,10 +714,12 @@ HmSignedGuestView &HmSignedGuestView::operator=(HmSignedGuestView &&other) noexc
     originalEntry = other.originalEntry;
     ranges = std::move(other.ranges);
     lazyExecSegments = std::move(other.lazyExecSegments);
+    timeSharedWritableSegments = std::move(other.timeSharedWritableSegments);
     originalBase = other.originalBase;
     other.base = reinterpret_cast<void *>(-1);
     other.size = 0;
     other.arenaSlot = -1;
+    other.timeSharedSlot = -1;
     other.smallPoolLen = 0;
     other.sharedTextGlobal = false;
     other.sharedTextDataSlot = {};
@@ -755,6 +916,9 @@ std::string hm_reset_signed_guest_view_writable_segments(const void *anchor,
 #else
     if (!anchor || alias.base == MAP_FAILED || !alias.entry || !alias.size) {
         return "reuse-invalid-view";
+    }
+    if (alias.timeSharedSlot >= 0) {
+        return {};
     }
     auto original = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(anchor) + anchorAddend);
     if (alias.originalEntry != original) {
@@ -1029,6 +1193,114 @@ HmVaSlotCapacity hm_query_va_slot_capacity() noexcept {
         cap.sharedTextActive = s.everUsed;
     }
     constexpr size_t kSharedTextMaxSlots = 512;
-    cap.maxSlots = cap.sharedTextActive ? kSharedTextMaxSlots : cap.legacyArenaSlots;
+    const size_t tsCount = hm_timeshare_slot_count();
+    if (cap.sharedTextActive || tsCount > 0) {
+        cap.maxSlots = kSharedTextMaxSlots;
+    } else {
+        cap.maxSlots = cap.legacyArenaSlots;
+    }
     return cap;
+}
+
+namespace {
+thread_local int gHeldTsSlot = -1;
+thread_local uint32_t gHeldTsDepth = 0;
+} // namespace
+
+size_t hm_timeshare_slot_count() noexcept {
+    auto &a = Arena();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    return a.timeShared.size();
+}
+
+void hm_timeshare_slot_acquire(int slot, void *session, HmDataPager *pager) noexcept {
+    if (slot < 0) return;
+    if (gHeldTsSlot == slot) {
+        ++gHeldTsDepth;
+        return;
+    }
+    TimeSharedSlotState *ts = nullptr;
+    {
+        auto &a = Arena();
+        std::lock_guard<std::mutex> lock(a.mutex);
+        if (static_cast<size_t>(slot) < a.timeShared.size()) {
+            ts = a.timeShared[static_cast<size_t>(slot)].get();
+        }
+    }
+    if (!ts) return;
+    pthread_mutex_lock(&ts->slotGate);
+    gHeldTsSlot = slot;
+    gHeldTsDepth = 1;
+    if (ts->activeSession != session) {
+        if (pager != nullptr) {
+            (void)pager->SwapInFrom(ts->activePager);
+            ts->activeSession = session;
+            ts->activePager = pager;
+        } else {
+            if (ts->activePager != nullptr) {
+                ts->activePager->WipeSlot();
+            }
+            ts->activeSession = session;
+            ts->activePager = nullptr;
+        }
+    }
+}
+
+void hm_timeshare_slot_release(int slot) noexcept {
+    if (slot < 0 || gHeldTsSlot != slot || gHeldTsDepth == 0) return;
+    if (--gHeldTsDepth > 0) return;
+    gHeldTsSlot = -1;
+    TimeSharedSlotState *ts = nullptr;
+    {
+        auto &a = Arena();
+        std::lock_guard<std::mutex> lock(a.mutex);
+        if (static_cast<size_t>(slot) < a.timeShared.size()) {
+            ts = a.timeShared[static_cast<size_t>(slot)].get();
+        }
+    }
+    if (ts) {
+        pthread_mutex_unlock(&ts->slotGate);
+    }
+}
+
+void hm_timeshare_slot_bind_pager(int slot, void *session, HmDataPager *pager) noexcept {
+    if (slot < 0) return;
+    TimeSharedSlotState *ts = nullptr;
+    {
+        auto &a = Arena();
+        std::lock_guard<std::mutex> lock(a.mutex);
+        if (static_cast<size_t>(slot) < a.timeShared.size()) {
+            ts = a.timeShared[static_cast<size_t>(slot)].get();
+        }
+    }
+    if (!ts) return;
+    const bool alreadyHeld = (gHeldTsSlot == slot);
+    if (!alreadyHeld) pthread_mutex_lock(&ts->slotGate);
+    if (ts->activeSession == session) {
+        ts->activePager = pager;
+    }
+    if (!alreadyHeld) pthread_mutex_unlock(&ts->slotGate);
+}
+
+void hm_timeshare_slot_detach(int slot, void *session, HmDataPager *pager) noexcept {
+    if (slot < 0) return;
+    TimeSharedSlotState *ts = nullptr;
+    {
+        auto &a = Arena();
+        std::lock_guard<std::mutex> lock(a.mutex);
+        if (static_cast<size_t>(slot) < a.timeShared.size()) {
+            ts = a.timeShared[static_cast<size_t>(slot)].get();
+        }
+    }
+    if (!ts) return;
+    const bool alreadyHeld = (gHeldTsSlot == slot);
+    if (!alreadyHeld) pthread_mutex_lock(&ts->slotGate);
+    if (ts->activeSession == session || (pager && ts->activePager == pager)) {
+        if (ts->activePager) {
+            ts->activePager->WipeSlot();
+        }
+        ts->activeSession = nullptr;
+        ts->activePager = nullptr;
+    }
+    if (!alreadyHeld) pthread_mutex_unlock(&ts->slotGate);
 }
