@@ -1105,6 +1105,19 @@ bool ResolveSpawnTargetLocked(SimulatorState &sim, const std::string &rawGuestEx
             normalized.rfind("/var/containers/Bundle/Application/", 0) == 0) {
             const size_t appPos = normalized.find(".app/");
             if (appPos != std::string::npos) {
+                const std::string relInApp = normalized.substr(appPos + 5);
+                // Only map the main app executable to its guest target `.so`; embedded
+                // extensions/XPC services inside `.app/PlugIns/` or `.appex/`/`.xpc/` have
+                // separate Mach-O images and must not reuse the main app descriptor.
+                const bool isNestedExtension =
+                    relInApp.find(".appex/") != std::string::npos ||
+                    relInApp.find(".xpc/") != std::string::npos ||
+                    relInApp.rfind("PlugIns/", 0) == 0 ||
+                    relInApp.rfind("XPCServices/", 0) == 0 ||
+                    relInApp.rfind("Extensions/", 0) == 0;
+                if (isNestedExtension) {
+                    return false;
+                }
                 const std::string guestBundleDir = normalized.substr(0, appPos + 4);
                 std::string hostBundleDir;
                 if (hm_sim_resolve_host_path(sim.config.iosRoot.c_str(), guestBundleDir.c_str(), hostBundleDir)) {
