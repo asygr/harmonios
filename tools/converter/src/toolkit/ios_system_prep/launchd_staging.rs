@@ -908,7 +908,14 @@ pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<S
                     if !already_stamped {
                         job.remove("RunAtLoad");
                         job.remove("KeepAlive");
-                        job.remove("LaunchEvents");
+                        let keep_launch_events = !is_watch
+                            && matches!(
+                                label.as_str(),
+                                "com.apple.weatherd" | "com.apple.osanalytics.osanalyticshelper"
+                            );
+                        if !keep_launch_events {
+                            job.remove("LaunchEvents");
+                        }
                     }
                     false
                 }
