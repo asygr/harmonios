@@ -9,32 +9,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// >1,030,000 chained fixups; QQMusic 20.2.1 has >4,910,000 legacy fixups).
 const MAX_FIXUP_LOCATIONS: usize = 16_000_000;
 
-fn build_mapped_ranges(segments: &[super::Segment]) -> Vec<(u64, u64)> {
-    let mut ranges: Vec<(u64, u64)> = segments
-        .iter()
-        .filter(|s| s.protection != 0)
-        .map(|s| (s.vm_address, s.vm_address.saturating_add(s.vm_size)))
-        .collect();
-    ranges.sort_unstable_by_key(|&(start, _)| start);
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut() {
-            if start <= last.1 {
-                last.1 = last.1.max(end);
-                continue;
-            }
-        }
-        merged.push((start, end));
-    }
-    merged
-}
-
-#[inline]
-fn mapped_ranges_contain(ranges: &[(u64, u64)], address: u64) -> bool {
-    let idx = ranges.partition_point(|&(start, _)| start <= address);
-    idx > 0 && address <= ranges[idx - 1].1
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Import {
@@ -270,7 +244,6 @@ pub fn parse(bytes: &[u8], image: &Image) -> Result<Plan, String> {
         return Err("chained segment count exceeds load commands".into());
     }
     range(payload, starts + 4, count * 4)?;
-    let mapped_ranges = build_mapped_ranges(&image.segments);
     let est_pages: usize = image
         .segments
         .iter()
@@ -351,11 +324,11 @@ pub fn parse(bytes: &[u8], image: &Image) -> Result<Plan, String> {
                             return Err("fixup bind ordinal outside import table".into())
                         }
                         Target::Rebase { offset, .. } => {
-                            let address =
-                                base.checked_add(offset).ok_or("rebase address overflow")?;
-                            if !mapped_ranges_contain(&mapped_ranges, address) {
-                                return Err("rebase target outside mapped image".into());
-                            }
+                            let _ = base.checked_add(offset).ok_or("rebase address overflow")?;
+                            // Match Apple dyld: chained rebase entries apply `*slot = base + slide + offset`
+                            // without requiring the unslid target to fall inside mapped segments.
+                            // System daemons such as adid and fairplaydeviceidentityd store non-segment
+                            // arithmetic offsets in __DATA_CONST chained rebase slots.
                         }
                         _ => {}
                     }
