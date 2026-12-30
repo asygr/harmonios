@@ -933,3 +933,54 @@ fn evfilt_sock_fires_note_connected_once_on_connected_socket() {
         close(b);
     }
 }
+
+#[test]
+fn proc_watch_manager_and_workloop_retain_same_reaped_exit_independently() {
+    use crate::darwin::vpm_proc::{self, NOTE_EXIT, NOTE_EXITSTATUS};
+    let mut memory = Memory(vec![0u8; 0x600]);
+    let process = process(&mut memory);
+    let parent = Process::new(95_008, 1, 1);
+    let child = 95_009u32;
+    let workloop = 0x6000_0000_0000_8234;
+    vpm_proc::register_process(child, parent.pid, 0, 0, "/synthetic/child");
+
+    let mut note = manager_note(EV_ADD | EV_ENABLE, NOTE_EXIT | NOTE_EXITSTATUS);
+    note.filter = EVFILT_PROC;
+    note.ident = child as u64;
+    note.udata = 0x1234;
+    write_event(&mut memory, 0, note);
+    let mut trap = frame(BASE, 1, BASE + 0x100, 1,
+        u64::from(KEVENT_FLAG_WORKQ | KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS));
+    assert!(process.dispatch(&mut trap));
+    assert_eq!(trap.nzcv & crate::darwin::CARRY, 0);
+    note.udata = 0x5678;
+    write_event(&mut memory, 0, note);
+    let mut trap = frame(BASE, 1, 0, 0, 0x403);
+    trap.number = 375;
+    trap.arguments[0] = workloop;
+    assert!(process.dispatch(&mut trap));
+    assert_eq!(trap.nzcv & crate::darwin::CARRY, 0);
+
+    vpm_proc::mark_process_exited(child, 15);
+    let mut wait = TrapFrame::default();
+    wait.arguments[0] = child as u64;
+    assert!(vpm_proc::dispatch_wait4(&parent, &mut wait));
+    assert!(!vpm_proc::pid_exists(child));
+
+    let mut out = [0u8; KEVENT_QOS_SIZE];
+    assert!(unsafe { hm_process_pop_manager_event(&process, out.as_mut_ptr()) });
+    assert_eq!(read_u64(&out, 0), child as u64);
+    assert_eq!(read_u64(&out, 16), 0x1234);
+    assert_eq!(u32::from_le_bytes(out[24..28].try_into().unwrap()), NOTE_EXIT | NOTE_EXITSTATUS);
+    assert_eq!(read_u64(&out, 32), 15);
+    unsafe { hm_process_finish_manager(&process) };
+    assert!(!unsafe { hm_process_pop_manager_event(&process, out.as_mut_ptr()) });
+
+    assert!(unsafe { hm_process_pop_machport_event(&process, workloop, out.as_mut_ptr()) });
+    assert_eq!(read_u64(&out, 0), child as u64);
+    assert_eq!(read_u64(&out, 16), 0x5678);
+    assert_eq!(u32::from_le_bytes(out[24..28].try_into().unwrap()), NOTE_EXIT | NOTE_EXITSTATUS);
+    assert_eq!(read_u64(&out, 32), 15);
+    unsafe { hm_process_finish_workloop(&process, workloop) };
+    assert!(!unsafe { hm_process_pop_machport_event(&process, workloop, out.as_mut_ptr()) });
+}
