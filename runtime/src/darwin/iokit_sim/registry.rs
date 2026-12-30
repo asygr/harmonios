@@ -629,6 +629,7 @@ pub(super) fn post_process_registry(reg: &mut SimRegistry) {
             }
         }
     }
+    super::device_identity::apply_device_identity(reg);
     if let Some(dt_root) = reg.dt_root {
         if entry_from_path(reg, "IODeviceTree:/product").is_none() {
             let machine = crate::darwin::sysctl::current_machine();
