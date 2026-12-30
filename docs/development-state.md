@@ -1,3 +1,15 @@
+### 2026-12-30 解锁 `adid` / `fairplaydeviceidentityd` AOT 编译 + 重建 3,199 目标 `iossystm.hsp` + 安装器连接提速与 UI 重设计（`v1001731`）
+
+- **提交**：`6991274d`（`fix(converter): preserve weatherd LaunchEvents`）、`7271d46e`（`fix(macho): allow chained rebases outside segments`）。
+- **根因与修复**：
+  - [fixups.rs](file:///Users/oboard/Development/Harmonios/crates/harmonios-format/src/macho/fixups.rs#L356)：`adid`（898 处）与 `fairplaydeviceidentityd`（603 处）在 `__DATA_CONST` 链式 rebase 槽位存放非段内偏移，原 `mapped_ranges_contain` 校验报错 `rebase target outside mapped image` 导致二者被 `compile_daemons_parallel` 静默跳过。对齐 `dyld` / `parse_legacy_dyld_info` 语义移除该限制并清理未使用辅助函数（`harmonios-format` **22/22** 单测通过，零 warning）。
+  - [EnvGridCell.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/components/EnvGridCell.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets#L4638-L4730)、`string.json`：系统组件从臃肿六宫格重设计为 Inset Grouped 列表行，并将 `comp_rootfs_btn` 收短为「重建 RootFS」（已真机截图验证）。
+  - [device.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine/device.rs#L53-L200)：将 `param get` / `bm get -u` / `df -k` / `bm dump` 合并为单次 `hdc shell` 往返，首连立即置 `connected = true`，耗时探测后置异步刷新（`cargo check` 零错误零 warning）。
+- **真机验证（`MRT-AL10` / `v1001731` / `hmruntime c3572dc0713ba586` / `iossystm 3199 targets`）**：
+  - `ios-system-targets.json` 与 `simctl spawn booted` 证实 `akd`、`adid`（`pid=110`）、`fairplaydeviceidentityd`（`pid=111`）、`absd`（`pid=126/159/188`）、`appleaccountd`、`appleidsetupd` 全部成功编译并运行（保持 `fairplayd.H2/A2` 禁用）；`akd` 查询 `udid-version` 与 `IODeviceTree:/chosen/unique-chip-id` 均返回 `found=true`。
+  - `BOOT_READY = 15.9s`（`frames=94`）；`bag.xml`（`AppAnalytics` 23,247 B / `appstored` 76,006 B）均为 **`200 OK`**，`weather-analytics-events` 持续快速返回 `401`（零 `-1001`）。
+  - **待续**：`Weather.app` 仍未触发 `WDSJWTAuthenticatorServiceListener` / `AMSMescal` / `/v2/token` / `weather-data.apple.com`（界面显示 `--`）；后续需排查 `weatherd` 鉴权触发条件，同时发布时需仿照 `runtimeUpdateAvailable` 增加 `iossystm`（`LAUNCHD_PRUNE_VERSION`）升级提示横幅。
+
 ### 2026-12-30 `launchctl list` 标准化 + `kevent` `FIONREAD` 与立即唤醒修复（`v1001730`）
 
 - **提交**：`f77927a2`（`fix(pty,kevent): standardize launchctl list and FIONREAD`）。

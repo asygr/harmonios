@@ -265,7 +265,7 @@
     { "name": "comp_fonts_btn", "value": "Rebuild fonts" },
     { "name": "comp_rootfs_title", "value": "System Image (RootFS Directory Tree)" },
     { "name": "comp_rootfs_desc", "value": "Pick only directories to rebuild and skip the rest for faster updates" },
-    { "name": "comp_rootfs_btn", "value": "Select RootFS Directories to Rebuild…" },
+    { "name": "comp_rootfs_btn", "value": "Rebuild RootFS" },
 
     { "name": "ipsw_section_title", "value": "System Firmware (.ipsw)" },
     { "name": "ipsw_file_size_hint", "value": "%s · ~11.2 GB" },

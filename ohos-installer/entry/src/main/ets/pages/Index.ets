@@ -4635,93 +4635,61 @@ struct Index {
           trailing: this.activeVm().name
         })
 
-        Column({ space: 10 }) {
-          Row({ space: 10 }) {
-            EnvGridCell({
-              title: $r('app.string.comp_ioscache_title'),
-              detail: !this.isActiveVmInstalled()
-                ? '未安装'
-                : ((this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady)
-                  ? `ioscache · v${this.snapshot.device.versionCode}`
-                  : (this.snapshot.device.hasIoscache
-                    ? $r('app.string.comp_ioscache_pending')
-                    : $r('app.string.comp_ioscache_not_installed'))),
-              ok: this.isActiveVmInstalled() && this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady,
-              actionLabel: $r('app.string.comp_ioscache_btn'),
-              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              onUpdate: () => this.onPickIpswAndUpdateComponent('ioscache')
-            })
-            EnvGridCell({
-              title: $r('app.string.comp_iossystm_title'),
-              detail: !this.isActiveVmInstalled()
-                ? '未安装'
-                : (this.snapshot.device.hasIossystm ? $r('app.string.comp_iossystm_installed') : $r('app.string.comp_iossystm_not_installed')),
-              ok: this.isActiveVmInstalled() && this.snapshot.device.hasIossystm === true,
-              actionLabel: $r('app.string.comp_iossystm_btn'),
-              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              onUpdate: () => this.onPickIpswAndUpdateComponent('iossystm')
-            })
-          }
-          .width('100%')
-
-          Row({ space: 10 }) {
-            EnvGridCell({
-              title: $r('app.string.comp_sysapps_title'),
-              detail: !this.isActiveVmInstalled() ? '未安装' : 'sysapps · /Applications',
-              ok: this.isActiveVmInstalled() && this.snapshot.device.hasIossystm === true,
-              actionLabel: $r('app.string.comp_sysapps_btn'),
-              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              onUpdate: () => this.onPickIpswAndUpdateComponent('sysapps')
-            })
-            EnvGridCell({
-              title: $r('app.string.comp_fonts_title'),
-              detail: !this.isActiveVmInstalled() ? '未安装' : $r('app.string.comp_fonts_detail'),
-              ok: this.isActiveVmInstalled() && this.snapshot.ioscacheSoReady,
-              actionLabel: $r('app.string.comp_fonts_btn'),
-              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              onUpdate: () => this.onPickIpswAndUpdateComponent('fonts')
-            })
-          }
-          .width('100%')
-
-          Column({ space: 8 }) {
-            Row({ space: 8 }) {
-              SymbolGlyph((this.isActiveVmInstalled() && this.snapshot.device.hasIossystm) ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
-                .fontSize(15)
-                .fontColor([(this.isActiveVmInstalled() && this.snapshot.device.hasIossystm) ? $r('app.color.status_success') : $r('app.color.status_warning')])
-              Column({ space: 2 }) {
-                Text($r('app.string.comp_rootfs_title'))
-                  .fontSize(13.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.text_primary'))
-                Text($r('app.string.comp_rootfs_desc'))
-                  .fontSize(11.5)
-                  .fontColor($r('app.color.text_secondary'))
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-            }
-            .width('100%')
-
-            Button($r('app.string.comp_rootfs_btn'))
-              .width('100%')
-              .height(34)
-              .fontSize(12.5)
-              .fontWeight(FontWeight.Medium)
-              .borderRadius(10)
-              .backgroundColor($r('app.color.card_background'))
-              .fontColor($r('sys.color.ohos_id_color_emphasize'))
-              .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
-              .opacity((this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running) ? 1 : 0.45)
-              .onClick(() => this.onOpenRootfsTreePicker())
-          }
-          .width('100%')
-          .padding(12)
-          .backgroundColor($r('app.color.inset_background'))
-          .borderRadius(14)
+        Column() {
+          EnvGridCell({
+            title: $r('app.string.comp_ioscache_title'),
+            detail: !this.isActiveVmInstalled()
+              ? '未安装'
+              : ((this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady)
+                ? `ioscache · v${this.snapshot.device.versionCode}`
+                : (this.snapshot.device.hasIoscache
+                  ? $r('app.string.comp_ioscache_pending')
+                  : $r('app.string.comp_ioscache_not_installed'))),
+            ok: this.isActiveVmInstalled() && this.snapshot.device.hasIoscache && this.snapshot.ioscacheSoReady,
+            actionLabel: $r('app.string.comp_ioscache_btn'),
+            canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            onUpdate: () => this.onPickIpswAndUpdateComponent('ioscache')
+          })
+          Divider().strokeWidth(0.5).color($r('app.color.border_subtle')).margin({ left: 60, right: 14 })
+          EnvGridCell({
+            title: $r('app.string.comp_iossystm_title'),
+            detail: !this.isActiveVmInstalled()
+              ? '未安装'
+              : (this.snapshot.device.hasIossystm ? $r('app.string.comp_iossystm_installed') : $r('app.string.comp_iossystm_not_installed')),
+            ok: this.isActiveVmInstalled() && this.snapshot.device.hasIossystm === true,
+            actionLabel: $r('app.string.comp_iossystm_btn'),
+            canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            onUpdate: () => this.onPickIpswAndUpdateComponent('iossystm')
+          })
+          Divider().strokeWidth(0.5).color($r('app.color.border_subtle')).margin({ left: 60, right: 14 })
+          EnvGridCell({
+            title: $r('app.string.comp_sysapps_title'),
+            detail: !this.isActiveVmInstalled() ? '未安装' : 'sysapps · /Applications',
+            ok: this.isActiveVmInstalled() && this.snapshot.device.hasIossystm === true,
+            actionLabel: $r('app.string.comp_sysapps_btn'),
+            canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            onUpdate: () => this.onPickIpswAndUpdateComponent('sysapps')
+          })
+          Divider().strokeWidth(0.5).color($r('app.color.border_subtle')).margin({ left: 60, right: 14 })
+          EnvGridCell({
+            title: $r('app.string.comp_fonts_title'),
+            detail: !this.isActiveVmInstalled() ? '未安装' : $r('app.string.comp_fonts_detail'),
+            ok: this.isActiveVmInstalled() && this.snapshot.ioscacheSoReady,
+            actionLabel: $r('app.string.comp_fonts_btn'),
+            canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            onUpdate: () => this.onPickIpswAndUpdateComponent('fonts')
+          })
+          Divider().strokeWidth(0.5).color($r('app.color.border_subtle')).margin({ left: 60, right: 14 })
+          EnvGridCell({
+            title: $r('app.string.comp_rootfs_title'),
+            detail: $r('app.string.comp_rootfs_desc'),
+            ok: this.isActiveVmInstalled() && this.snapshot.device.hasIossystm === true,
+            actionLabel: $r('app.string.comp_rootfs_btn'),
+            canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            onUpdate: () => this.onOpenRootfsTreePicker()
+          })
         }
         .width('100%')
-        .padding(14)
         .backgroundColor($r('app.color.card_background'))
         .borderRadius(18)
         .border({ width: 0.5, color: $r('app.color.border_subtle') })
@@ -4741,29 +4709,26 @@ struct Index {
             : $r('app.string.vm_global_runtime_hint')
         })
 
-        Column({ space: 10 }) {
-          Row({ space: 10 }) {
-            EnvGridCell({
-              title: $r('app.string.comp_app_title'),
-              detail: this.snapshot.device.hasLauncher ? `app · v${this.snapshot.device.versionCode}` : $r('app.string.comp_app_not_installed'),
-              ok: this.snapshot.device.hasLauncher,
-              actionLabel: $r('app.string.comp_app_btn'),
-              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              onUpdate: () => this.onUpdateSingleComponent('app')
-            })
-            EnvGridCell({
-              title: $r('app.string.comp_runtime_title'),
-              detail: this.snapshot.device.hasRuntime ? `hmruntime · v${this.snapshot.device.versionCode}` : $r('app.string.comp_runtime_not_installed'),
-              ok: this.snapshot.device.hasRuntime,
-              actionLabel: $r('app.string.comp_runtime_btn'),
-              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              onUpdate: () => this.onUpdateSingleComponent('runtime')
-            })
-          }
-          .width('100%')
+        Column() {
+          EnvGridCell({
+            title: $r('app.string.comp_app_title'),
+            detail: this.snapshot.device.hasLauncher ? `app · v${this.snapshot.device.versionCode}` : $r('app.string.comp_app_not_installed'),
+            ok: this.snapshot.device.hasLauncher,
+            actionLabel: $r('app.string.comp_app_btn'),
+            canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            onUpdate: () => this.onUpdateSingleComponent('app')
+          })
+          Divider().strokeWidth(0.5).color($r('app.color.border_subtle')).margin({ left: 60, right: 14 })
+          EnvGridCell({
+            title: $r('app.string.comp_runtime_title'),
+            detail: this.snapshot.device.hasRuntime ? `hmruntime · v${this.snapshot.device.versionCode}` : $r('app.string.comp_runtime_not_installed'),
+            ok: this.snapshot.device.hasRuntime,
+            actionLabel: $r('app.string.comp_runtime_btn'),
+            canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+            onUpdate: () => this.onUpdateSingleComponent('runtime')
+          })
         }
         .width('100%')
-        .padding(14)
         .backgroundColor($r('app.color.card_background'))
         .borderRadius(18)
         .border({ width: 0.5, color: $r('app.color.border_subtle') })

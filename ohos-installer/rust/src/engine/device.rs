@@ -50,13 +50,58 @@ impl OhosInstallerEngine {
         }
         self.save_persisted();
 
-        self.refresh_device(addr)
+        self.refresh_device_fast_connect(addr)
     }
 
-    pub fn refresh_device(&self, addr: &str) -> Result<DeviceStatus, String> {
-        let model_raw = self
-            .run_hdc(Some(addr), &["shell", "param", "get", "const.product.model"])
-            .unwrap_or_default();
+    /// Run `param get`, `bm get -u`, `df -k /data`, and `bm dump` in a single
+    /// `hdc shell` round-trip so connecting to local wireless debugging flips
+    /// `connected = true` immediately instead of blocking on 8–10 serial calls.
+    fn probe_device_core(
+        &self,
+        addr: &str,
+        bundle: &str,
+        expected_cache_mod: &str,
+        expected_systm_mod: &str,
+    ) -> Result<(String, String, u64, u32, bool, bool, bool, bool), String> {
+        let script = format!(
+            "echo '===HM_MODEL==='; param get const.product.model; \
+             echo '===HM_UDID==='; bm get -u; \
+             echo '===HM_DF==='; df -k /data; \
+             echo '===HM_DUMP==='; bm dump -n '{bundle}'"
+        );
+        let out = self.run_hdc(Some(addr), &["shell", &script]).unwrap_or_default();
+        let mut section = "";
+        let mut model_raw = String::new();
+        let mut udid_raw = String::new();
+        let mut df_raw = String::new();
+        let mut dump_raw = String::new();
+        for line in out.lines() {
+            match line.trim() {
+                "===HM_MODEL===" => section = "model",
+                "===HM_UDID===" => section = "udid",
+                "===HM_DF===" => section = "df",
+                "===HM_DUMP===" => section = "dump",
+                _ => match section {
+                    "model" => {
+                        model_raw.push_str(line);
+                        model_raw.push('\n');
+                    }
+                    "udid" => {
+                        udid_raw.push_str(line);
+                        udid_raw.push('\n');
+                    }
+                    "df" => {
+                        df_raw.push_str(line);
+                        df_raw.push('\n');
+                    }
+                    "dump" => {
+                        dump_raw.push_str(line);
+                        dump_raw.push('\n');
+                    }
+                    _ => {}
+                },
+            }
+        }
         let model_lower = model_raw.to_ascii_lowercase();
         let model = if model_raw.contains("[E0")
             || model_raw.contains("[Fail]")
@@ -72,9 +117,6 @@ impl OhosInstallerEngine {
                 .unwrap_or("")
                 .to_string()
         };
-        let udid_raw = self
-            .run_hdc(Some(addr), &["shell", "bm", "get", "-u"])
-            .unwrap_or_default();
         let udid = udid_raw
             .lines()
             .map(str::trim)
@@ -93,25 +135,97 @@ impl OhosInstallerEngine {
             return Err(msg);
         }
 
-        let free_bytes = self
-            .run_hdc(Some(addr), &["shell", "df -k /data"])
-            .ok()
-            .and_then(|out| parse_df_k_avail(&out))
-            .unwrap_or(0);
-
-        let bundle = self.target_bundle();
-        let active_root = self.active_vm_root_rel();
-        let (expected_cache_mod, expected_systm_mod) = vm_slot_hsp_modules(&active_root);
-        let dump = self
-            .run_hdc(Some(addr), &["shell", "bm", "dump", "-n", &bundle])
-            .unwrap_or_default();
-        let (
+        let free_bytes = parse_df_k_avail(&df_raw).unwrap_or(0);
+        let (version_code, has_launcher, has_runtime, has_ioscache, has_iossystm) =
+            parse_bm_dump(&dump_raw, expected_cache_mod, expected_systm_mod);
+        Ok((
+            model,
+            udid,
+            free_bytes,
             version_code,
             has_launcher,
             has_runtime,
             has_ioscache,
             has_iossystm,
-        ) = parse_bm_dump(&dump, &expected_cache_mod, &expected_systm_mod);
+        ))
+    }
+
+    fn refresh_device_fast_connect(&self, addr: &str) -> Result<DeviceStatus, String> {
+        let bundle = self.target_bundle();
+        let active_root = self.active_vm_root_rel();
+        let (expected_cache_mod, expected_systm_mod) = vm_slot_hsp_modules(&active_root);
+        let (model, udid, free_bytes, version_code, has_launcher, has_runtime, has_ioscache, has_iossystm) =
+            self.probe_device_core(addr, &bundle, &expected_cache_mod, &expected_systm_mod)?;
+
+        let status = {
+            let prev = self.device.lock().ok();
+            DeviceStatus {
+                connected: true,
+                addr: addr.to_string(),
+                model,
+                udid,
+                free_bytes,
+                version_code,
+                has_launcher,
+                has_runtime,
+                has_ioscache,
+                has_iossystm,
+                jb_bootstrap_installed: prev.as_ref().map(|d| d.jb_bootstrap_installed).unwrap_or(false),
+                installed_os_version: prev.as_ref().map(|d| d.installed_os_version.clone()).unwrap_or_default(),
+                installed_os_build: prev.as_ref().map(|d| d.installed_os_build.clone()).unwrap_or_default(),
+                installed_apps: prev.as_ref().map(|d| d.installed_apps.clone()).unwrap_or_default(),
+                last_error: String::new(),
+            }
+        };
+        if let Ok(mut d) = self.device.lock() {
+            *d = status.clone();
+        }
+        if has_launcher {
+            let addr_owned = addr.to_string();
+            let _ = std::thread::Builder::new()
+                .name("hm-dev-refresh".into())
+                .spawn(move || {
+                    if let Ok(engine) = OhosInstallerEngine::get() {
+                        let _ = engine.refresh_device_details(&addr_owned, &bundle);
+                    }
+                });
+        }
+        Ok(status)
+    }
+
+    fn refresh_device_details(&self, addr: &str, bundle: &str) {
+        let installed_apps = self.discover_ios_root_apps(addr, bundle);
+        let jb_bootstrap_installed = self.probe_device_jb_installed(addr, bundle);
+        let (installed_os_version, installed_os_build) =
+            self.probe_installed_ios_version(addr, bundle);
+        if let Some(rt) = self.probe_reduce_transparency(addr, bundle) {
+            let mut changed = false;
+            if let Ok(mut p) = self.persisted.lock() {
+                if p.reduce_transparency != rt {
+                    p.reduce_transparency = rt;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.save_persisted();
+            }
+        }
+        if let Ok(mut d) = self.device.lock() {
+            if d.connected && d.addr == addr {
+                d.installed_apps = installed_apps;
+                d.jb_bootstrap_installed = jb_bootstrap_installed;
+                d.installed_os_version = installed_os_version;
+                d.installed_os_build = installed_os_build;
+            }
+        }
+    }
+
+    pub fn refresh_device(&self, addr: &str) -> Result<DeviceStatus, String> {
+        let bundle = self.target_bundle();
+        let active_root = self.active_vm_root_rel();
+        let (expected_cache_mod, expected_systm_mod) = vm_slot_hsp_modules(&active_root);
+        let (model, udid, free_bytes, version_code, has_launcher, has_runtime, has_ioscache, has_iossystm) =
+            self.probe_device_core(addr, &bundle, &expected_cache_mod, &expected_systm_mod)?;
         let installed_apps = if has_launcher {
             self.discover_ios_root_apps(addr, &bundle)
         } else {

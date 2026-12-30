@@ -265,7 +265,7 @@
     { "name": "comp_fonts_btn", "value": "重建字体资源" },
     { "name": "comp_rootfs_title", "value": "系统镜像（RootFS 按目录树重建）" },
     { "name": "comp_rootfs_desc", "value": "勾选需要重建的目录，跳过其余目录大幅提速" },
-    { "name": "comp_rootfs_btn", "value": "选择目录树重建 RootFS…" },
+    { "name": "comp_rootfs_btn", "value": "重建 RootFS" },
 
     { "name": "ipsw_section_title", "value": "系统固件 (.ipsw)" },
     { "name": "ipsw_file_size_hint", "value": "%s · 约 11.2 GB" },

@@ -8,47 +8,47 @@ export struct EnvGridCell {
   onUpdate: () => void = () => {};
 
   build() {
-    Column({ space: 6 }) {
-      Row({ space: 6 }) {
-        SymbolGlyph(this.ok ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
-          .fontSize(16)
+    Row({ space: 12 }) {
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph(this.ok ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle_fill'))
+          .fontSize(17)
           .fontColor([this.ok ? $r('app.color.status_success') : $r('app.color.status_warning')])
+      }
+      .width(34)
+      .height(34)
+      .borderRadius(10)
+      .backgroundColor(this.ok ? '#1A34C759' : '#1AFF9500')
+
+      Column({ space: 2 }) {
         Text(this.title)
-          .fontSize(14)
+          .fontSize(14.5)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
+        Text(this.detail)
+          .fontSize(11.5)
+          .fontColor($r('app.color.text_secondary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Text(this.detail)
-        .fontSize(11.5)
-        .fontColor($r('app.color.text_secondary'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
 
       Button(this.actionLabel)
-        .width('100%')
-        .height(30)
+        .height(28)
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.canUpdate ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary'))
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(9)
-        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        .backgroundColor($r('app.color.inset_background'))
+        .borderRadius(14)
+        .padding({ left: 12, right: 12 })
         .enabled(this.canUpdate)
         .opacity(this.canUpdate ? 1 : 0.45)
-        .margin({ top: 2 })
         .onClick(() => this.onUpdate())
     }
-    .alignItems(HorizontalAlign.Start)
-    .layoutWeight(1)
-    .padding({ left: 12, right: 12, top: 11, bottom: 11 })
-    .backgroundColor($r('app.color.inset_background'))
-    .borderRadius(14)
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 11, bottom: 11 })
+    .alignItems(VerticalAlign.Center)
   }
 }
