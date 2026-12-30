@@ -310,23 +310,51 @@ fn write_dyld_data_tail(
 }
 
 #[cfg(target_os = "macos")]
-fn try_load_prepatched(
-    primary_path: &Path,
-    info: &CacheInfo,
-    base: u64,
-    tsd_key: Option<u32>,
-) -> Option<LoadedSharedCache> {
+fn reserve_hinted(hint: u64, span: u64) -> Result<u64, String> {
+    if hint != 0 {
+        let addr = unsafe {
+            libc::mmap(
+                hint as *mut c_void,
+                span as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if addr != libc::MAP_FAILED {
+            return Ok(addr as u64);
+        }
+    }
+    reserve(span)
+}
+
+#[cfg(target_os = "macos")]
+fn read_prepatched_manifest(info: &CacheInfo) -> Option<(std::path::PathBuf, PrepatchedManifest)> {
     let uuid = info.primary_uuid()?;
     let dir = prepatched_cache_dir(uuid)?;
     let manifest_bytes = std::fs::read(dir.join("manifest.json")).ok()?;
     let manifest: PrepatchedManifest = serde_json::from_slice(&manifest_bytes).ok()?;
     if manifest.version != 1
         || manifest.uuid != uuid
-        || manifest.base != base
         || manifest.preferred_base != info.preferred_base
         || manifest.region_size != info.region_size
-        || manifest.tsd_key != tsd_key
     {
+        return None;
+    }
+    Some((dir, manifest))
+}
+
+#[cfg(target_os = "macos")]
+fn try_load_prepatched(
+    primary_path: &Path,
+    info: &CacheInfo,
+    dir: &Path,
+    manifest: &PrepatchedManifest,
+    base: u64,
+    tsd_key: Option<u32>,
+) -> Option<LoadedSharedCache> {
+    if manifest.base != base || manifest.tsd_key != tsd_key {
         return None;
     }
     let image_file = File::open(dir.join("image.bin")).ok()?;
@@ -548,15 +576,24 @@ impl LoadedSharedCache {
 
         #[cfg(target_os = "macos")]
         {
-            if let Ok(fast_base) = reserve(info.region_size) {
-                let mut fast_rb = CacheRollback {
-                    base: fast_base,
-                    size: info.region_size,
-                    armed: true,
-                };
-                if let Some(loaded) = try_load_prepatched(primary_path, info, fast_base, tsd_key) {
-                    fast_rb.armed = false;
-                    return Ok(loaded);
+            if let Some((dir, manifest)) = read_prepatched_manifest(info) {
+                if let Ok(fast_base) = reserve_hinted(manifest.base, info.region_size) {
+                    let mut fast_rb = CacheRollback {
+                        base: fast_base,
+                        size: info.region_size,
+                        armed: true,
+                    };
+                    if let Some(loaded) = try_load_prepatched(
+                        primary_path,
+                        info,
+                        &dir,
+                        &manifest,
+                        fast_base,
+                        tsd_key,
+                    ) {
+                        fast_rb.armed = false;
+                        return Ok(loaded);
+                    }
                 }
             }
         }
