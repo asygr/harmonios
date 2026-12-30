@@ -12,7 +12,7 @@ use crate::cache::{self, CacheFile, CacheSet};
 use crate::host::bridge_instruction;
 use crate::host::memory::{flush_instruction_cache, map_fixed, protect, reserve, PAGE_SIZE};
 use crate::macho::pacstrip;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -204,6 +204,330 @@ pub struct LoadedSharedCache {
 pub const GUEST_CACHE_PATH: &[u8] =
     b"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e\0";
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PrepatchedEntry {
+    rel_offset: u64,
+    size: u64,
+    file_offset: u64,
+    src_path: Option<String>,
+    executable: bool,
+    final_writable: bool,
+    region_writable: bool,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PrepatchedManifest {
+    version: u32,
+    uuid: String,
+    base: u64,
+    preferred_base: u64,
+    region_size: u64,
+    tsd_key: Option<u32>,
+    subcache_count: usize,
+    mapping_count: usize,
+    bridged_instructions: u64,
+    pac_stripped: u64,
+    rebased_pointers: u64,
+    entries: Vec<PrepatchedEntry>,
+}
+
+#[cfg(target_os = "macos")]
+fn prepatched_cache_dir(uuid: &str) -> Option<std::path::PathBuf> {
+    if std::env::var_os("HM_DISABLE_PREPATCHED_CACHE").is_some() || uuid.is_empty() {
+        return None;
+    }
+    let root = std::env::var_os("HM_PREPATCHED_CACHE_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(".harmonios/emulator/prepatched"))
+        })?;
+    Some(root.join(uuid))
+}
+
+#[cfg(target_os = "macos")]
+fn write_dyld_data_tail(
+    primary_path: &Path,
+    base: u64,
+    region_size: u64,
+    regions: &[(u64, u64, bool)],
+) -> (u64, u64) {
+    let mut cache_file_device = 1u64;
+    let mut cache_file_inode = 1u64;
+    if let Ok(meta) = std::fs::metadata(primary_path) {
+        use std::os::unix::fs::MetadataExt;
+        cache_file_device = (meta.dev() as u32) as u64;
+        cache_file_inode = meta.ino();
+        if cache_file_device == 0 {
+            cache_file_device = 1;
+        }
+        if cache_file_inode == 0 {
+            cache_file_inode = 1;
+        }
+    }
+    if let Some(last_end) = regions.iter().map(|r| r.1).max() {
+        if last_end < base + region_size {
+            if let Ok(tail_ptr) = map_fixed(last_end, (base + region_size) - last_end, true) {
+                let page = tail_ptr as *mut u8;
+                let magic = b"dyld_data    v4";
+                let path_offset = 112u32;
+                let path_size = GUEST_CACHE_PATH.len() as u32;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(magic.as_ptr(), page, magic.len());
+                    std::ptr::copy_nonoverlapping(
+                        cache_file_device.to_le_bytes().as_ptr(),
+                        page.add(16),
+                        8,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        cache_file_inode.to_le_bytes().as_ptr(),
+                        page.add(24),
+                        8,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        path_offset.to_le_bytes().as_ptr(),
+                        page.add(36),
+                        4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        path_size.to_le_bytes().as_ptr(),
+                        page.add(92),
+                        4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        GUEST_CACHE_PATH.as_ptr(),
+                        page.add(path_offset as usize),
+                        GUEST_CACHE_PATH.len(),
+                    );
+                    let _ = protect(tail_ptr, (base + region_size) - last_end, false, false);
+                }
+            }
+        }
+    }
+    (cache_file_device, cache_file_inode)
+}
+
+#[cfg(target_os = "macos")]
+fn try_load_prepatched(
+    primary_path: &Path,
+    info: &CacheInfo,
+    base: u64,
+    tsd_key: Option<u32>,
+) -> Option<LoadedSharedCache> {
+    let uuid = info.primary_uuid()?;
+    let dir = prepatched_cache_dir(uuid)?;
+    let manifest_bytes = std::fs::read(dir.join("manifest.json")).ok()?;
+    let manifest: PrepatchedManifest = serde_json::from_slice(&manifest_bytes).ok()?;
+    if manifest.version != 1
+        || manifest.uuid != uuid
+        || manifest.base != base
+        || manifest.preferred_base != info.preferred_base
+        || manifest.region_size != info.region_size
+        || manifest.tsd_key != tsd_key
+    {
+        return None;
+    }
+    let image_file = File::open(dir.join("image.bin")).ok()?;
+    let image_len = image_file.metadata().ok()?.len();
+    let mut src_files: std::collections::HashMap<String, (File, u64)> =
+        std::collections::HashMap::new();
+    let mut regions = Vec::with_capacity(manifest.entries.len());
+
+    let t0 = std::time::Instant::now();
+    for entry in &manifest.entries {
+        if entry.size == 0 || entry.rel_offset + entry.size > info.region_size {
+            return None;
+        }
+        let dest = base + entry.rel_offset;
+        if (dest & (PAGE_SIZE - 1)) != 0 || (entry.file_offset & (PAGE_SIZE - 1)) != 0 {
+            return None;
+        }
+        // macOS arm64 refuses mmap(PROT_READ | PROT_EXEC) directly on unsigned
+        // files; map PROT_READ (or RW) first and then mprotect to PROT_READ|PROT_EXEC.
+        let init_prot = if entry.final_writable {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
+        let (fd, flen) = match &entry.src_path {
+            None => (image_file.as_raw_fd(), image_len),
+            Some(path) => {
+                if !src_files.contains_key(path) {
+                    let f = File::open(path).ok()?;
+                    let len = f.metadata().ok()?.len();
+                    src_files.insert(path.clone(), (f, len));
+                }
+                let (f, len) = src_files.get(path)?;
+                (f.as_raw_fd(), *len)
+            }
+        };
+        if entry.file_offset.checked_add(entry.size)? > flen {
+            return None;
+        }
+        let mapped = unsafe {
+            libc::mmap(
+                dest as *mut c_void,
+                entry.size as usize,
+                init_prot,
+                libc::MAP_PRIVATE | libc::MAP_FIXED,
+                fd,
+                entry.file_offset as libc::off_t,
+            )
+        };
+        if mapped == libc::MAP_FAILED || mapped as u64 != dest {
+            return None;
+        }
+        if entry.executable {
+            if unsafe { protect(dest as *mut c_void, entry.size, true, false) }.is_err() {
+                return None;
+            }
+        }
+        regions.push((dest, dest + entry.size, entry.region_writable));
+    }
+
+    let (cache_file_device, cache_file_inode) =
+        write_dyld_data_tail(primary_path, base, info.region_size, &regions);
+    let dyld_header = base + (info.dyld_header_address - info.preferred_base);
+    let dyld_entry = base + (info.dyld_entry_address - info.preferred_base);
+    eprintln!(
+        "[cache] prepatched fast-load hit in {}ms ({} entries, base={:#x})",
+        t0.elapsed().as_millis(),
+        manifest.entries.len(),
+        base
+    );
+
+    Some(LoadedSharedCache {
+        base,
+        preferred_base: info.preferred_base,
+        region_size: info.region_size,
+        dyld_header,
+        dyld_entry,
+        cache_file_device,
+        cache_file_inode,
+        subcache_count: manifest.subcache_count,
+        mapping_count: manifest.mapping_count,
+        bridged_instructions: manifest.bridged_instructions,
+        pac_stripped: manifest.pac_stripped,
+        rebased_pointers: manifest.rebased_pointers,
+        regions,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn save_prepatched(
+    info: &CacheInfo,
+    cache: &LoadedSharedCache,
+    tsd_key: Option<u32>,
+    segments: &[MappedSegment],
+) {
+    use std::io::Write;
+    let Some(uuid) = info.primary_uuid() else {
+        return;
+    };
+    let Some(dir) = prepatched_cache_dir(uuid) else {
+        return;
+    };
+    if dir.join("manifest.json").exists() && dir.join("image.bin").exists() {
+        return;
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let pid = std::process::id();
+    let img_tmp = dir.join(format!("image.bin.{pid}.tmp"));
+    let man_tmp = dir.join(format!("manifest.json.{pid}.tmp"));
+    let Ok(mut img_file) = File::create(&img_tmp) else {
+        return;
+    };
+
+    let mut entries = Vec::with_capacity(segments.len());
+    let mut cur_off = 0u64;
+    let zeros = [0u8; 16384];
+
+    for seg in segments {
+        if seg.size == 0 || (seg.dest & (PAGE_SIZE - 1)) != 0 {
+            let _ = std::fs::remove_file(&img_tmp);
+            return;
+        }
+        if let Some((ref src_path, src_off)) = seg.unmodified_src {
+            entries.push(PrepatchedEntry {
+                rel_offset: seg.dest - cache.base,
+                size: seg.size,
+                file_offset: src_off,
+                src_path: Some(src_path.clone()),
+                executable: seg.executable,
+                final_writable: seg.final_writable,
+                region_writable: seg.region_writable,
+            });
+            continue;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(seg.dest as *const u8, seg.size as usize) };
+        if img_file.write_all(slice).is_err() {
+            let _ = std::fs::remove_file(&img_tmp);
+            return;
+        }
+        let file_offset = cur_off;
+        cur_off += seg.size;
+        let rem = (cur_off & (PAGE_SIZE - 1)) as usize;
+        if rem != 0 {
+            let pad = (PAGE_SIZE as usize) - rem;
+            if img_file.write_all(&zeros[..pad]).is_err() {
+                let _ = std::fs::remove_file(&img_tmp);
+                return;
+            }
+            cur_off += pad as u64;
+        }
+        entries.push(PrepatchedEntry {
+            rel_offset: seg.dest - cache.base,
+            size: seg.size,
+            file_offset,
+            src_path: None,
+            executable: seg.executable,
+            final_writable: seg.final_writable,
+            region_writable: seg.region_writable,
+        });
+    }
+    if img_file.flush().is_err() {
+        let _ = std::fs::remove_file(&img_tmp);
+        return;
+    }
+    drop(img_file);
+
+    let manifest = PrepatchedManifest {
+        version: 1,
+        uuid: uuid.to_string(),
+        base: cache.base,
+        preferred_base: cache.preferred_base,
+        region_size: cache.region_size,
+        tsd_key,
+        subcache_count: cache.subcache_count,
+        mapping_count: cache.mapping_count,
+        bridged_instructions: cache.bridged_instructions,
+        pac_stripped: cache.pac_stripped,
+        rebased_pointers: cache.rebased_pointers,
+        entries,
+    };
+    let Ok(json) = serde_json::to_vec(&manifest) else {
+        let _ = std::fs::remove_file(&img_tmp);
+        return;
+    };
+    if std::fs::write(&man_tmp, json).is_err() {
+        let _ = std::fs::remove_file(&img_tmp);
+        let _ = std::fs::remove_file(&man_tmp);
+        return;
+    }
+    if std::fs::rename(&img_tmp, dir.join("image.bin")).is_err() {
+        let _ = std::fs::remove_file(&img_tmp);
+        let _ = std::fs::remove_file(&man_tmp);
+        return;
+    }
+    if std::fs::rename(&man_tmp, dir.join("manifest.json")).is_err() {
+        let _ = std::fs::remove_file(&man_tmp);
+    }
+}
+
 impl LoadedSharedCache {
     /// Load and prepare a raw Apple `dyld_shared_cache_arm64e` (plus all subcaches)
     /// into the current process:
@@ -217,6 +541,26 @@ impl LoadedSharedCache {
     ///      `arm64e` PAC instructions across executable mappings (writing only patched words).
     ///    - Flushes the instruction cache and sets final W^X protections.
     pub fn load(primary_path: &Path, info: &CacheInfo) -> Result<Self, String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let tsd_key = host_guest_tsd_key();
+        #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+        let tsd_key: Option<u32> = None;
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(fast_base) = reserve(info.region_size) {
+                let mut fast_rb = CacheRollback {
+                    base: fast_base,
+                    size: info.region_size,
+                    armed: true,
+                };
+                if let Some(loaded) = try_load_prepatched(primary_path, info, fast_base, tsd_key) {
+                    fast_rb.armed = false;
+                    return Ok(loaded);
+                }
+            }
+        }
+
         let set: CacheSet = cache::read(primary_path)?;
         let preferred_base = set.preferred_base;
         let region_size = set.region_size;
@@ -231,8 +575,6 @@ impl LoadedSharedCache {
         let mut image_addrs: Vec<u64> = set.images.iter().map(|img| img.address).collect();
         image_addrs.sort_unstable();
         image_addrs.dedup();
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let tsd_key = host_guest_tsd_key();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let all_ranges: Vec<(u64, u64)> = files
             .iter()
@@ -308,12 +650,16 @@ impl LoadedSharedCache {
         indexed.sort_by_key(|(idx, _)| *idx);
 
         let mut regions = Vec::new();
+        #[cfg(target_os = "macos")]
+        let mut segments = Vec::new();
         let mut mapping_count = 0usize;
         let mut rebased_pointers = 0u64;
         let mut bridged_instructions = 0u64;
         let mut pac_stripped = 0u64;
         for (_, sub) in indexed {
             regions.extend(sub.regions);
+            #[cfg(target_os = "macos")]
+            segments.extend(sub.segments);
             mapping_count += sub.mapping_count;
             rebased_pointers += sub.rebased_pointers;
             bridged_instructions += sub.bridged_instructions;
@@ -379,7 +725,7 @@ impl LoadedSharedCache {
         let dyld_entry = base + (info.dyld_entry_address - preferred_base);
 
         rollback.armed = false;
-        Ok(Self {
+        let loaded = Self {
             base,
             preferred_base,
             region_size,
@@ -393,7 +739,10 @@ impl LoadedSharedCache {
             pac_stripped,
             rebased_pointers,
             regions,
-        })
+        };
+        #[cfg(target_os = "macos")]
+        save_prepatched(info, &loaded, tsd_key, &segments);
+        Ok(loaded)
     }
 
     pub fn host_address(&self, vm_address: u64) -> u64 {
@@ -503,8 +852,20 @@ impl Drop for CacheRollback {
 
 const MAX_SLIDE_METADATA_BYTES: u64 = 32 * 1024 * 1024;
 
+#[cfg(target_os = "macos")]
+struct MappedSegment {
+    dest: u64,
+    size: u64,
+    executable: bool,
+    final_writable: bool,
+    region_writable: bool,
+    unmodified_src: Option<(String, u64)>,
+}
+
 struct SubcacheResult {
     regions: Vec<(u64, u64, bool)>,
+    #[cfg(target_os = "macos")]
+    segments: Vec<MappedSegment>,
     mapping_count: usize,
     rebased_pointers: u64,
     bridged_instructions: u64,
@@ -524,6 +885,8 @@ fn process_subcache(
         .map_err(|e| format!("open subcache {}: {e}", file.path.display()))?;
     let mut result = SubcacheResult {
         regions: Vec::with_capacity(file.mappings.len()),
+        #[cfg(target_os = "macos")]
+        segments: Vec::with_capacity(file.mappings.len() + 1),
         mapping_count: 0,
         rebased_pointers: 0,
         bridged_instructions: 0,
@@ -630,6 +993,14 @@ fn process_subcache(
                 }
                 unsafe { protect(cave_dest as *mut c_void, cave_size, true, false)? };
                 result.regions.push((cave_dest, cave_dest + cave_size, false));
+                result.segments.push(MappedSegment {
+                    dest: cave_dest,
+                    size: cave_size,
+                    executable: true,
+                    final_writable: false,
+                    region_writable: false,
+                    unmodified_src: None,
+                });
             }
         }
 
@@ -637,6 +1008,19 @@ fn process_subcache(
             unsafe { protect(dest as *mut c_void, m.size, executable, final_writable)? };
         }
 
+        #[cfg(target_os = "macos")]
+        result.segments.push(MappedSegment {
+            dest,
+            size: m.size,
+            executable,
+            final_writable,
+            region_writable,
+            unmodified_src: if already_final_prot {
+                Some((file.path.to_string_lossy().into_owned(), m.file_offset))
+            } else {
+                None
+            },
+        });
         result.regions.push((dest, dest + m.size, region_writable));
         result.mapping_count += 1;
     }
