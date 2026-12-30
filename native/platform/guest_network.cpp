@@ -82,6 +82,21 @@ uint32_t ToHostIpv4(const HmNetAddress *guest, sockaddr_in &host)
     return 0;
 }
 
+uint32_t ToHostIpv6(const HmNetAddress *guest, sockaddr_in6 &host)
+{
+    if (!guest) return 14;
+    if (guest->family != kDarwinAfInet6) return 47;
+    host = {};
+#if defined(__APPLE__)
+    host.sin6_len = sizeof(host);
+#endif
+    host.sin6_family = AF_INET6;
+    host.sin6_port = htons(guest->port);
+    std::memcpy(&host.sin6_addr, guest->address, sizeof(host.sin6_addr));
+    host.sin6_scope_id = guest->scope_id;
+    return 0;
+}
+
 uint32_t FromHostIpv4(const sockaddr_in &host, HmNetAddress *guest)
 {
     if (!guest) return 14;
@@ -91,6 +106,32 @@ uint32_t FromHostIpv4(const sockaddr_in &host, HmNetAddress *guest)
     std::memcpy(converted.address, &host.sin_addr, sizeof(host.sin_addr));
     converted.port = ntohs(host.sin_port); // Guest port is host byte order.
     converted.scope_id = 0;
+    *guest = converted;
+    return 0;
+}
+
+bool IsHostIpAddress(const sockaddr_storage &host, socklen_t length)
+{
+    return (host.ss_family == AF_INET && length >= sizeof(sockaddr_in)) ||
+        (host.ss_family == AF_INET6 && length >= sizeof(sockaddr_in6));
+}
+
+uint32_t FromHostIpAddress(const sockaddr_storage &host, socklen_t length, HmNetAddress *guest)
+{
+    if (!guest) return 14;
+    if (!IsHostIpAddress(host, length)) return 47;
+    if (host.ss_family == AF_INET) {
+        sockaddr_in ipv4 {};
+        std::memcpy(&ipv4, &host, sizeof(ipv4));
+        return FromHostIpv4(ipv4, guest);
+    }
+    sockaddr_in6 ipv6 {};
+    std::memcpy(&ipv6, &host, sizeof(ipv6));
+    HmNetAddress converted {};
+    converted.family = kDarwinAfInet6;
+    std::memcpy(converted.address, &ipv6.sin6_addr, sizeof(ipv6.sin6_addr));
+    converted.port = ntohs(ipv6.sin6_port);
+    converted.scope_id = ipv6.sin6_scope_id;
     *guest = converted;
     return 0;
 }
@@ -162,10 +203,8 @@ extern "C" uint32_t hm_guest_net_connect(const void *, int32_t descriptor,
     if (!address) return 14;
     if (address->family == kDarwinAfInet6) {
         sockaddr_in6 host6 {};
-        host6.sin6_family = AF_INET6;
-        host6.sin6_port = htons(address->port);
-        std::memcpy(&host6.sin6_addr, address->address, 16);
-        host6.sin6_scope_id = address->scope_id;
+        const uint32_t error = ToHostIpv6(address, host6);
+        if (error) return error;
         return connect(descriptor, reinterpret_cast<const sockaddr *>(&host6),
             sizeof(host6)) == 0 ? 0 : HmDarwinError(errno);
     }
@@ -190,7 +229,13 @@ extern "C" uint32_t hm_guest_net_send(const void *, int32_t descriptor,
     // TODO(NET-2): deliver guest SIGPIPE semantics in the runtime instead.
     hostFlags |= HostNoSignalFlag();
     ssize_t sent = 0;
-    if (destination) {
+    if (destination && destination->family == kDarwinAfInet6) {
+        sockaddr_in6 host {};
+        const uint32_t error = ToHostIpv6(destination, host);
+        if (error) return error;
+        sent = sendto(descriptor, data, size, hostFlags,
+            reinterpret_cast<const sockaddr *>(&host), sizeof(host));
+    } else if (destination) {
         sockaddr_in host {};
         const uint32_t error = ToHostIpv4(destination, host);
         if (error) return error;
@@ -213,15 +258,15 @@ extern "C" uint32_t hm_guest_net_receive(const void *, int32_t descriptor,
     int hostFlags = 0;
     if (!TranslateMessageFlags(flags, hostFlags)) return 22;
     ssize_t received = 0;
-    sockaddr_in hostFrom {};
-    sockaddr_in connectedPeer {};
+    sockaddr_storage hostFrom {};
+    sockaddr_storage connectedPeer {};
+    socklen_t peerLength = sizeof(connectedPeer);
     int peerError = 0;
     bool haveConnectedPeer = false;
     if (from) {
         // Capture a connected TCP peer before I/O. macOS may leave recvfrom's
         // source empty, and querying only after the echo peer closes can race
         // with socket teardown. No guest address bytes are invented here.
-        socklen_t peerLength = sizeof(connectedPeer);
         if (getpeername(descriptor, reinterpret_cast<sockaddr *>(&connectedPeer),
             &peerLength) == 0) {
             haveConnectedPeer = true;
@@ -238,12 +283,13 @@ extern "C" uint32_t hm_guest_net_receive(const void *, int32_t descriptor,
     }
     if (received < 0) return HmDarwinError(errno);
     if (from) {
-        if ((fromLength == 0 || hostFrom.sin_family != AF_INET) && haveConnectedPeer) {
+        if (!IsHostIpAddress(hostFrom, fromLength) && haveConnectedPeer) {
             hostFrom = connectedPeer;
+            fromLength = peerLength;
         } else if (fromLength == 0 && peerError) {
             return HmDarwinError(peerError);
         }
-        const uint32_t error = FromHostIpv4(hostFrom, from);
+        const uint32_t error = FromHostIpAddress(hostFrom, fromLength, from);
         if (error) return error;
     }
     *count = static_cast<size_t>(received);
