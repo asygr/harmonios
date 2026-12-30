@@ -170,6 +170,10 @@ impl OhosInstallerEngine {
                 has_runtime,
                 has_ioscache,
                 has_iossystm,
+                iossystm_prune_version: prev
+                    .as_ref()
+                    .map(|d| d.iossystm_prune_version.clone())
+                    .unwrap_or_default(),
                 jb_bootstrap_installed: prev.as_ref().map(|d| d.jb_bootstrap_installed).unwrap_or(false),
                 installed_os_version: prev.as_ref().map(|d| d.installed_os_version.clone()).unwrap_or_default(),
                 installed_os_build: prev.as_ref().map(|d| d.installed_os_build.clone()).unwrap_or_default(),
@@ -193,11 +197,28 @@ impl OhosInstallerEngine {
         Ok(status)
     }
 
+    fn probe_iossystm_prune_version(&self, addr: &str, bundle: &str) -> String {
+        let active_root = Self::device_root_path(&self.active_vm_root_rel());
+        self.run_hdc(
+            Some(addr),
+            &[
+                "shell",
+                "-b",
+                bundle,
+                &format!("cat '{active_root}/System/Library/xpc/.launchd.pruned' 2>/dev/null"),
+            ],
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+    }
+
     fn refresh_device_details(&self, addr: &str, bundle: &str) {
         let installed_apps = self.discover_ios_root_apps(addr, bundle);
         let jb_bootstrap_installed = self.probe_device_jb_installed(addr, bundle);
         let (installed_os_version, installed_os_build) =
             self.probe_installed_ios_version(addr, bundle);
+        let iossystm_prune_version = self.probe_iossystm_prune_version(addr, bundle);
         if let Some(rt) = self.probe_reduce_transparency(addr, bundle) {
             let mut changed = false;
             if let Ok(mut p) = self.persisted.lock() {
@@ -216,6 +237,9 @@ impl OhosInstallerEngine {
                 d.jb_bootstrap_installed = jb_bootstrap_installed;
                 d.installed_os_version = installed_os_version;
                 d.installed_os_build = installed_os_build;
+                if !iossystm_prune_version.is_empty() {
+                    d.iossystm_prune_version = iossystm_prune_version;
+                }
             }
         }
     }
@@ -240,6 +264,11 @@ impl OhosInstallerEngine {
             self.probe_installed_ios_version(addr, &bundle)
         } else {
             (String::new(), String::new())
+        };
+        let iossystm_prune_version = if has_launcher {
+            self.probe_iossystm_prune_version(addr, &bundle)
+        } else {
+            String::new()
         };
         if has_launcher {
             if let Some(rt) = self.probe_reduce_transparency(addr, &bundle) {
@@ -267,6 +296,7 @@ impl OhosInstallerEngine {
             has_runtime,
             has_ioscache,
             has_iossystm,
+            iossystm_prune_version,
             jb_bootstrap_installed,
             installed_os_version,
             installed_os_build,
@@ -819,6 +849,14 @@ impl OhosInstallerEngine {
             && device.has_ioscache
             && device.version_code > 0
             && cached.bundled_version_code > device.version_code;
+        let expected_iossystm_version =
+            harmonios_converter::toolkit::ios_system_prep::LAUNCHD_PRUNE_VERSION
+                .trim()
+                .to_string();
+        let iossystm_update_available = device.has_launcher
+            && device.has_iossystm
+            && !device.iossystm_prune_version.is_empty()
+            && device.iossystm_prune_version != expected_iossystm_version;
 
         let job = self
             .job
@@ -911,6 +949,8 @@ impl OhosInstallerEngine {
             templates_ready: cached.templates_ready,
             bundled_version_code: cached.bundled_version_code,
             runtime_update_available,
+            iossystm_update_available,
+            expected_iossystm_version,
             jailbreak,
             features: SimFeatureFlags {
                 wallpaper_enabled,

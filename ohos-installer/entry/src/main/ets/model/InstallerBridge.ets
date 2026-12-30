@@ -90,6 +90,8 @@ export interface InstallerSnapshot {
   templatesReady: boolean;
   bundledVersionCode: number;
   runtimeUpdateAvailable: boolean;
+  iossystmUpdateAvailable?: boolean;
+  expectedIossystmVersion?: string;
   jailbreak?: JailbreakStatus;
   features?: SimFeatureFlags;
   job: JobStatus;

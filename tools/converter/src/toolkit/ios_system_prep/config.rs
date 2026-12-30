@@ -2,7 +2,7 @@ use super::super::{ipsw_fs, Result};
 use std::fs;
 use std::path::Path;
 
-pub(super) const LAUNCHD_PRUNE_VERSION: &str = "p1-2-v14\n";
+pub const LAUNCHD_PRUNE_VERSION: &str = "p1-2-v14\n";
 pub(super) const REGISTRY_VERSION_PHONE: &str = "6\n";
 
 pub(super) const WATCH_KEEP_LABELS: &[&str] = &["com.apple.Carousel"];

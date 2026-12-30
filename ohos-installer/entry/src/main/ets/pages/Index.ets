@@ -4218,6 +4218,49 @@ struct Index {
           .border({ width: 1, color: $r('app.color.update_card_border') })
         }
 
+        // Optional iossystm update banner (shown when launchd prune stamp changes)
+        if (this.snapshot.iossystmUpdateAvailable) {
+          Column({ space: 10 }) {
+            Row({ space: 8 }) {
+              SymbolGlyph($r('sys.symbol.arrow_up_circle_fill'))
+                .fontSize(18)
+                .fontColor([$r('app.color.status_success')])
+              Text('发现新版系统守护 (iossystm)')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.update_card_title'))
+                .layoutWeight(1)
+              if (this.snapshot.expectedIossystmVersion) {
+                Text(this.snapshot.expectedIossystmVersion)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontFamily('monospace')
+                  .fontColor($r('app.color.update_badge_text'))
+                  .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                  .backgroundColor($r('app.color.update_badge_bg'))
+                  .borderRadius(6)
+              }
+            }
+            .width('100%')
+
+            Button('立即重建系统守护 (iossystm)')
+              .width('100%')
+              .height(38)
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .borderRadius(11)
+              .backgroundColor($r('app.color.update_button_bg'))
+              .fontColor('#FFFFFF')
+              .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
+              .onClick(() => this.onPickIpswAndUpdateComponent('iossystm'))
+          }
+          .width('100%')
+          .padding(14)
+          .backgroundColor($r('app.color.update_card_bg'))
+          .borderRadius(18)
+          .border({ width: 1, color: $r('app.color.update_card_border') })
+        }
+
         // ClashBox-inspired 2-column Bento Overview Row
         Row({ space: 12 }) {
           // Left Bento Card: Harmonios Runtime / Active VM Status

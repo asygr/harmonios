@@ -151,6 +151,8 @@ pub struct DeviceStatus {
     #[serde(default)]
     pub has_iossystm: bool,
     #[serde(default)]
+    pub iossystm_prune_version: String,
+    #[serde(default)]
     pub jb_bootstrap_installed: bool,
     #[serde(default)]
     pub installed_os_version: String,
@@ -189,6 +191,10 @@ pub struct InstallerSnapshot {
     pub templates_ready: bool,
     pub bundled_version_code: u32,
     pub runtime_update_available: bool,
+    #[serde(default)]
+    pub iossystm_update_available: bool,
+    #[serde(default)]
+    pub expected_iossystm_version: String,
     pub jailbreak: JailbreakStatus,
     pub features: SimFeatureFlags,
     pub job: JobStatus,
