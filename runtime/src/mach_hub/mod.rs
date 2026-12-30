@@ -47,7 +47,12 @@ pub use memory_entry::MemoryEntryInfo;
 pub use relay::{
     hub_sock_path, ipc_transport, set_hub_sock_path, set_ipc_transport, start_ipc_poll_pump,
 };
-pub(crate) use report::{format_ports_report, format_services_report, format_storms_report};
+pub(crate) use report::{
+    format_launchctl_list, format_launchd_cache_report, format_launchd_domain_print,
+    format_launchd_service_print, format_launchd_xsc_report, format_ports_report,
+    format_services_report, format_storms_report, lookup_service_info, resolve_port_for_pid,
+    resolve_service_pid, launchd_hub_stats,
+};
 pub use semaphore::SharedSemaphore;
 pub use state::{
     hm_mach_hub_lock_holder, hm_vpm_is_service_promoted, set_native_tier1_interception, MachHub,

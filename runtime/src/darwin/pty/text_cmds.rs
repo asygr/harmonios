@@ -1,4 +1,6 @@
+use super::parse_clap;
 use super::shell::{DarwinFs, ShellState};
+use clap::Parser;
 
 fn read_cmd_input(file_arg: Option<&str>, stdin_buf: &str, st: &mut ShellState, cmd: &str) -> Result<String, String> {
     if let Some(f) = file_arg {
@@ -15,31 +17,37 @@ fn read_cmd_input(file_arg: Option<&str>, stdin_buf: &str, st: &mut ShellState, 
     }
 }
 
+#[derive(Parser)]
+#[command(
+    name = "sort",
+    about = "Sort lines of text files",
+    disable_version_flag = true
+)]
+struct SortCli {
+    /// Reverse the result of comparisons.
+    #[arg(short = 'r', long = "reverse")]
+    reverse: bool,
+    /// Compare according to string numerical value.
+    #[arg(short = 'n', long = "numeric-sort")]
+    numeric: bool,
+    /// Output only the first of an equal run.
+    #[arg(short = 'u', long = "unique")]
+    unique: bool,
+    /// Input file (reads stdin if omitted).
+    file: Option<String>,
+}
+
 pub(super) fn cmd_sort(args: &[String], stdin_buf: &str, st: &mut ShellState) -> (bool, String) {
-    let mut reverse = false;
-    let mut numeric = false;
-    let mut unique = false;
-    let mut file_arg = None;
-    for a in &args[1..] {
-        if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
-            for ch in a[1..].chars() {
-                match ch {
-                    'r' => reverse = true,
-                    'n' => numeric = true,
-                    'u' => unique = true,
-                    _ => {}
-                }
-            }
-        } else {
-            file_arg = Some(a.as_str());
-        }
-    }
-    let content = match read_cmd_input(file_arg, stdin_buf, st, "sort") {
+    let cli = match parse_clap::<SortCli>(args, st) {
+        Ok(c) => c,
+        Err(e) => return (true, e),
+    };
+    let content = match read_cmd_input(cli.file.as_deref(), stdin_buf, st, "sort") {
         Ok(c) => c,
         Err(e) => return (true, e),
     };
     let mut lines: Vec<&str> = content.lines().collect();
-    if numeric {
+    if cli.numeric {
         lines.sort_by(|a, b| {
             let fa = a.trim().split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
             let fb = b.trim().split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
@@ -48,10 +56,10 @@ pub(super) fn cmd_sort(args: &[String], stdin_buf: &str, st: &mut ShellState) ->
     } else {
         lines.sort_unstable();
     }
-    if reverse {
+    if cli.reverse {
         lines.reverse();
     }
-    if unique {
+    if cli.unique {
         lines.dedup();
     }
     let mut out = lines.join("\n");
@@ -61,10 +69,26 @@ pub(super) fn cmd_sort(args: &[String], stdin_buf: &str, st: &mut ShellState) ->
     (true, out)
 }
 
+#[derive(Parser)]
+#[command(
+    name = "uniq",
+    about = "Report or omit repeated lines",
+    disable_version_flag = true
+)]
+struct UniqCli {
+    /// Prefix lines by the number of occurrences.
+    #[arg(short = 'c', long = "count")]
+    count: bool,
+    /// Input file (reads stdin if omitted).
+    file: Option<String>,
+}
+
 pub(super) fn cmd_uniq(args: &[String], stdin_buf: &str, st: &mut ShellState) -> (bool, String) {
-    let count = args.iter().any(|a| a == "-c");
-    let file_arg = args.iter().skip(1).find(|a| !a.starts_with('-')).map(|s| s.as_str());
-    let content = match read_cmd_input(file_arg, stdin_buf, st, "uniq") {
+    let cli = match parse_clap::<UniqCli>(args, st) {
+        Ok(c) => c,
+        Err(e) => return (true, e),
+    };
+    let content = match read_cmd_input(cli.file.as_deref(), stdin_buf, st, "uniq") {
         Ok(c) => c,
         Err(e) => return (true, e),
     };
@@ -85,50 +109,47 @@ pub(super) fn cmd_uniq(args: &[String], stdin_buf: &str, st: &mut ShellState) ->
         if prev == Some(line) {
             run += 1;
         } else {
-            flush(&mut out, prev, run, count);
+            flush(&mut out, prev, run, cli.count);
             prev = Some(line);
             run = 1;
         }
     }
-    flush(&mut out, prev, run, count);
+    flush(&mut out, prev, run, cli.count);
     (true, out)
 }
 
+#[derive(Parser)]
+#[command(
+    name = "cut",
+    about = "Cut out selected portions of each line",
+    disable_version_flag = true
+)]
+struct CutCli {
+    /// Field delimiter (default: tab).
+    #[arg(short = 'd', long = "delimiter")]
+    delim: Option<String>,
+    /// Select only this 1-based field.
+    #[arg(short = 'f', long = "fields", required = true)]
+    field: String,
+    /// Input file (reads stdin if omitted).
+    file: Option<String>,
+}
+
 pub(super) fn cmd_cut(args: &[String], stdin_buf: &str, st: &mut ShellState) -> (bool, String) {
-    let mut delim = '\t';
-    let mut field_idx: Option<usize> = None;
-    let mut file_arg: Option<&str> = None;
-    let mut i = 1usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "-d" && i + 1 < args.len() {
-            if let Some(ch) = args[i + 1].chars().next() {
-                delim = ch;
-            }
-            i += 2;
-        } else if let Some(rest) = a.strip_prefix("-d") {
-            if let Some(ch) = rest.chars().next() {
-                delim = ch;
-            }
-            i += 1;
-        } else if a == "-f" && i + 1 < args.len() {
-            field_idx = args[i + 1].parse::<usize>().ok().and_then(|n| n.checked_sub(1));
-            i += 2;
-        } else if let Some(rest) = a.strip_prefix("-f") {
-            field_idx = rest.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
-            i += 1;
-        } else if !a.starts_with('-') {
-            file_arg = Some(a);
-            i += 1;
-        } else {
-            i += 1;
-        }
-    }
-    let Some(idx) = field_idx else {
+    let cli = match parse_clap::<CutCli>(args, st) {
+        Ok(c) => c,
+        Err(e) => return (true, e),
+    };
+    let delim = cli
+        .delim
+        .as_deref()
+        .and_then(|s| s.chars().next())
+        .unwrap_or('\t');
+    let Some(idx) = cli.field.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) else {
         st.last_status = 1;
         return (true, "usage: cut [-d delim] -f <field> [file]\n".to_string());
     };
-    let content = match read_cmd_input(file_arg, stdin_buf, st, "cut") {
+    let content = match read_cmd_input(cli.file.as_deref(), stdin_buf, st, "cut") {
         Ok(c) => c,
         Err(e) => return (true, e),
     };
@@ -160,15 +181,29 @@ fn expand_tr_set(spec: &str) -> Vec<char> {
     out
 }
 
+#[derive(Parser)]
+#[command(
+    name = "tr",
+    about = "Translate or delete characters",
+    disable_version_flag = true
+)]
+struct TrCli {
+    /// Delete characters in SET1; do not translate.
+    #[arg(short = 'd', long = "delete")]
+    delete: bool,
+    /// First character set.
+    set1: Option<String>,
+    /// Second character set.
+    set2: Option<String>,
+}
+
 pub(super) fn cmd_tr(args: &[String], stdin_buf: &str, st: &mut ShellState) -> (bool, String) {
-    let delete = args.iter().any(|a| a == "-d");
-    let pos: Vec<&str> = args[1..]
-        .iter()
-        .filter(|a| !a.starts_with('-'))
-        .map(|s| s.as_str())
-        .collect();
-    if delete {
-        let Some(&set1) = pos.first() else {
+    let cli = match parse_clap::<TrCli>(args, st) {
+        Ok(c) => c,
+        Err(e) => return (true, e),
+    };
+    if cli.delete {
+        let Some(set1) = cli.set1.as_deref() else {
             st.last_status = 1;
             return (true, "usage: tr [-d] set1 [set2]\n".to_string());
         };
@@ -176,12 +211,12 @@ pub(super) fn cmd_tr(args: &[String], stdin_buf: &str, st: &mut ShellState) -> (
         let filtered: String = stdin_buf.chars().filter(|c| !del.contains(c)).collect();
         return (true, filtered);
     }
-    if pos.len() < 2 {
+    let (Some(set1), Some(set2)) = (cli.set1.as_deref(), cli.set2.as_deref()) else {
         st.last_status = 1;
         return (true, "usage: tr [-d] set1 [set2]\n".to_string());
-    }
-    let from = expand_tr_set(pos[0]);
-    let to = expand_tr_set(pos[1]);
+    };
+    let from = expand_tr_set(set1);
+    let to = expand_tr_set(set2);
     if to.is_empty() {
         return (true, stdin_buf.to_string());
     }

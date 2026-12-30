@@ -12,8 +12,9 @@
 //! Every service has its own independent toggle (`HM_NATIVE_<ID>=0|1`) so each
 //! daemon can be enabled, A/B-benchmarked, and rolled back independently.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 /// Routing target inside `MachHub` when a service is intercepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +120,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "dnssd",
         tier: 1,
         env_var: "HM_NATIVE_DNSSD",
-        default_enabled: true,
+        default_enabled: false,
         route: NativeServiceRoute::Dnssd,
         canonical_service: "com.apple.dnssd.service",
         mach_services: &["com.apple.dnssd.service"],
@@ -129,7 +130,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "nehelper",
         tier: 2,
         env_var: "HM_NATIVE_NEHELPER",
-        default_enabled: true,
+        default_enabled: false,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.nehelper",
         mach_services: &["com.apple.nehelper", "com.apple.networkd_privileged"],
@@ -139,7 +140,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "configd",
         tier: 2,
         env_var: "HM_NATIVE_CONFIGD",
-        default_enabled: true,
+        default_enabled: false,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.SystemConfiguration.configd",
         mach_services: &[
@@ -400,6 +401,197 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
 /// Legacy master switch kept for compatibility (`set_native_tier1_interception`).
 static LEGACY_TIER1_OVERRIDE: AtomicBool = AtomicBool::new(false);
 
+/// Live per-profile runtime override set from PTY (`launchctl profile`):
+/// `0` = unset, `1` = force native (Apple daemon), `2` = force Rust engine.
+const OVERRIDE_UNSET: u8 = 0;
+const OVERRIDE_NATIVE: u8 = 1;
+const OVERRIDE_RUST: u8 = 2;
+
+static RUNTIME_OVERRIDES: [AtomicU8; NATIVE_SERVICE_PROFILES.len()] = {
+    const INIT: AtomicU8 = AtomicU8::new(OVERRIDE_UNSET);
+    [INIT; NATIVE_SERVICE_PROFILES.len()]
+};
+
+static OVERRIDES_FILE: RwLock<Option<PathBuf>> = RwLock::new(None);
+const OVERRIDES_REL_PATH: &str = "private/var/db/harmonios-native-profiles.txt";
+
+fn runtime_override_at(idx: usize) -> Option<bool> {
+    match RUNTIME_OVERRIDES[idx].load(Ordering::Acquire) {
+        OVERRIDE_NATIVE => Some(false),
+        OVERRIDE_RUST => Some(true),
+        _ => None,
+    }
+}
+
+/// Bind the persistent override file path under `ios_root` and load any saved
+/// `id=rust|native` overrides. Call before reading `enabled_profile_summary()`.
+pub fn load_persisted_overrides(ios_root: &Path) {
+    let path = ios_root.join(OVERRIDES_REL_PATH);
+    if let Ok(mut guard) = OVERRIDES_FILE.write() {
+        *guard = Some(path.clone());
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((id, mode)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let val = match mode.trim() {
+            "rust" | "on" | "1" | "true" => OVERRIDE_RUST,
+            "native" | "off" | "0" | "false" => OVERRIDE_NATIVE,
+            _ => continue,
+        };
+        if let Some(idx) = NATIVE_SERVICE_PROFILES.iter().position(|s| s.id == id.trim()) {
+            RUNTIME_OVERRIDES[idx].store(val, Ordering::Release);
+        }
+    }
+}
+
+fn save_persisted_overrides() {
+    let path_opt = OVERRIDES_FILE.read().ok().and_then(|g| g.clone()).or_else(|| {
+        let root = crate::darwin::vpm_proc::ios_root();
+        if root.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(root).join(OVERRIDES_REL_PATH))
+        }
+    });
+    let Some(path) = path_opt else {
+        return;
+    };
+    if let Ok(mut guard) = OVERRIDES_FILE.write() {
+        if guard.is_none() {
+            *guard = Some(path.clone());
+        }
+    }
+    let mut lines = String::new();
+    for (idx, spec) in NATIVE_SERVICE_PROFILES.iter().enumerate() {
+        match RUNTIME_OVERRIDES[idx].load(Ordering::Acquire) {
+            OVERRIDE_RUST => lines.push_str(&format!("{}=rust\n", spec.id)),
+            OVERRIDE_NATIVE => lines.push_str(&format!("{}=native\n", spec.id)),
+            _ => {}
+        }
+    }
+    if lines.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, lines);
+}
+
+fn matches_profile_target(spec: &NativeServiceSpec, target: &str) -> bool {
+    if target.eq_ignore_ascii_case(spec.id) {
+        return true;
+    }
+    spec.mach_services
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(target))
+        || spec
+            .launchd_labels
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(target))
+}
+
+/// Set or clear a live runtime override (`Some(true)` = Rust, `Some(false)` = native,
+/// `None` = reset) for a profile `id`, Mach service name, launchd label, or `"all"`.
+pub fn set_runtime_override(target: &str, mode: Option<bool>) -> Result<String, String> {
+    let raw = match mode {
+        Some(true) => OVERRIDE_RUST,
+        Some(false) => OVERRIDE_NATIVE,
+        None => OVERRIDE_UNSET,
+    };
+    let mut changed = Vec::new();
+    if target.eq_ignore_ascii_case("all") {
+        for (idx, spec) in NATIVE_SERVICE_PROFILES.iter().enumerate() {
+            RUNTIME_OVERRIDES[idx].store(raw, Ordering::Release);
+            changed.push(spec.id);
+        }
+    } else {
+        for (idx, spec) in NATIVE_SERVICE_PROFILES.iter().enumerate() {
+            if matches_profile_target(spec, target) {
+                RUNTIME_OVERRIDES[idx].store(raw, Ordering::Release);
+                changed.push(spec.id);
+            }
+        }
+    }
+    if changed.is_empty() {
+        return Err(format!(
+            "unknown service profile '{target}'. run `launchctl profile` to list IDs.\n"
+        ));
+    }
+    save_persisted_overrides();
+    let label = match mode {
+        Some(true) => "rust",
+        Some(false) => "native",
+        None => "default",
+    };
+    let persisted = OVERRIDES_FILE
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some();
+    Ok(format!(
+        "set [{}] -> {} (live for new lookups{}; reboot to re-prune/respawn launchd jobs)\n",
+        changed.join(", "),
+        label,
+        if persisted { ", persisted" } else { "" }
+    ))
+}
+
+/// Format a human-readable table of all native vs Rust service profiles.
+pub fn format_profiles_report(filter: Option<&str>) -> String {
+    let mut out = String::from("ID                   TIER  ACTIVE  SOURCE    ROUTE              CANONICAL\n");
+    let needle = filter.map(|f| f.to_ascii_lowercase());
+    for (idx, spec) in NATIVE_SERVICE_PROFILES.iter().enumerate() {
+        if let Some(ref n) = needle {
+            let hit = spec.id.to_ascii_lowercase().contains(n)
+                || spec.canonical_service.to_ascii_lowercase().contains(n)
+                || spec
+                    .mach_services
+                    .iter()
+                    .any(|m| m.to_ascii_lowercase().contains(n))
+                || spec
+                    .launchd_labels
+                    .iter()
+                    .any(|l| l.to_ascii_lowercase().contains(n));
+            if !hit {
+                continue;
+            }
+        }
+        let (active, source) = if let Some(ov) = runtime_override_at(idx) {
+            (ov, "pty")
+        } else if let Some(ov) = cached_env_overrides()[idx] {
+            (ov, "env")
+        } else if (spec.id == "nanoregistry" || spec.id == "mobiletimerd")
+            && crate::darwin::sysctl::is_watchos()
+        {
+            (false, "watchos")
+        } else if spec.tier == 1 && LEGACY_TIER1_OVERRIDE.load(Ordering::Acquire) {
+            (true, "legacy")
+        } else {
+            (spec.default_enabled, "default")
+        };
+        out.push_str(&format!(
+            "{:<20} T{:<4} {:<7} {:<9} {:<18} {}\n",
+            spec.id,
+            spec.tier,
+            if active { "rust" } else { "native" },
+            source,
+            format!("{:?}", spec.route),
+            spec.canonical_service
+        ));
+    }
+    out
+}
+
 pub fn set_legacy_tier1_override(enabled: bool) {
     LEGACY_TIER1_OVERRIDE.store(enabled, Ordering::Release);
 }
@@ -426,6 +618,9 @@ fn cached_env_overrides() -> &'static [Option<bool>; NATIVE_SERVICE_PROFILES.len
 #[inline]
 fn is_spec_index_enabled(idx: usize) -> bool {
     let spec = &NATIVE_SERVICE_PROFILES[idx];
+    if let Some(override_val) = runtime_override_at(idx) {
+        return override_val;
+    }
     if let Some(override_val) = cached_env_overrides()[idx] {
         return override_val;
     }
@@ -565,5 +760,24 @@ mod tests {
             assert!(!spec.mach_services.is_empty());
             assert!(!spec.launchd_labels.is_empty());
         }
+    }
+
+    #[test]
+    fn runtime_override_toggles_rust_and_native_live() {
+        let orig = resolve_mach_service("com.apple.dnssd.service").is_some();
+        let _ = set_runtime_override("dnssd", Some(true)).unwrap();
+        assert_eq!(
+            resolve_mach_service("com.apple.dnssd.service"),
+            Some(("com.apple.dnssd.service", NativeServiceRoute::Dnssd))
+        );
+        assert!(format_profiles_report(Some("dnssd")).contains("rust"));
+        let _ = set_runtime_override("com.apple.dnssd.service", Some(false)).unwrap();
+        assert_eq!(resolve_mach_service("com.apple.dnssd.service"), None);
+        assert!(format_profiles_report(Some("dnssd")).contains("native"));
+        let _ = set_runtime_override("dnssd", None).unwrap();
+        assert_eq!(
+            resolve_mach_service("com.apple.dnssd.service").is_some(),
+            orig
+        );
     }
 }

@@ -415,6 +415,9 @@ fragment float4 duoFoldFrag(
 
     // Mat 1: 3D Extruded Brushed Titanium Side Wall
     if (matId > 0.5 && matId < 1.5) {
+        if (u.showBezel < 0.5) {
+            discard_fragment();
+        }
         float edgeBevel = 1.0 - abs(in.uv.y * 2.0 - 1.0); // 0 at front/back edge, 1 at center of thickness
         float bevelShade = mix(0.68, 1.04, smoothstep(0.0, 0.28, edgeBevel));
         float brushed = 0.96 + 0.04 * sin(in.localXY.y * 140.0);
@@ -426,6 +429,9 @@ fragment float4 duoFoldFrag(
 
     // Mat 3: Cylindrical Titanium Hinge Barrel
     if (matId > 2.5 && matId < 3.5) {
+        if (u.showBezel < 0.5) {
+            discard_fragment();
+        }
         float3 baseTi = float3(0.175, 0.178, 0.192);
         float3 litTi = baseTi * (0.52 + 0.95 * diff1 + 0.30 * diff2)
             + float3(0.22, 0.225, 0.24) * spec1;
@@ -434,6 +440,9 @@ fragment float4 duoFoldFrag(
 
     // Mat 4: Right-Edge Power / Touch ID Side Button
     if (matId > 3.5) {
+        if (u.showBezel < 0.5) {
+            discard_fragment();
+        }
         float3 btnTi = float3(0.22, 0.225, 0.242);
         float3 litBtn = btnTi * (0.62 + 0.85 * diff1 + 0.25 * diff2)
             + float3(0.24, 0.245, 0.26) * spec1;
@@ -474,8 +483,9 @@ fragment float4 duoFoldFrag(
         }
 
         // Cover screen active rect (inset by hingeRailW on spine, bezelW on outer/top/bottom)
+        float railW = (u.showBezel > 0.5) ? u.hingeRailW : 0.0;
         float screenMinX = -u.halfW + bezelW;
-        float screenMaxX = -u.hingeRailW - lipW * 0.5;
+        float screenMaxX = -railW - lipW * 0.5;
         float screenMinY = -u.halfH + bezelW;
         float screenMaxY = u.halfH - bezelW;
         float su = (screenMaxX - in.localXY.x) / max(0.0001, screenMaxX - screenMinX); // 0 at left spine -> 1 at right edge
@@ -889,7 +899,8 @@ impl DuoFoldRenderer {
         // When the host XComponent is portrait (stage_aspect < 1.0), smoothly roll the 3D Duo
         // 0° -> 90° CW as it unfolds so the wide 2853x2007 inner screen fills the portrait screen;
         // when the host phone itself rotates to landscape (stage_aspect >= 1.0), roll stays 0°.
-        let pad = 0.88f32;
+        let show_bezel = crate::darwin::iokit_sim::duo_show_bezel();
+        let pad = if show_bezel { 0.88f32 } else { 0.97f32 };
         let portrait_host = stage_aspect < 1.0;
         let t_roll = t_open * t_open * (3.0 - 2.0 * t_open);
         let roll_rad = if portrait_host {
@@ -917,13 +928,13 @@ impl DuoFoldRenderer {
         let spine_x = -half_w * 0.5 * (1.0 - u_glide);
         let spine_z = -half_w * 0.14 * fold_rad.sin();
         let cam_d = 4.2f32;
-        let thickness = half_w * 0.068;
+        let thickness = if show_bezel { half_w * 0.068 } else { 0.002 };
 
         // Bezel & corner metrics proportional to physical iPhone Duo dimensions
-        let corner_r = half_w * 0.132;
-        let bezel_total = half_w * 0.036;
-        let bezel_lip = half_w * 0.011;
-        let hinge_rail_w = half_w * 0.032;
+        let corner_r = if show_bezel { half_w * 0.132 } else { half_w * 0.055 };
+        let bezel_total = if show_bezel { half_w * 0.036 } else { 0.0 };
+        let bezel_lip = if show_bezel { half_w * 0.011 } else { 0.0 };
+        let hinge_rail_w = if show_bezel { half_w * 0.032 } else { 0.0 };
 
         // Cover display fades from full live screen at 0° to glossy black cover glass as it swings open (2°..28°).
         // When outer_tex is absent (live fold from unfolded), the shader projects the right half of inner_tex.
@@ -987,7 +998,7 @@ impl DuoFoldRenderer {
             thickness,
             fold_rad,
             outer_alpha,
-            show_bezel: 1.0,
+            show_bezel: if show_bezel { 1.0 } else { 0.0 },
             corner_r,
             bezel_total,
             bezel_lip,

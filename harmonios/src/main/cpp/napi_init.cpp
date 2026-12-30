@@ -26,6 +26,7 @@ int32_t hm_start_ios_app_bridge_server(const char *ios_root, const char *icon_ca
 void hm_ios_apps_free_str(char *ptr);
 int32_t hm_sim_take_hinge_angle();
 __attribute__((weak)) void hm_iokit_set_duo_hinge(float angle_deg, uint32_t posture);
+__attribute__((weak)) void hm_iokit_set_duo_show_bezel(bool show);
 __attribute__((weak)) void hm_iokit_set_duo_crease(float x, float y, float w, float h);
 __attribute__((weak)) void hm_iokit_set_display_geometry(
     uint32_t width_px, uint32_t height_px, uint32_t ppi, uint32_t hz);
@@ -1512,6 +1513,31 @@ HmIokitSetDuoHingeFn ResolveDuoHingeFn()
     return fn;
 }
 
+using HmIokitSetDuoShowBezelFn = void (*)(bool);
+HmIokitSetDuoShowBezelFn ResolveDuoShowBezelFn()
+{
+    static HmIokitSetDuoShowBezelFn fn = hm_iokit_set_duo_show_bezel
+        ? &hm_iokit_set_duo_show_bezel
+        : reinterpret_cast<HmIokitSetDuoShowBezelFn>(dlsym(RTLD_DEFAULT, "hm_iokit_set_duo_show_bezel"));
+    return fn;
+}
+
+napi_value SetIosSimulatorDuoShowBezel(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool show = true;
+    if (argc >= 1 && napi_get_value_bool(env, args[0], &show) == napi_ok) {
+        if (auto fn = ResolveDuoShowBezelFn()) {
+            fn(show);
+        }
+    }
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
 HmIokitSetDuoCreaseFn ResolveDuoCreaseFn()
 {
     static HmIokitSetDuoCreaseFn fn = hm_iokit_set_duo_crease
@@ -2129,6 +2155,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"dispatchIosSimulatorButton",nullptr,DispatchIosSimulatorButton,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorScroll",nullptr,DispatchIosSimulatorScroll,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorHinge",nullptr,DispatchIosSimulatorHinge,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorDuoShowBezel",nullptr,SetIosSimulatorDuoShowBezel,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorCreaseRegion",nullptr,SetIosSimulatorCreaseRegion,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorDisplayGeometry",nullptr,SetIosSimulatorDisplayGeometry,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorDeviceModel",nullptr,SetIosSimulatorDeviceModel,nullptr,nullptr,nullptr,napi_default,nullptr},

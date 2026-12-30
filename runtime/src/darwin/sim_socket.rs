@@ -376,6 +376,9 @@ pub fn reset_for_boot(ios_root: &str) {
         guard.bound_paths.clear();
         guard.fresh_binds.clear();
     }
+    if !ios_root.is_empty() {
+        crate::services::profile::load_persisted_overrides(Path::new(ios_root));
+    }
     wifi::ensure_guest_resolv_conf(ios_root);
     if !ios_root.is_empty() {
         let run_dir = Path::new(ios_root).join("private/var/run");

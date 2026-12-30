@@ -24,6 +24,8 @@ mod builtins;
 #[cfg(unix)]
 mod diag_cmds;
 #[cfg(unix)]
+mod launchctl_cmds;
+#[cfg(unix)]
 mod shell;
 #[cfg(unix)]
 mod sim_cmds;
@@ -38,6 +40,23 @@ pub use sim_cmds::hm_sim_take_hinge_angle;
 
 #[cfg(unix)]
 use shell::{eval_command_line, run_ios_shell, DarwinFs, ShellState};
+
+/// Parse a virtual PTY built-in command using `clap`, setting `st.last_status`
+/// appropriately (`0` for `--help`/`help`/`--version`, `1` for parse errors).
+#[cfg(unix)]
+fn parse_clap<T: clap::Parser>(args: &[String], st: &mut ShellState) -> Result<T, String> {
+    match T::try_parse_from(args) {
+        Ok(parsed) => Ok(parsed),
+        Err(err) => {
+            if err.use_stderr() {
+                st.last_status = 1;
+            } else {
+                st.last_status = 0;
+            }
+            Err(err.to_string())
+        }
+    }
+}
 
 const TIOCGETA: u32 = 0x4048_7413;
 const TIOCSETA: u32 = 0x8048_7414;

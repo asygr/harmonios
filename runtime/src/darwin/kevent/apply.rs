@@ -93,6 +93,7 @@ impl State {
             note.filter,
             EVFILT_READ
                 | EVFILT_WRITE
+                | EVFILT_SOCK
                 | EVFILT_VNODE
                 | EVFILT_PROC
                 | EVFILT_SIGNAL
@@ -114,6 +115,7 @@ impl State {
                 note.filter,
                 EVFILT_READ
                     | EVFILT_WRITE
+                    | EVFILT_SOCK
                     | EVFILT_VNODE
                     | EVFILT_PROC
                     | EVFILT_SIGNAL
@@ -126,44 +128,63 @@ impl State {
             if note.flags & !CONTROL_FLAGS != 0 || note.flags & required == 0 {
                 return Err(EINVAL);
             }
-            if note.filter == EVFILT_READ {
-                let mut regs = self.pty_reads.lock().unwrap_or_else(|e| e.into_inner());
-                if note.flags & EV_DELETE != 0 {
-                    if let Some(idx) = regs.iter().position(|r| {
+            if matches!(note.filter, EVFILT_READ | EVFILT_WRITE | EVFILT_SOCK) {
+                let mut should_wake = false;
+                {
+                    let mut regs = self.pty_reads.lock().unwrap_or_else(|e| e.into_inner());
+                    if note.flags & EV_DELETE != 0 {
+                        if let Some(idx) = regs.iter().position(|r| {
+                            r.workloop == workloop
+                                && r.ident == note.ident
+                                && reg_filter(&r.raw_event) == note.filter
+                                && udata_matches(&r.raw_event, note)
+                        }) {
+                            let saved_flags =
+                                u16::from_le_bytes(regs[idx].raw_event[10..12].try_into().unwrap());
+                            if (saved_flags & EV_DISPATCH2) == EV_DISPATCH2
+                                && (note.flags & EV_ENABLE) == 0
+                                && !regs[idx].enabled
+                            {
+                                regs[idx].defer_delete = true;
+                                return Err(EINPROGRESS);
+                            }
+                            regs.swap_remove(idx);
+                        }
+                    } else if let Some(existing) = regs.iter_mut().find(|r| {
                         r.workloop == workloop
                             && r.ident == note.ident
+                            && reg_filter(&r.raw_event) == note.filter
                             && udata_matches(&r.raw_event, note)
                     }) {
-                        let saved_flags =
-                            u16::from_le_bytes(regs[idx].raw_event[10..12].try_into().unwrap());
-                        if (saved_flags & EV_DISPATCH2) == EV_DISPATCH2
-                            && (note.flags & EV_ENABLE) == 0
-                            && !regs[idx].enabled
-                        {
-                            regs[idx].defer_delete = true;
-                            return Err(EINPROGRESS);
+                        existing.raw_event = *event;
+                        if note.flags & EV_ADD != 0 {
+                            existing.fired_fflags = 0;
                         }
-                        regs.swap_remove(idx);
+                        if note.flags & EV_DISABLE != 0 {
+                            existing.enabled = false;
+                        } else if note.flags & (EV_ADD | EV_ENABLE) != 0 && !existing.defer_delete {
+                            existing.enabled = true;
+                            should_wake = true;
+                        }
+                    } else if note.flags & EV_ADD != 0 {
+                        let enabled = (note.flags & EV_DISABLE) == 0;
+                        regs.push(PtyReadReg {
+                            workloop,
+                            ident: note.ident,
+                            raw_event: *event,
+                            enabled,
+                            defer_delete: false,
+                            fired_fflags: 0,
+                        });
+                        should_wake = enabled;
                     }
-                } else if let Some(existing) = regs.iter_mut().find(|r| {
-                    r.workloop == workloop
-                        && r.ident == note.ident
-                        && udata_matches(&r.raw_event, note)
-                }) {
-                    existing.raw_event = *event;
-                    if note.flags & EV_DISABLE != 0 {
-                        existing.enabled = false;
-                    } else if note.flags & (EV_ADD | EV_ENABLE) != 0 && !existing.defer_delete {
-                        existing.enabled = true;
+                }
+                if should_wake {
+                    if workloop == 0 {
+                        self.dispatch_manager_message_arrived();
+                    } else {
+                        self.wake_workers();
                     }
-                } else if note.flags & EV_ADD != 0 {
-                    regs.push(PtyReadReg {
-                        workloop,
-                        ident: note.ident,
-                        raw_event: *event,
-                        enabled: (note.flags & EV_DISABLE) == 0,
-                        defer_delete: false,
-                    });
                 }
             } else if note.filter == EVFILT_PROC {
                 let target_pid = note.ident as u32;

@@ -346,9 +346,17 @@ extern "C" uint32_t hm_guest_net_poll(const void *, HmNetPollFd *items,
                 available = (revents & kDarwinPollIn) ? 1 : 0;
             }
             items[index].data = available;
+        } else if ((items[index].events & kDarwinPollOut) &&
+            (revents & kDarwinPollOut)) {
+            int sndbuf = 0;
+            socklen_t sndlen = sizeof(sndbuf);
+            if (getsockopt(items[index].descriptor, SOL_SOCKET, SO_SNDBUF,
+                    &sndbuf, &sndlen) == 0 && sndbuf > 0) {
+                items[index].data = sndbuf;
+            } else {
+                items[index].data = 65536;
+            }
         }
-        // TODO: EVFILT_WRITE data needs Darwin send-buffer space semantics;
-        // it remains zero in the current readiness-only ABI.
     }
     *ready_count = ready;
     return 0;

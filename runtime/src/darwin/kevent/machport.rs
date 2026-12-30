@@ -209,12 +209,19 @@ impl State {
         }
         if let Ok(regs) = self.pty_reads.try_lock() {
             for reg in regs.iter() {
-                if reg.workloop != 0
-                    && reg.enabled
-                    && !self.machport_leased(reg.workloop)
-                    && poll_readable_fd(process, reg.ident as u32).is_some()
-                {
-                    return reg.workloop;
+                if reg.workloop != 0 && reg.enabled && !self.machport_leased(reg.workloop) {
+                    let filter = reg_filter(&reg.raw_event);
+                    let ready = if filter == EVFILT_SOCK {
+                        let req_fflags =
+                            u32::from_le_bytes(reg.raw_event[24..28].try_into().unwrap());
+                        poll_sock_fd(process, reg.ident as u32, req_fflags, reg.fired_fflags)
+                            .is_some()
+                    } else {
+                        poll_fd_rw(process, reg.ident as u32, filter).is_some()
+                    };
+                    if ready {
+                        return reg.workloop;
+                    }
                 }
             }
         }
@@ -349,11 +356,28 @@ impl State {
                 if reg.workloop != workloop || !reg.enabled {
                     continue;
                 }
-                let Some((avail, is_eof)) = poll_readable_fd(process, reg.ident as u32) else {
-                    continue;
+                let filter = reg_filter(&reg.raw_event);
+                let (avail, is_eof, sock_fflags) = if filter == EVFILT_SOCK {
+                    let req_fflags =
+                        u32::from_le_bytes(reg.raw_event[24..28].try_into().unwrap());
+                    let Some((matched, eof)) =
+                        poll_sock_fd(process, reg.ident as u32, req_fflags, reg.fired_fflags)
+                    else {
+                        continue;
+                    };
+                    reg.fired_fflags |= matched;
+                    (0u64, eof, Some(matched))
+                } else {
+                    let Some((avail, is_eof)) = poll_fd_rw(process, reg.ident as u32, filter) else {
+                        continue;
+                    };
+                    (avail, is_eof, None)
                 };
                 let mut bytes = reg.raw_event;
-                bytes[8..10].copy_from_slice(&EVFILT_READ.to_le_bytes());
+                bytes[8..10].copy_from_slice(&filter.to_le_bytes());
+                if let Some(matched) = sock_fflags {
+                    bytes[24..28].copy_from_slice(&matched.to_le_bytes());
+                }
                 let mut flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
                     & !(EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_RECEIPT | 0x0200);
                 if is_eof {

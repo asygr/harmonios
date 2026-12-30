@@ -2,10 +2,341 @@ use super::diag_cmds::{
     cmd_flight, cmd_free, cmd_log, cmd_peek, cmd_pgrep_pkill, cmd_probe, cmd_sleep, cmd_top,
     cmd_trace, cmd_vm_stat, cmd_vmmap, cmd_wm,
 };
+use super::launchctl_cmds::cmd_launchctl;
+use super::parse_clap;
 use super::shell::{format_darwin_login_time, DarwinFs, ShellState, SHELL_BUILTINS};
 use super::sim_cmds::{cmd_input, cmd_open_app, cmd_simctl};
 use super::text_cmds::{cmd_cut, cmd_sort, cmd_tr, cmd_uniq};
+use clap::Parser;
 use std::path::Path;
+
+#[derive(Parser)]
+#[command(name = "sw_vers")]
+struct SwVersArgs {
+    #[arg(long = "productName")]
+    product_name: bool,
+    #[arg(long = "productVersion")]
+    product_version: bool,
+    #[arg(long = "buildVersion")]
+    build_version: bool,
+}
+
+#[derive(Parser)]
+#[command(name = "uname")]
+struct UnameArgs {
+    #[arg(short = 'a')]
+    all: bool,
+    #[arg(short = 'm')]
+    machine: bool,
+    #[arg(short = 'p')]
+    processor: bool,
+    #[arg(short = 'r')]
+    release: bool,
+    #[arg(short = 'n')]
+    nodename: bool,
+}
+
+#[derive(Parser)]
+#[command(name = "sysctl")]
+struct SysctlArgs {
+    #[arg(short = 'n')]
+    quiet: bool,
+    #[arg(short = 'a')]
+    _all: bool,
+    queries: Vec<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "stty")]
+struct SttyArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "ps")]
+struct PsArgs {
+    #[arg(short = 'a')]
+    all: bool,
+    #[arg(short = 'u')]
+    _user: bool,
+    #[arg(short = 'x')]
+    extended: bool,
+    #[arg(short = 'e')]
+    every: bool,
+}
+
+#[derive(Parser)]
+#[command(name = "xcrun")]
+struct XcrunArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    rest: Vec<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "kill")]
+struct KillArgs {
+    #[arg(short = 's')]
+    signal: Option<String>,
+    pid: u32,
+}
+
+#[derive(Parser)]
+#[command(name = "killall")]
+struct KillallArgs {
+    #[arg(short = 's')]
+    signal: Option<String>,
+    #[arg(required = true)]
+    names: Vec<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "which")]
+struct WhichArgs {
+    names: Vec<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "basename")]
+struct BasenameArgs {
+    path: Option<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "dirname")]
+struct DirnameArgs {
+    path: Option<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "seq")]
+struct SeqArgs {
+    #[arg(allow_hyphen_values = true)]
+    nums: Vec<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "cd")]
+struct CdArgs {
+    dir: Option<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "ls", disable_help_flag = true)]
+struct LsArgs {
+    #[arg(short = 'l')]
+    long: bool,
+    #[arg(short = 'a')]
+    all: bool,
+    #[arg(short = 'h')]
+    human: bool,
+    #[arg(long = "help", action = clap::ArgAction::Help)]
+    _help: Option<bool>,
+    paths: Vec<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "base64")]
+struct Base64Args {
+    file: String,
+    offset: Option<usize>,
+    len: Option<usize>,
+}
+
+#[derive(Parser)]
+#[command(name = "cat")]
+struct CatArgs {
+    files: Vec<String>,
+}
+
+#[derive(Parser)]
+struct HeadTailArgs {
+    #[arg(short = 'n', default_value_t = 10)]
+    lines: usize,
+    file: Option<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "grep")]
+struct GrepArgs {
+    #[arg(short = 'i')]
+    ignore_case: bool,
+    #[arg(short = 'v')]
+    invert: bool,
+    #[arg(short = 'c')]
+    count_only: bool,
+    #[arg(short = 'q')]
+    quiet: bool,
+    #[arg(short = 'n')]
+    line_numbers: bool,
+    pattern: String,
+    file: Option<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "wc")]
+struct WcArgs {
+    #[arg(short = 'l')]
+    lines: bool,
+    #[arg(short = 'w')]
+    words: bool,
+    #[arg(short = 'c')]
+    bytes: bool,
+    file: Option<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "mkdir")]
+struct MkdirArgs {
+    #[arg(short = 'p')]
+    _parents: bool,
+    paths: Vec<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "touch")]
+struct TouchArgs {
+    paths: Vec<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "rm")]
+struct RmArgs {
+    #[arg(short = 'r', short_alias = 'R')]
+    _recursive: bool,
+    #[arg(short = 'f')]
+    _force: bool,
+    paths: Vec<String>,
+}
+
+#[derive(Parser)]
+struct CopyMoveArgs {
+    #[arg(short = 'r', short_alias = 'R')]
+    _recursive: bool,
+    #[arg(short = 'f')]
+    _force: bool,
+    source: String,
+    target: String,
+}
+
+#[derive(Parser)]
+#[command(name = "stat")]
+struct StatArgs {
+    file: String,
+}
+
+#[derive(Parser)]
+#[command(name = "file")]
+struct FileArgs {
+    path: String,
+}
+
+#[derive(Parser)]
+#[command(name = "hexdump")]
+struct HexdumpArgs {
+    #[arg(short = 'C')]
+    _canonical: bool,
+    file: String,
+}
+
+#[derive(Parser)]
+#[command(name = "find")]
+struct FindArgs {
+    #[arg(default_value = ".")]
+    root: String,
+}
+
+fn normalize_sw_vers_args(args: &[String]) -> Vec<String> {
+    args.iter()
+        .map(|a| match a.as_str() {
+            "-productName" => "--productName".to_string(),
+            "-productVersion" => "--productVersion".to_string(),
+            "-buildVersion" => "--buildVersion".to_string(),
+            _ => a.clone(),
+        })
+        .collect()
+}
+
+fn normalize_ps_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    if let Some(cmd) = args.first() {
+        out.push(cmd.clone());
+    }
+    for a in args.iter().skip(1) {
+        if !a.starts_with('-')
+            && !a.is_empty()
+            && a.chars().all(|c| matches!(c, 'a' | 'u' | 'x' | 'e'))
+        {
+            out.push(format!("-{a}"));
+        } else {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+fn normalize_kill_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    if let Some(cmd) = args.first() {
+        out.push(cmd.clone());
+    }
+    let mut after_sep = false;
+    for a in args.iter().skip(1) {
+        if after_sep {
+            out.push(a.clone());
+            continue;
+        }
+        if a == "--" {
+            after_sep = true;
+            out.push(a.clone());
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix('-') {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                out.push("-s".to_string());
+                out.push(rest.to_string());
+                continue;
+            }
+            if rest.eq_ignore_ascii_case("KILL") || rest.eq_ignore_ascii_case("TERM") {
+                out.push("-s".to_string());
+                out.push(rest.to_string());
+                continue;
+            }
+        }
+        out.push(a.clone());
+    }
+    out
+}
+
+fn parse_signal_spec(spec: &str) -> Result<i32, String> {
+    if let Ok(n) = spec.parse::<i32>() {
+        Ok(n)
+    } else if spec.eq_ignore_ascii_case("KILL") {
+        Ok(9)
+    } else if spec.eq_ignore_ascii_case("TERM") {
+        Ok(15)
+    } else {
+        Err(format!("unknown signal specification: {spec}"))
+    }
+}
+
+fn normalize_line_count_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    if let Some(cmd) = args.first() {
+        out.push(cmd.clone());
+    }
+    for a in args.iter().skip(1) {
+        if let Some(rest) = a.strip_prefix('-') {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                out.push("-n".to_string());
+                out.push(rest.to_string());
+                continue;
+            }
+        }
+        out.push(a.clone());
+    }
+    out
+}
 
 pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> (bool, String) {
     let cmd = args[0].as_str();
@@ -43,13 +374,18 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
                 .to_string(),
         ),
         "sw_vers" => {
+            let norm = normalize_sw_vers_args(args);
+            let parsed = match parse_clap::<SwVersArgs>(&norm, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
             let ver = crate::darwin::sysctl::current_os_version();
             let build = crate::darwin::sysctl::current_os_build();
-            if args.iter().any(|a| a == "-productName") {
+            if parsed.product_name {
                 (true, "iPhone OS\n".to_string())
-            } else if args.iter().any(|a| a == "-productVersion") {
+            } else if parsed.product_version {
                 (true, format!("{ver}\n"))
-            } else if args.iter().any(|a| a == "-buildVersion") {
+            } else if parsed.build_version {
                 (true, format!("{build}\n"))
             } else {
                 (
@@ -61,23 +397,22 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             }
         }
         "uname" => {
+            let parsed = match parse_clap::<UnameArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
             let rel = crate::darwin::sysctl::current_os_release();
             let machine = crate::darwin::sysctl::current_machine();
             let kver = crate::darwin::sysctl::current_kernel_version();
-            let flags: String = args[1..]
-                .iter()
-                .filter(|a| a.starts_with('-'))
-                .cloned()
-                .collect();
-            let out = if flags.contains('a') {
+            let out = if parsed.all {
                 format!("Darwin iPhone {rel} {kver} {machine}\n")
-            } else if flags.contains('m') {
+            } else if parsed.machine {
                 format!("{machine}\n")
-            } else if flags.contains('p') {
+            } else if parsed.processor {
                 "arm\n".to_string()
-            } else if flags.contains('r') {
+            } else if parsed.release {
                 format!("{rel}\n")
-            } else if flags.contains('n') {
+            } else if parsed.nodename {
                 "iPhone\n".to_string()
             } else {
                 "Darwin\n".to_string()
@@ -85,6 +420,10 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, out)
         }
         "sysctl" => {
+            let parsed = match parse_clap::<SysctlArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
             let rel = crate::darwin::sysctl::current_os_release();
             let build = crate::darwin::sysctl::current_os_build();
             let machine = crate::darwin::sysctl::current_machine();
@@ -101,21 +440,15 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
                 ("hw.pagesize", "16384"),
                 ("hw.memsize", "8589934592"),
             ];
-            let quiet = args.iter().any(|a| a == "-n");
-            let queries: Vec<&str> = args[1..]
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .map(|s| s.as_str())
-                .collect();
             let mut out = String::new();
-            if queries.is_empty() {
+            if parsed.queries.is_empty() {
                 for (k, v) in table {
                     out.push_str(&format!("{k}: {v}\n"));
                 }
             } else {
-                for q in queries {
-                    if let Some((_, v)) = table.iter().find(|(k, _)| *k == q) {
-                        if quiet {
+                for q in &parsed.queries {
+                    if let Some((_, v)) = table.iter().find(|(k, _)| *k == q.as_str()) {
+                        if parsed.quiet {
                             out.push_str(&format!("{v}\n"));
                         } else {
                             out.push_str(&format!("{q}: {v}\n"));
@@ -129,8 +462,12 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, out)
         }
         "stty" => {
+            let parsed = match parse_clap::<SttyArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
             let ws = *st.winsize.lock().unwrap_or_else(|e| e.into_inner());
-            if args.get(1).map(|s| s.as_str()) == Some("size") {
+            if parsed.args.first().map(|s| s.as_str()) == Some("size") {
                 (true, format!("{} {}\n", ws[0], ws[1]))
             } else {
                 (
@@ -145,7 +482,12 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
         "date" => (true, format!("{} UTC 2026\n", format_darwin_login_time())),
         "uptime" => (true, "19:36  up 1 day,  4:12, 1 user, load averages: 1.12 1.05 0.98\n".to_string()),
         "ps" => {
-            let show_all = args.iter().skip(1).any(|a| a.contains('a') || a.contains('x') || a.contains('e'));
+            let norm = normalize_ps_args(args);
+            let parsed = match parse_clap::<PsArgs>(&norm, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let show_all = parsed.all || parsed.extended || parsed.every;
             let procs = crate::darwin::vpm_proc::snapshot_processes();
             if procs.is_empty() {
                 (
@@ -180,28 +522,7 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
                 (true, out)
             }
         }
-        "launchctl" => {
-            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
-            let filter = args.get(2).map(|s| s.as_str());
-            let out = match sub {
-                "list" | "services" | "print" => crate::mach_hub::format_services_report(filter),
-                "storms" | "absent" => crate::mach_hub::format_storms_report(),
-                "ports" | "pending" => {
-                    let pid_filter = filter.and_then(|s| s.parse::<u32>().ok());
-                    crate::mach_hub::format_ports_report(pid_filter)
-                }
-                "inbox" | "ipc" => {
-                    let pid = filter.and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
-                    let (inbox, kq) = crate::mach_hub::MachHub::global().debug_process_ipc_state(pid);
-                    format!("PID {pid} inbox={inbox}\nPID {pid} kq={kq}\n")
-                }
-                _ => {
-                    st.last_status = 1;
-                    "usage: launchctl <list|print|ports|storms> [filter]\n".to_string()
-                }
-            };
-            (true, out)
-        }
+        "launchctl" => cmd_launchctl(args, st),
         "log" => cmd_log(args, st),
         "pgrep" => cmd_pgrep_pkill(false, args, st),
         "pkill" => cmd_pgrep_pkill(true, args, st),
@@ -219,85 +540,80 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
         "open" | "uiopen" => cmd_open_app(cmd, args, st),
         "simctl" => cmd_simctl(&args[1..], st),
         "xcrun" => {
-            if args.get(1).map(|s| s.as_str()) == Some("simctl") {
-                cmd_simctl(&args[2..], st)
+            let parsed = match parse_clap::<XcrunArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            if parsed.rest.first().map(|s| s.as_str()) == Some("simctl") {
+                cmd_simctl(&parsed.rest[1..], st)
             } else {
                 st.last_status = 1;
                 (true, "usage: xcrun simctl <list|listapps|launch|terminate|spawn|openurl|get_app_container|status|location> ...\n".to_string())
             }
         }
         "kill" => {
-            let mut sig = 15i32;
-            let mut target_pid: Option<u32> = None;
-            for a in &args[1..] {
-                if let Some(rest) = a.strip_prefix('-') {
-                    if let Ok(n) = rest.parse::<i32>() {
-                        sig = n;
-                    } else if rest.eq_ignore_ascii_case("KILL") {
-                        sig = 9;
-                    } else if rest.eq_ignore_ascii_case("TERM") {
-                        sig = 15;
-                    }
-                } else if let Ok(p) = a.parse::<u32>() {
-                    target_pid = Some(p);
-                }
-            }
-            match target_pid {
-                Some(pid) => match crate::darwin::vpm_proc::kill_guest_process(pid, sig) {
-                    Ok(()) => (true, format!("sent signal {sig} to pid {pid}\n")),
+            let norm = normalize_kill_args(args);
+            let parsed = match parse_clap::<KillArgs>(&norm, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let sig = match parsed.signal.as_deref() {
+                Some(s) => match parse_signal_spec(s) {
+                    Ok(n) => n,
                     Err(e) => {
                         st.last_status = 1;
-                        (true, format!("kill: {e}\n"))
+                        return (true, format!("kill: {e}\n"));
                     }
                 },
-                None => {
+                None => 15,
+            };
+            match crate::darwin::vpm_proc::kill_guest_process(parsed.pid, sig) {
+                Ok(()) => (true, format!("sent signal {sig} to pid {}\n", parsed.pid)),
+                Err(e) => {
                     st.last_status = 1;
-                    (true, "usage: kill [-9|-15] <pid>\n".to_string())
+                    (true, format!("kill: {e}\n"))
                 }
             }
         }
         "killall" => {
-            let mut sig = 15i32;
-            let mut names: Vec<&str> = Vec::new();
-            for a in &args[1..] {
-                if let Some(rest) = a.strip_prefix('-') {
-                    if let Ok(n) = rest.parse::<i32>() {
-                        sig = n;
-                    } else if rest.eq_ignore_ascii_case("KILL") {
-                        sig = 9;
+            let norm = normalize_kill_args(args);
+            let parsed = match parse_clap::<KillallArgs>(&norm, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let sig = match parsed.signal.as_deref() {
+                Some(s) => match parse_signal_spec(s) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        st.last_status = 1;
+                        return (true, format!("killall: {e}\n"));
                     }
-                } else {
-                    names.push(a.as_str());
+                },
+                None => 15,
+            };
+            let procs = crate::darwin::vpm_proc::snapshot_processes();
+            let mut out = String::new();
+            let mut matched = 0usize;
+            for p in &procs {
+                if p.exited || p.pid <= 1 {
+                    continue;
                 }
-            }
-            if names.is_empty() {
-                st.last_status = 1;
-                (true, "usage: killall [-9] <name>\n".to_string())
-            } else {
-                let procs = crate::darwin::vpm_proc::snapshot_processes();
-                let mut out = String::new();
-                let mut matched = 0usize;
-                for p in &procs {
-                    if p.exited || p.pid <= 1 {
-                        continue;
-                    }
-                    let leaf = p.executable.rsplit('/').next().unwrap_or(&p.executable);
-                    if names.iter().any(|n| leaf.eq_ignore_ascii_case(n)) {
-                        match crate::darwin::vpm_proc::kill_guest_process(p.pid, sig) {
-                            Ok(()) => {
-                                matched += 1;
-                                out.push_str(&format!("killed {} (pid {})\n", leaf, p.pid));
-                            }
-                            Err(e) => out.push_str(&format!("killall: {e}\n")),
+                let leaf = p.executable.rsplit('/').next().unwrap_or(&p.executable);
+                if parsed.names.iter().any(|n| leaf.eq_ignore_ascii_case(n)) {
+                    match crate::darwin::vpm_proc::kill_guest_process(p.pid, sig) {
+                        Ok(()) => {
+                            matched += 1;
+                            out.push_str(&format!("killed {} (pid {})\n", leaf, p.pid));
                         }
+                        Err(e) => out.push_str(&format!("killall: {e}\n")),
                     }
                 }
-                if matched == 0 {
-                    st.last_status = 1;
-                    out.push_str(&format!("No matching processes belonging to you were found\n"));
-                }
-                (true, out)
             }
+            if matched == 0 {
+                st.last_status = 1;
+                out.push_str("No matching processes belonging to you were found\n");
+            }
+            (true, out)
         }
         "df" => (
             true,
@@ -346,8 +662,12 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, String::new())
         }
         "which" => {
+            let parsed = match parse_clap::<WhichArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
             let mut out = String::new();
-            for arg in &args[1..] {
+            for arg in &parsed.names {
                 if matches!(arg.as_str(), "zsh" | "sh") || SHELL_BUILTINS.contains(&arg.as_str()) {
                     out.push_str(&format!("/usr/bin/{arg}\n"));
                 } else {
@@ -358,7 +678,11 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, out)
         }
         "basename" => {
-            let p = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let parsed = match parse_clap::<BasenameArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let p = parsed.path.as_deref().unwrap_or("");
             let name = Path::new(p)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -366,7 +690,11 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, format!("{name}\n"))
         }
         "dirname" => {
-            let p = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let parsed = match parse_clap::<DirnameArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let p = parsed.path.as_deref().unwrap_or("");
             let parent = Path::new(p)
                 .parent()
                 .map(|n| n.display().to_string())
@@ -375,7 +703,11 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, format!("{parent}\n"))
         }
         "seq" => {
-            let nums: Vec<i64> = args[1..].iter().filter_map(|s| s.parse().ok()).collect();
+            let parsed = match parse_clap::<SeqArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let nums: Vec<i64> = parsed.nums.iter().filter_map(|s| s.parse().ok()).collect();
             let (start, end) = match nums.as_slice() {
                 [n] => (1, *n),
                 [a, b] => (*a, *b),
@@ -388,7 +720,11 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, out)
         }
         "cd" => {
-            let raw = args.get(1).map(|s| s.as_str()).unwrap_or("~");
+            let parsed = match parse_clap::<CdArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let raw = parsed.dir.as_deref().unwrap_or("~");
             let vpath = DarwinFs::normalize_virtual(&st.cwd, raw, &st.home);
             if st.fs.is_virtual_dir(&vpath) {
                 st.cwd = vpath.clone();
@@ -400,39 +736,24 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             }
         }
         "ls" => {
-            let mut long = false;
-            let mut all = false;
-            let mut human = false;
-            let mut targets = Vec::new();
-            for a in &args[1..] {
-                if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
-                    if a.contains('l') {
-                        long = true;
-                    }
-                    if a.contains('a') {
-                        all = true;
-                    }
-                    if a.contains('h') {
-                        human = true;
-                    }
-                } else if !a.starts_with("--") {
-                    targets.push(a.as_str());
-                }
-            }
-            let target = targets.first().copied().unwrap_or(".");
+            let parsed = match parse_clap::<LsArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let target = parsed.paths.first().map(|s| s.as_str()).unwrap_or(".");
             let vpath = DarwinFs::normalize_virtual(&st.cwd, target, &st.home);
             match st.fs.list_virtual_dir(&vpath) {
                 Ok(entries) => {
                     let mut out = String::new();
                     for (name, is_dir, len) in entries {
-                        if !all && name.starts_with('.') {
+                        if !parsed.all && name.starts_with('.') {
                             continue;
                         }
-                        if long {
+                        if parsed.long {
                             let mode = if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" };
-                            let size_str = if human && len >= 1024 * 1024 {
+                            let size_str = if parsed.human && len >= 1024 * 1024 {
                                 format!("{:>5.1}M", len as f64 / (1024.0 * 1024.0))
-                            } else if human && len >= 1024 {
+                            } else if parsed.human && len >= 1024 {
                                 format!("{:>5.1}K", len as f64 / 1024.0)
                             } else {
                                 format!("{:>6}", len)
@@ -452,7 +773,7 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
                             out.push_str(&format!("{name}  "));
                         }
                     }
-                    if !long && !out.is_empty() {
+                    if !parsed.long && !out.is_empty() {
                         out.push('\n');
                     }
                     (true, out)
@@ -465,15 +786,15 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
         }
         "base64" => {
             // Binary-safe export for debugging: base64 <file> [offset] [len]
-            let Some(a) = args.get(1) else {
-                st.last_status = 1;
-                return (true, "usage: base64 <file> [offset] [len]\n".to_string());
+            let parsed = match parse_clap::<Base64Args>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
             };
-            let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+            let vpath = DarwinFs::normalize_virtual(&st.cwd, &parsed.file, &st.home);
             match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
                 Some(bytes) => {
-                    let off = args.get(2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(bytes.len());
-                    let len = args.get(3).and_then(|v| v.parse::<usize>().ok()).unwrap_or(bytes.len() - off).min(bytes.len() - off);
+                    let off = parsed.offset.unwrap_or(0).min(bytes.len());
+                    let len = parsed.len.unwrap_or(bytes.len() - off).min(bytes.len() - off);
                     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
                     let data = &bytes[off..off + len];
                     let mut out = String::with_capacity(len / 3 * 4 + 8);
@@ -491,16 +812,20 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
                 }
                 None => {
                     st.last_status = 1;
-                    (true, format!("base64: {a}: No such file or directory\n"))
+                    (true, format!("base64: {}: No such file or directory\n", parsed.file))
                 }
             }
         }
         "cat" => {
-            if args.len() == 1 {
+            let parsed = match parse_clap::<CatArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            if parsed.files.is_empty() {
                 return (true, stdin_buf.to_string());
             }
             let mut out = String::new();
-            for a in &args[1..] {
+            for a in &parsed.files {
                 let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
                 match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
                     Some(bytes) => {
@@ -519,24 +844,12 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, out)
         }
         "head" | "tail" => {
-            let mut n = 10usize;
-            let mut file_arg = None;
-            let mut i = 1;
-            while i < args.len() {
-                if args[i] == "-n" && i + 1 < args.len() {
-                    n = args[i + 1].parse().unwrap_or(10);
-                    i += 2;
-                } else if let Some(rest) = args[i].strip_prefix('-') {
-                    if let Ok(v) = rest.parse::<usize>() {
-                        n = v;
-                    }
-                    i += 1;
-                } else {
-                    file_arg = Some(args[i].as_str());
-                    i += 1;
-                }
-            }
-            let content = if let Some(f) = file_arg {
+            let norm = normalize_line_count_args(args);
+            let parsed = match parse_clap::<HeadTailArgs>(&norm, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let content = if let Some(f) = parsed.file.as_deref() {
                 let vpath = DarwinFs::normalize_virtual(&st.cwd, f, &st.home);
                 match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
                     Some(b) => String::from_utf8_lossy(&b).into_owned(),
@@ -549,6 +862,7 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
                 stdin_buf.to_string()
             };
             let lines: Vec<&str> = content.lines().collect();
+            let n = parsed.lines;
             let slice = if cmd == "head" {
                 &lines[..n.min(lines.len())]
             } else {
@@ -561,33 +875,16 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, out)
         }
         "grep" => {
-            let mut ignore_case = false;
-            let mut invert = false;
-            let mut count_only = false;
-            let mut quiet = false;
-            let mut line_numbers = false;
-            let mut positional: Vec<&str> = Vec::new();
-            for a in &args[1..] {
-                if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
-                    for ch in a[1..].chars() {
-                        match ch {
-                            'i' => ignore_case = true,
-                            'v' => invert = true,
-                            'c' => count_only = true,
-                            'q' => quiet = true,
-                            'n' => line_numbers = true,
-                            _ => {}
-                        }
+            let parsed = match parse_clap::<GrepArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => {
+                    if st.last_status != 0 {
+                        st.last_status = 2;
                     }
-                } else {
-                    positional.push(a.as_str());
+                    return (true, msg);
                 }
-            }
-            let Some(&pattern) = positional.first() else {
-                st.last_status = 2;
-                return (true, "usage: grep [-ivcqn] pattern [file]\n".to_string());
             };
-            let content = if let Some(&f) = positional.get(1) {
+            let content = if let Some(f) = parsed.file.as_deref() {
                 let vpath = DarwinFs::normalize_virtual(&st.cwd, f, &st.home);
                 match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
                     Some(b) => String::from_utf8_lossy(&b).into_owned(),
@@ -599,19 +896,19 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             } else {
                 stdin_buf.to_string()
             };
-            let pat_lc = pattern.to_ascii_lowercase();
+            let pat_lc = parsed.pattern.to_ascii_lowercase();
             let mut out = String::new();
             let mut hits = 0usize;
             for (idx, ln) in content.lines().enumerate() {
-                let matched = if ignore_case {
+                let matched = if parsed.ignore_case {
                     ln.to_ascii_lowercase().contains(&pat_lc)
                 } else {
-                    ln.contains(pattern)
+                    ln.contains(parsed.pattern.as_str())
                 };
-                if matched ^ invert {
+                if matched ^ parsed.invert {
                     hits += 1;
-                    if !quiet && !count_only {
-                        if line_numbers {
+                    if !parsed.quiet && !parsed.count_only {
+                        if parsed.line_numbers {
                             out.push_str(&format!("{}:{ln}\n", idx + 1));
                         } else {
                             out.push_str(ln);
@@ -623,34 +920,20 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             if hits == 0 {
                 st.last_status = 1;
             }
-            if quiet {
+            if parsed.quiet {
                 (true, String::new())
-            } else if count_only {
+            } else if parsed.count_only {
                 (true, format!("{hits}\n"))
             } else {
                 (true, out)
             }
         }
         "wc" => {
-            let mut show_l = false;
-            let mut show_w = false;
-            let mut show_c = false;
-            let mut file_arg: Option<&str> = None;
-            for a in &args[1..] {
-                if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
-                    for ch in a[1..].chars() {
-                        match ch {
-                            'l' => show_l = true,
-                            'w' => show_w = true,
-                            'c' => show_c = true,
-                            _ => {}
-                        }
-                    }
-                } else {
-                    file_arg = Some(a.as_str());
-                }
-            }
-            let content = if let Some(f) = file_arg {
+            let parsed = match parse_clap::<WcArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let content = if let Some(f) = parsed.file.as_deref() {
                 let vpath = DarwinFs::normalize_virtual(&st.cwd, f, &st.home);
                 match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
                     Some(b) => String::from_utf8_lossy(&b).into_owned(),
@@ -665,17 +948,17 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             let lines = content.lines().count();
             let words = content.split_whitespace().count();
             let bytes = content.len();
-            if !show_l && !show_w && !show_c {
+            if !parsed.lines && !parsed.words && !parsed.bytes {
                 (true, format!("{lines:8}{words:8}{bytes:8}\n"))
             } else {
                 let mut parts = Vec::new();
-                if show_l {
+                if parsed.lines {
                     parts.push(lines.to_string());
                 }
-                if show_w {
+                if parsed.words {
                     parts.push(words.to_string());
                 }
-                if show_c {
+                if parsed.bytes {
                     parts.push(bytes.to_string());
                 }
                 (true, format!("{}\n", parts.join(" ")))
@@ -686,7 +969,11 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
         "cut" => cmd_cut(args, stdin_buf, st),
         "tr" => cmd_tr(args, stdin_buf, st),
         "mkdir" => {
-            for a in args[1..].iter().filter(|a| !a.starts_with('-')) {
+            let parsed = match parse_clap::<MkdirArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            for a in &parsed.paths {
                 let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
                 let rel = vpath
                     .strip_prefix("/var/mobile/")
@@ -700,7 +987,11 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, String::new())
         }
         "touch" => {
-            for a in args[1..].iter().filter(|a| !a.starts_with('-')) {
+            let parsed = match parse_clap::<TouchArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            for a in &parsed.paths {
                 let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
                 let rel = vpath
                     .strip_prefix("/var/mobile/")
@@ -718,7 +1009,11 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, String::new())
         }
         "rm" => {
-            for a in args[1..].iter().filter(|a| !a.starts_with('-')) {
+            let parsed = match parse_clap::<RmArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            for a in &parsed.paths {
                 let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
                 let Some(host) = st.fs.to_host(&vpath) else {
                     st.last_status = 1;
@@ -737,20 +1032,15 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, String::new())
         }
         "cp" | "mv" => {
-            let pos: Vec<&str> = args[1..]
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .map(|s| s.as_str())
-                .collect();
-            if pos.len() < 2 {
-                st.last_status = 1;
-                return (true, format!("usage: {cmd} source target\n"));
-            }
-            let src_v = DarwinFs::normalize_virtual(&st.cwd, pos[0], &st.home);
-            let dst_v = DarwinFs::normalize_virtual(&st.cwd, pos[1], &st.home);
+            let parsed = match parse_clap::<CopyMoveArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let src_v = DarwinFs::normalize_virtual(&st.cwd, &parsed.source, &st.home);
+            let dst_v = DarwinFs::normalize_virtual(&st.cwd, &parsed.target, &st.home);
             let Some(src_h) = st.fs.to_host(&src_v) else {
                 st.last_status = 1;
-                return (true, format!("{cmd}: {}: No such file or directory\n", pos[0]));
+                return (true, format!("{cmd}: {}: No such file or directory\n", parsed.source));
             };
             let dst_rel = dst_v
                 .strip_prefix("/var/mobile/")
@@ -768,11 +1058,11 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, String::new())
         }
         "stat" => {
-            let Some(a) = args.get(1) else {
-                st.last_status = 1;
-                return (true, "usage: stat file\n".to_string());
+            let parsed = match parse_clap::<StatArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
             };
-            let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+            let vpath = DarwinFs::normalize_virtual(&st.cwd, &parsed.file, &st.home);
             match st.fs.to_host(&vpath).and_then(|p| std::fs::metadata(p).ok()) {
                 Some(m) => (
                     true,
@@ -784,22 +1074,22 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
                 ),
                 None => {
                     st.last_status = 1;
-                    (true, format!("stat: {a}: No such file or directory\n"))
+                    (true, format!("stat: {}: No such file or directory\n", parsed.file))
                 }
             }
         }
         "file" => {
-            let Some(a) = args.get(1) else {
-                st.last_status = 1;
-                return (true, "usage: file path\n".to_string());
+            let parsed = match parse_clap::<FileArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
             };
-            let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+            let vpath = DarwinFs::normalize_virtual(&st.cwd, &parsed.path, &st.home);
             let Some(host) = st.fs.to_host(&vpath) else {
                 st.last_status = 1;
-                return (true, format!("{a}: cannot open (No such file or directory)\n"));
+                return (true, format!("{}: cannot open (No such file or directory)\n", parsed.path));
             };
             if host.is_dir() {
-                return (true, format!("{a}: directory\n"));
+                return (true, format!("{}: directory\n", parsed.path));
             }
             let bytes = std::fs::read(&host).unwrap_or_default();
             let kind = if bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
@@ -815,17 +1105,17 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             } else {
                 "data"
             };
-            (true, format!("{a}: {kind}\n"))
+            (true, format!("{}: {kind}\n", parsed.path))
         }
         "hexdump" => {
-            let Some(a) = args.iter().skip(1).find(|a| !a.starts_with('-')) else {
-                st.last_status = 1;
-                return (true, "usage: hexdump file\n".to_string());
+            let parsed = match parse_clap::<HexdumpArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
             };
-            let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+            let vpath = DarwinFs::normalize_virtual(&st.cwd, &parsed.file, &st.home);
             let Some(bytes) = st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) else {
                 st.last_status = 1;
-                return (true, format!("hexdump: {a}: No such file or directory\n"));
+                return (true, format!("hexdump: {}: No such file or directory\n", parsed.file));
             };
             let mut out = String::new();
             for (row, chunk) in bytes.iter().take(256).collect::<Vec<_>>().chunks(16).enumerate() {
@@ -841,8 +1131,11 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
             (true, out)
         }
         "find" => {
-            let root_arg = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let vroot = DarwinFs::normalize_virtual(&st.cwd, root_arg, &st.home);
+            let parsed = match parse_clap::<FindArgs>(args, st) {
+                Ok(p) => p,
+                Err(msg) => return (true, msg),
+            };
+            let vroot = DarwinFs::normalize_virtual(&st.cwd, &parsed.root, &st.home);
             let mut out = String::new();
             let mut stack = vec![(vroot, 0usize)];
             let mut limit = 200usize;
@@ -898,4 +1191,3 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
         }
     }
 }
-
