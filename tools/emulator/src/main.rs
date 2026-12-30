@@ -1783,6 +1783,108 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
         }
     }
 
+    if is_backboardd {
+        let hid_sock = ipc_dir.join("hid.sock");
+        let _ = std::fs::remove_file(&hid_sock);
+        if let Ok(sock) = std::os::unix::net::UnixDatagram::bind(&hid_sock) {
+            let _ = std::thread::Builder::new()
+                .name("hm-hid-ipc".into())
+                .spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    while let Ok(n) = sock.recv(&mut buf) {
+                        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) else {
+                            continue;
+                        };
+                        if let Some(arr) = val.get("tap").and_then(|v| v.as_array()) {
+                            if arr.len() >= 2 {
+                                let x = arr[0].as_f64().unwrap_or(0.5) as f32;
+                                let y = arr[1].as_f64().unwrap_or(0.5) as f32;
+                                harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 0, x, y, 0);
+                                std::thread::sleep(std::time::Duration::from_millis(35));
+                                harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 2, x, y, 0);
+                            }
+                        } else if let Some(arr) = val.get("longPress").and_then(|v| v.as_array()) {
+                            if arr.len() >= 2 {
+                                let x = arr[0].as_f64().unwrap_or(0.5) as f32;
+                                let y = arr[1].as_f64().unwrap_or(0.5) as f32;
+                                harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 0, x, y, 0);
+                                std::thread::sleep(std::time::Duration::from_millis(550));
+                                harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 2, x, y, 0);
+                            }
+                        } else if let Some(arr) = val.get("swipe").and_then(|v| v.as_array()) {
+                            if arr.len() >= 4 {
+                                let x1 = arr[0].as_f64().unwrap_or(0.5) as f32;
+                                let y1 = arr[1].as_f64().unwrap_or(0.5) as f32;
+                                let x2 = arr[2].as_f64().unwrap_or(0.5) as f32;
+                                let y2 = arr[3].as_f64().unwrap_or(0.5) as f32;
+                                let dur = arr.get(4).and_then(|v| v.as_u64()).unwrap_or(240).clamp(60, 1200);
+                                let steps = (dur / 10).clamp(4, 80);
+                                let step_ms = (dur / steps).max(2);
+                                harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 0, x1, y1, 0);
+                                for s in 1..steps {
+                                    std::thread::sleep(std::time::Duration::from_millis(step_ms));
+                                    let t = s as f32 / steps as f32;
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_touch(
+                                        0,
+                                        1,
+                                        x1 + (x2 - x1) * t,
+                                        y1 + (y2 - y1) * t,
+                                        0,
+                                    );
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(step_ms));
+                                harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 2, x2, y2, 0);
+                            }
+                        } else if let Some(key) = val.get("key").and_then(|v| v.as_str()) {
+                            match key.to_ascii_uppercase().as_str() {
+                                "HOME" => {
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_button(0x0C, 0x40, true, 0);
+                                    std::thread::sleep(std::time::Duration::from_millis(40));
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_button(0x0C, 0x40, false, 0);
+                                }
+                                "POWER" => {
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_button(0x0C, 0x30, true, 0);
+                                    std::thread::sleep(std::time::Duration::from_millis(40));
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_button(0x0C, 0x30, false, 0);
+                                }
+                                "VOLUME_UP" => {
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_button(0x0C, 0xE9, true, 0);
+                                    std::thread::sleep(std::time::Duration::from_millis(40));
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_button(0x0C, 0xE9, false, 0);
+                                }
+                                "VOLUME_DOWN" => {
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_button(0x0C, 0xEA, true, 0);
+                                    std::thread::sleep(std::time::Duration::from_millis(40));
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_button(0x0C, 0xEA, false, 0);
+                                }
+                                "APP_SWITCH" => {
+                                    // Swipe up from bottom and pause briefly.
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 0, 0.5, 0.99, 0);
+                                    for s in 1..=12 {
+                                        std::thread::sleep(std::time::Duration::from_millis(12));
+                                        let t = s as f32 / 12.0;
+                                        harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 1, 0.5, 0.99 - 0.35 * t, 0);
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(220));
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 2, 0.5, 0.64, 0);
+                                }
+                                "SPOTLIGHT" => {
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 0, 0.5, 0.35, 0);
+                                    for s in 1..=10 {
+                                        std::thread::sleep(std::time::Duration::from_millis(12));
+                                        let t = s as f32 / 10.0;
+                                        harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 1, 0.5, 0.35 + 0.25 * t, 0);
+                                    }
+                                    harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 2, 0.5, 0.60, 0);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+        }
+    }
+
     if std::env::var("HM_NATIVE_TIER1").as_deref() == Ok("1") {
         harmonios_runtime::mach_hub::set_native_tier1_interception(true);
     }

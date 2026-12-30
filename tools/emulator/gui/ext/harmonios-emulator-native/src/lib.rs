@@ -1697,6 +1697,21 @@ use std::os::unix::process::CommandExt;
 
 const DEFAULT_IPC_DIR: &str = "/tmp/hm_ios273_ipc";
 
+fn send_hid_ipc(payload: serde_json::Value) {
+    #[cfg(unix)]
+    {
+        let ipc_dir = std::env::var_os("HM_IPC_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_IPC_DIR));
+        let hid_sock = ipc_dir.join("hid.sock");
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            if let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() {
+                let _ = sock.send_to(&bytes, &hid_sock);
+            }
+        }
+    }
+}
+
 fn session() -> &'static EmulatorSession {
     static SESSION: OnceLock<EmulatorSession> = OnceLock::new();
     SESSION.get_or_init(|| {
@@ -2580,24 +2595,41 @@ end try"#;
     /// Deliver a tap gesture at logical guest pixel coordinates `(x, y)`.
     pub fn send_tap(x: i32, y: i32) -> String {
         session().handle_tap(x, y);
-        serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into())
+        let snap = session().snapshot();
+        let nx = (x as f64 / snap.width.max(1) as f64).clamp(0.0, 1.0);
+        let ny = (y as f64 / snap.height.max(1) as f64).clamp(0.0, 1.0);
+        send_hid_ipc(serde_json::json!({ "tap": [nx, ny] }));
+        serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into())
     }
 
     /// Deliver a long-press gesture at logical guest pixel coordinates `(x, y)`.
     pub fn send_long_press(x: i32, y: i32) -> String {
         session().handle_long_press(x, y);
-        serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into())
+        let snap = session().snapshot();
+        let nx = (x as f64 / snap.width.max(1) as f64).clamp(0.0, 1.0);
+        let ny = (y as f64 / snap.height.max(1) as f64).clamp(0.0, 1.0);
+        send_hid_ipc(serde_json::json!({ "longPress": [nx, ny] }));
+        serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into())
     }
 
     /// Deliver a swipe gesture from `(x1, y1)` to `(x2, y2)` with duration in ms.
     pub fn send_swipe(x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: i32) -> String {
         session().handle_swipe(x1, y1, x2, y2, duration_ms);
-        serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into())
+        let snap = session().snapshot();
+        let w = snap.width.max(1) as f64;
+        let h = snap.height.max(1) as f64;
+        let nx1 = (x1 as f64 / w).clamp(0.0, 1.0);
+        let ny1 = (y1 as f64 / h).clamp(0.0, 1.0);
+        let nx2 = (x2 as f64 / w).clamp(0.0, 1.0);
+        let ny2 = (y2 as f64 / h).clamp(0.0, 1.0);
+        send_hid_ipc(serde_json::json!({ "swipe": [nx1, ny1, nx2, ny2, duration_ms.max(80)] }));
+        serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into())
     }
 
     /// Deliver a virtual hardware key event (`home`, `power`, `app_switch`, `spotlight`).
     pub fn send_key(key: String) -> String {
         session().handle_key(&key);
+        send_hid_ipc(serde_json::json!({ "key": key }));
         serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into())
     }
 

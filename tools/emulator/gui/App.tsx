@@ -949,9 +949,9 @@ export function App() {
   const bezelMetrics = computed(() => {
     const dev = selectedDevice();
     const kind = dev?.profile ?? "iphone";
-    let baseW = 286;
-    let baseH = 602;
-    let radius = 44;
+    let baseW = 290;
+    let baseH = 614;
+    let radius = 38;
 
     if (kind === "duo") {
       const fm = duoFoldMode();

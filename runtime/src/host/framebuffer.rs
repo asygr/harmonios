@@ -250,43 +250,69 @@ impl Framebuffer {
             samples > 0 && bgra_alpha_ff * 2 < samples && xr_like * 10 >= samples * 7
         };
 
-        #[inline]
-        fn xr10_to_u8(v: u32) -> u8 {
-            let c = v.saturating_sub(384).min(510);
-            ((c + 1) >> 1).min(255) as u8
+        // Auto-match preview framebuffer dimensions to the exact guest surface
+        // aspect ratio at crisp ~2x Retina preview resolution (capped at 720px
+        // wide for fast BMP streaming) so text & icons are never stretched or blurry.
+        let (target_w, target_h) = if src_width > 720 {
+            let tw = (src_width / 2).max(1);
+            let th = (src_height / 2).max(1);
+            (tw, th)
+        } else {
+            (src_width, src_height)
+        };
+        if self.width != target_w || self.height != target_h {
+            self.resize(target_w, target_h);
         }
 
         let dw = self.width as usize;
         let dh = self.height as usize;
+        let sw = src_width as usize;
+        let sh = src_height as usize;
+        let box2x = sw == dw * 2 && sh == dh * 2;
+
+        #[inline]
+        fn decode_px(src: &[u8], sp: usize, is_xr: bool) -> (u16, u16, u16) {
+            if is_xr {
+                let word = u32::from_le_bytes([src[sp], src[sp + 1], src[sp + 2], src[sp + 3]]);
+                let r = (((word >> 20) & 0x3FF).saturating_sub(384).min(510) + 1) >> 1;
+                let g = (((word >> 10) & 0x3FF).saturating_sub(384).min(510) + 1) >> 1;
+                let b = ((word & 0x3FF).saturating_sub(384).min(510) + 1) >> 1;
+                (r.min(255) as u16, g.min(255) as u16, b.min(255) as u16)
+            } else {
+                (src[sp + 2] as u16, src[sp + 1] as u16, src[sp] as u16)
+            }
+        }
+
         for dy in 0..dh {
-            let sy = (dy as u64 * src_height as u64 / dh as u64) as usize;
-            let src_row = &bgra[sy * stride..sy * stride + min_row];
             let dst_row = &mut self.pixels[dy * dw * 4..(dy + 1) * dw * 4];
-            if is_bgr10_xr {
+            if box2x {
+                let sy0 = dy * 2;
+                let r0 = &bgra[sy0 * stride..sy0 * stride + min_row];
+                let r1 = &bgra[(sy0 + 1) * stride..(sy0 + 1) * stride + min_row];
                 for dx in 0..dw {
-                    let sx = (dx as u64 * src_width as u64 / dw as u64) as usize;
-                    let sp = sx * 4;
+                    let sp0 = (dx * 2) * 4;
+                    let sp1 = sp0 + 4;
+                    let (ra, ga, ba) = decode_px(r0, sp0, is_bgr10_xr);
+                    let (rb, gb, bb) = decode_px(r0, sp1, is_bgr10_xr);
+                    let (rc, gc, bc) = decode_px(r1, sp0, is_bgr10_xr);
+                    let (rd, gd, bd) = decode_px(r1, sp1, is_bgr10_xr);
                     let dp = dx * 4;
-                    let word = u32::from_le_bytes([
-                        src_row[sp],
-                        src_row[sp + 1],
-                        src_row[sp + 2],
-                        src_row[sp + 3],
-                    ]);
-                    dst_row[dp] = xr10_to_u8((word >> 20) & 0x3FF);     // R
-                    dst_row[dp + 1] = xr10_to_u8((word >> 10) & 0x3FF); // G
-                    dst_row[dp + 2] = xr10_to_u8(word & 0x3FF);         // B
-                    dst_row[dp + 3] = 255;                              // A
+                    dst_row[dp] = ((ra + rb + rc + rd + 2) >> 2) as u8;
+                    dst_row[dp + 1] = ((ga + gb + gc + gd + 2) >> 2) as u8;
+                    dst_row[dp + 2] = ((ba + bb + bc + bd + 2) >> 2) as u8;
+                    dst_row[dp + 3] = 255;
                 }
             } else {
+                let sy = (dy as u64 * src_height as u64 / dh as u64) as usize;
+                let src_row = &bgra[sy * stride..sy * stride + min_row];
                 for dx in 0..dw {
                     let sx = (dx as u64 * src_width as u64 / dw as u64) as usize;
-                    let sp = sx * 4;
+                    let (r, g, b) = decode_px(src_row, sx * 4, is_bgr10_xr);
                     let dp = dx * 4;
-                    dst_row[dp] = src_row[sp + 2];     // R
-                    dst_row[dp + 1] = src_row[sp + 1]; // G
-                    dst_row[dp + 2] = src_row[sp];     // B
-                    dst_row[dp + 3] = 255;             // A
+                    dst_row[dp] = r as u8;
+                    dst_row[dp + 1] = g as u8;
+                    dst_row[dp + 2] = b as u8;
+                    dst_row[dp + 3] = 255;
                 }
             }
         }
