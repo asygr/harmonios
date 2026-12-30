@@ -174,6 +174,24 @@ int32_t SocketError(int descriptor)
     return value;
 }
 
+// NetPoll now carries a write-readiness hint for EVFILT_WRITE when POLLOUT
+// is present. It reflects the host SO_SNDBUF capacity (not exact free space),
+// including when a refused connect is also reported writable. A readiness
+// notification alone does not establish connect success: SO_ERROR below does.
+void RequireWritePollHint(int descriptor, const HmNetPollFd &item,
+    const std::string &context)
+{
+    if ((item.revents & kGuestPollOut) == 0) {
+        Require(item.data == 0, context + ": no POLLOUT means no write hint");
+        return;
+    }
+    int sndbuf = 0;
+    socklen_t length = sizeof(sndbuf);
+    Require(getsockopt(descriptor, SOL_SOCKET, SO_SNDBUF, &sndbuf, &length) == 0 &&
+        length == sizeof(sndbuf) && sndbuf > 0, context + ": host SO_SNDBUF");
+    Require(item.data == sndbuf, context + ": NetPoll SO_SNDBUF hint");
+}
+
 void FinishNonblockingConnect(int descriptor)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -187,8 +205,9 @@ void FinishNonblockingConnect(int descriptor)
         if (error == 4) continue;
         Require(error == 0 && ready == 1 &&
             (waiting.revents & (kGuestPollOut | kGuestPollErr | kGuestPollHup)) != 0 &&
-            (waiting.revents & kGuestPollNval) == 0 && waiting.data == 0,
+            (waiting.revents & kGuestPollNval) == 0,
             "nonblocking connect NetPoll completion");
+        RequireWritePollHint(descriptor, waiting, "nonblocking connect completion");
         break;
     }
     Require(SocketError(descriptor) == 0, "nonblocking connect completed successfully");
@@ -323,8 +342,9 @@ void TestReadiness()
     ready = 0;
     Require(hm_guest_net_poll(nullptr, &completed, 1, 5000, &ready) == 0 && ready == 1 &&
         (completed.revents & (kGuestPollOut | kGuestPollErr | kGuestPollHup)) != 0 &&
-        (completed.revents & kGuestPollNval) == 0 && completed.data == 0,
+        (completed.revents & kGuestPollNval) == 0,
         "asynchronous refused connect readiness");
+    RequireWritePollHint(descriptor, completed, "asynchronous refused connect readiness");
     Require(SocketError(descriptor) == 61, "asynchronous refused SO_ERROR is Darwin 61");
     Require(SocketError(descriptor) == 0, "pending refused SO_ERROR is read-and-clear");
     Require(hm_guest_close(nullptr, descriptor) == 0, "close asynchronous refused socket");
@@ -346,6 +366,16 @@ void TestLoopbackEcho()
     if (connectResult == 36) FinishNonblockingConnect(descriptor);
     Require(SocketError(descriptor) == 0, "connected socket has no pending SO_ERROR");
     Require(SocketError(descriptor) == 0, "connected SO_ERROR remains clear");
+
+    // Exercise the established socket's EVFILT_WRITE hint even on hosts
+    // where connect completes immediately rather than using the poll path.
+    HmNetPollFd writable {descriptor, kGuestPollOut, 0, 0, -1};
+    uint32_t writableCount = 0;
+    Require(hm_guest_net_poll(nullptr, &writable, 1, 5000, &writableCount) == 0 &&
+        writableCount == 1 && (writable.revents & kGuestPollOut) != 0 &&
+        (writable.revents & (kGuestPollErr | kGuestPollHup | kGuestPollNval)) == 0,
+        "connected socket write readiness");
+    RequireWritePollHint(descriptor, writable, "connected socket write readiness");
 
     HmNetPollFd initiallyQuiet {descriptor, kGuestPollIn, 0, 0, -1};
     uint32_t ready = 99;
