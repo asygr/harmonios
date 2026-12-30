@@ -38,26 +38,26 @@ fn main() {
             "-I../../native/platform/execution_probe",
         ];
 
-        let bridge_obj = out.join("metal_objc_bridge.o");
-        let st1 = Command::new(&cxx)
-            .args(include_args)
-            .args(["-c", "../../native/graphics/metal_objc_bridge.cpp", "-o"])
-            .arg(&bridge_obj)
-            .status()
-            .unwrap_or_else(|e| panic!("run {cxx}: {e}"));
-        assert!(st1.success(), "compiling metal_objc_bridge.cpp failed");
+        let bridge_sources = [
+            ("../../native/graphics/metal_objc_bridge.cpp", "metal_objc_bridge.o"),
+            ("../../native/graphics/metal_objc_device.cpp", "metal_objc_device.o"),
+            ("../../native/graphics/metal_objc_encoders.cpp", "metal_objc_encoders.o"),
+            ("../../native/graphics/metal_objc_resources.cpp", "metal_objc_resources.o"),
+            ("cpp/macos_metal_shims.cpp", "macos_metal_shims.o"),
+        ];
 
-        let shims_obj = out.join("macos_metal_shims.o");
-        let st2 = Command::new(&cxx)
-            .args(include_args)
-            .args(["-c", "cpp/macos_metal_shims.cpp", "-o"])
-            .arg(&shims_obj)
-            .status()
-            .unwrap_or_else(|e| panic!("run {cxx}: {e}"));
-        assert!(st2.success(), "compiling macos_metal_shims.cpp failed");
-
-        println!("cargo:rustc-link-arg={}", bridge_obj.display());
-        println!("cargo:rustc-link-arg={}", shims_obj.display());
+        for (src, obj_name) in bridge_sources {
+            println!("cargo:rerun-if-changed={src}");
+            let obj = out.join(obj_name);
+            let st = Command::new(&cxx)
+                .args(include_args)
+                .args(["-c", src, "-o"])
+                .arg(&obj)
+                .status()
+                .unwrap_or_else(|e| panic!("run {cxx}: {e}"));
+            assert!(st.success(), "compiling {src} failed");
+            println!("cargo:rustc-link-arg={}", obj.display());
+        }
         println!("cargo:rustc-link-lib=c++");
     }
 }

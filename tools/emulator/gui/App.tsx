@@ -383,6 +383,7 @@ function BootScreen(props: {
   progress: number;
   stageText: string;
   booting: boolean;
+  onBoot?: () => void;
 }) {
   return (
     <View
@@ -396,18 +397,54 @@ function BootScreen(props: {
     >
       {props.booting ? (
         <View style={{ alignItems: "center", width: 176, gap: 10 }}>
-          <GProgress value={Math.round(props.progress * 100)} />
+          <GProgress value={props.progress} />
           <Text
             style={{
               fontSize: 11,
-              color: "rgba(255,255,255,0.55)",
+              color: "rgba(255,255,255,0.65)",
               textAlign: "center",
             }}
           >
             {props.stageText || "Booting iOS 27.3..."}
           </Text>
         </View>
-      ) : null}
+      ) : (
+        <View style={{ alignItems: "center", gap: 14 }}>
+          <View
+            role="button"
+            accessibilityLabel="Boot Simulator"
+            onPress={props.onBoot}
+            style={{
+              width: 76,
+              height: 76,
+              borderRadius: 38,
+              borderCurve: "continuous",
+              backgroundColor: "rgba(255,255,255,0.12)",
+              borderWidth: 1.5,
+              borderColor: "rgba(255,255,255,0.22)",
+              alignItems: "center",
+              justifyContent: "center",
+              ...pressTransition("background-color"),
+            }}
+            hoverStyle={{
+              backgroundColor: "rgba(52,199,89,0.26)",
+              borderColor: "rgba(52,199,89,0.65)",
+            }}
+            activeStyle={pressSink(0.92).activeStyle}
+          >
+            <Icon name="power" size={32} tint="#ffffff" />
+          </View>
+          <Text
+            style={{
+              fontSize: 13,
+              fontWeight: "600",
+              color: "rgba(255,255,255,0.78)",
+            }}
+          >
+            Boot Simulator
+          </Text>
+        </View>
+      )}
     </View>
   );
 }
@@ -601,8 +638,18 @@ export function App() {
     }
   }
 
+  const bootStartedAt = signal<number | null>(null);
+  const bootNow = signal(Date.now());
+
   const pollId = setInterval(() => {
     refreshState();
+    const st = state();
+    if (st.booting && !st.status.toLowerCase().includes("live")) {
+      if (bootStartedAt() === null) bootStartedAt.set(Date.now());
+      bootNow.set(Date.now());
+    } else if (!st.booting && bootStartedAt() !== null) {
+      bootStartedAt.set(null);
+    }
     if (showRuntimeDialog() || installState().active || wasInstalling()) {
       refreshInstallState();
     }
@@ -945,9 +992,12 @@ export function App() {
   const bootProgress = computed(() => {
     const st = state();
     if (!st.booting) return 0;
-    if (st.seq > 0 && st.bytes > 0) return 1;
-    const sec = Math.max(1, st.elapsedMs / 1000);
-    return Math.min(0.88, 0.14 + (1 - Math.exp(-sec / 45)) * 0.74);
+    if (st.status.toLowerCase().includes("live") && st.seq > 0 && st.bytes > 0) {
+      return 1;
+    }
+    const started = bootStartedAt();
+    const sec = started ? Math.max(0.5, (bootNow() - started) / 1000) : 0.5;
+    return Math.min(0.92, 0.06 + (1 - Math.exp(-sec / 55)) * 0.86);
   });
 
   function mapToDevicePoint(lx: number, ly: number) {
@@ -1769,7 +1819,7 @@ export function App() {
                     }}
                   >
                     <View
-                      onStartShouldSetResponder={() => true}
+                      onStartShouldSetResponder={() => st.booting && hasLiveFrame}
                       onResponderGrant={handleResponderGrant}
                       onResponderRelease={handleResponderRelease}
                       onLayout={(e: any) => {
@@ -1794,6 +1844,7 @@ export function App() {
                           progress={bootProgress()}
                           stageText={st.status}
                           booting={st.booting}
+                          onBoot={handleBootOrStop}
                         />
                       )}
                     </View>

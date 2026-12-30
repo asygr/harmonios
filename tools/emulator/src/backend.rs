@@ -554,6 +554,22 @@ extern "C" fn on_present_surface(
     let final_path = surfaces.join(format!("surface_{surface_id}.bgra"));
     if std::fs::write(&tmp_path, slice).is_ok() {
         let _ = std::fs::rename(&tmp_path, &final_path);
+        let meta_tmp = surfaces.join(format!("surface_latest_{swap_id}.json.tmp"));
+        let meta_final = surfaces.join("surface_latest.json");
+        let meta_json = serde_json::json!({
+            "swapId": swap_id,
+            "surfaceId": surface_id,
+            "width": width,
+            "height": height,
+            "bytesPerRow": bytes_per_row,
+            "byteLen": byte_len,
+            "path": final_path.to_string_lossy(),
+        });
+        if let Ok(raw) = serde_json::to_vec(&meta_json) {
+            if std::fs::write(&meta_tmp, raw).is_ok() {
+                let _ = std::fs::rename(&meta_tmp, &meta_final);
+            }
+        }
         eprintln!(
             "[present] swap={swap_id} surface={surface_id} {width}x{height} bpr={bytes_per_row} bytes={byte_len} synced={synced} nz64={non_zero} -> {}",
             final_path.display()

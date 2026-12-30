@@ -1861,6 +1861,9 @@ fn infer_bgra_dimensions(byte_len: usize, fallback_w: u32, fallback_h: u32) -> O
     }
     let candidates: &[(u32, u32)] = &[
         (fallback_w, fallback_h),
+        (1536, 2952),
+        (1284, 2778),
+        (1290, 2796),
         (1272, 2860),
         (848, 1906),
         (1398, 2034),
@@ -1897,15 +1900,45 @@ fn spawn_surface_watcher(
         .name("hm-surface-watcher".into())
         .spawn(move || {
             let surfaces_dir = ipc_dir.join("surfaces");
+            let latest_meta_path = surfaces_dir.join("surface_latest.json");
             let hub_sock = ipc_dir.join("hub.sock");
             let mut last_hub_seq = 0u64;
+            let mut last_meta_swap = 0u64;
             let mut seen_files: HashMap<PathBuf, (Option<SystemTime>, u64)> = HashMap::new();
 
             while !stop.load(Ordering::Acquire) {
                 let mut pushed_from_hub = false;
 
-                // 1. Primary path: exact SurfaceDescriptor from `hub.sock`
-                if hub_sock.exists() {
+                // 0. Preferred path: atomic `surface_latest.json` sidecar written by hm-emulator
+                if let Ok(raw) = std::fs::read(&latest_meta_path) {
+                    if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                        let swap_id = meta.get("swapId").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let w = meta.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let h = meta.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let bpr = meta.get("bytesPerRow").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let path_str = meta.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        if swap_id != 0 && swap_id != last_meta_swap && w > 0 && h > 0 && bpr > 0 && !path_str.is_empty() {
+                            let backing = PathBuf::from(path_str);
+                            if let Ok(bytes) = std::fs::read(&backing) {
+                                if session().push_bgra_frame(w, h, bpr, &bytes) {
+                                    last_meta_swap = swap_id;
+                                    pushed_from_hub = true;
+                                    if let Ok(fmeta) = std::fs::metadata(&backing) {
+                                        seen_files.insert(
+                                            backing,
+                                            (fmeta.modified().ok(), fmeta.len()),
+                                        );
+                                    }
+                                }
+                            }
+                        } else if swap_id != 0 && swap_id == last_meta_swap {
+                            pushed_from_hub = true;
+                        }
+                    }
+                }
+
+                // 1. Secondary path: exact SurfaceDescriptor from `hub.sock`
+                if !pushed_from_hub && hub_sock.exists() {
                     let client = HubRelayClient::new(&hub_sock);
                     if let Ok(HubResponse::Surface { descriptor }) =
                         client.call(&HubRequest::LatestSurface)
@@ -2435,6 +2468,18 @@ end try"#;
         };
 
         let bin = find_hm_emulator_bin();
+        // Clean stale surface files from previous boots so hm-surface-watcher
+        // only presents frames produced by this boot session.
+        let surfaces_dir = ipc_dir.join("surfaces");
+        let _ = std::fs::remove_file(surfaces_dir.join("surface_latest.json"));
+        if let Ok(entries) = std::fs::read_dir(&surfaces_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("bgra") {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
         let mut cmd = Command::new(&bin);
         cmd.arg(&assets.launchd)
             .args(["--mode", "vpm"])
