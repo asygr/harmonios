@@ -1,3 +1,63 @@
+### 2026-12-30 修复 `launchctl profile` 持久化路径并验证跨重启生效（`v1001718` → `v1001719`）
+
+- **根因与修复（[profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs)、[sim_socket.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sim_socket.rs)）**：
+  - 实测 `ios-root/var` 并非普通目录（`Not a directory`），原 `var/db/harmonios-native-profiles.txt` 写入失败且重启未加载；改为 **`private/var/db/harmonios-native-profiles.txt`**，并在 `sim_socket::reset_for_boot(ios_root)` 中无条件加载、`save_persisted_overrides()` 回退读取 `vpm_proc::ios_root()`。
+  - 同时核实 `/var/mobile/ios-root/private/var/run/resolv.conf` 与 `private/etc/resolv.conf` 均已正确写入 `114.114.114.114` / `8.8.8.8`，`private/var/db/eligibilityd/`（`datastore.data` / `eligibility_inputs.plist`）也已存在。
+- **真机验证（`MRT-AL10` / `v1001719` / `hmruntime payloadSha256: 7214aec8abc2f59d`）**：
+  - 执行 `launchctl profile rust dnssd; launchctl profile rust configd; launchctl profile rust nehelper` 后，`cat /var/mobile/ios-root/private/var/db/harmonios-native-profiles.txt` 准确输出 `dnssd=rust` / `nehelper=rust` / `configd=rust`。
+  - 冷重启 `fun.oboard.harmonios`（`pid=46771`）后，`launchctl profile` 全部自动保持 **`rust (pty)`**，`launchctl list` 显示 `0 native:Dnssd com.apple.dnssd.service`、`0 native:Parked com.apple.SystemConfiguration.configd`、`0 native:Parked com.apple.nehelper`，且同时维持 **5 条真实 Apple HTTPS (`:443`) `ESTABLISHED` 连接**（`17.248.216.64`、`112.92.61.2` ×2、`17.138.128.4` ×2）。
+  - `Weather.app`（`pid=267`）`flight 267` 证实已 3 次调用 `conn:com.apple.trustd`（`trustd` `pid=105` 在 1.5ms 内回复），但 `WeatherHTTP[done]` 仍持续报 **`-1009 (已断开互联网)`** 与 **`-1001 (请求超时)`**（待下一步排查 `CFNetwork` / `nsurlsessiond` / `necp` 为何在 `dnssd` 两种模式下均报 `-1009`/`-1001`）。
+
+### 2026-12-30 新增 PTY `launchctl profile` 动态切换原生/Rust 服务 + `-1009`/`-1001` 对照实测（`v1001712` → `v1001716`）
+
+- **PTY 动态切换功能（已真机验证 `MRT-AL10` / `v1001716` / `payloadSha256: bb1c40ec1bc09009`）**：
+  1. [profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs)：新增无锁 `AtomicU8` 运行时覆盖表 `RUNTIME_OVERRIDES`、`load_persisted_overrides`、`set_runtime_override`（支持按 `id`、Mach 服务名、launchd label 或 `all` 切换 `rust`/`native`/`reset`）与 `format_profiles_report`，并持久化至 `var/db/harmonios-native-profiles.txt`（单测 **3/3** 通过，`harmonios-runtime` 零 warning）。
+  2. [ffi.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc/ffi.rs)：在计算 `enabled_profile_summary()` 与 `.launchd.compiled_only_v80` 印章前加载持久化覆盖，重启自动重编排 `launchd.plist`。
+  3. [builtins.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty/builtins.rs)：新增 `launchctl profile <list|rust|native|reset> [target]`（别名 `backend`/`mode`），真机实测可实时打印全部 25 项服务并切换 `SOURCE=pty`。
+- **WeatherHTTP[done] 与原生 vs Rust A/B 实测关键发现**：
+  - `v1001712`（`da8087d06f0a078f`）新增 `__NSCFLocalSessionTask._onqueue_didFinishWithError:` 只读状态码/错误日志后，首次抓到所有天气请求的真实失败原因：**`err=-1009 (似乎已断开与互联网的连接。)`** 与 **`err=-1001 (请求超时。)`**（而非卡在 FairPlay/Mescal）。
+  - `v1001714`（`42021418e239bafd`）发现 `Weather.app` 发出的 `GET https://weather-map2.apple.com/v1/mapOverlay/zh-Hans-CN/metadata?` **已携带 `auth=97`**；但 `dnssd` 的 `SimDnssd:` / `SimDnssd: rx` 零次打印（`route_parked.rs` 已补 `pre_ool_payloads` 回退）。
+  - `v1001716`（全原生 `mDNSResponder` + `configd` + `nehelper` 对照组，`pid=56801`）：**即使三者全部原生启动**，`PUT https://weather-edge.apple.com/v1/configs` 与 11 次 `weather-analytics-events.apple.com` 仍于 0.1–0.24s 内直接报 **`-1009`**，3 次 `bag.itunes.apple.com` 30s 后报 **`-1001`**；且 `mDNSResponder`（`pid=69`）在 `10:14:32` 被 Jetsam 驱逐后陷入 10s `private-cache-reserve-alias` 重试循环。
+  - **结论**：`-1009`/`-1001` 不是 `dnssd.rs`/`configd`/`nehelper` 托管引入，而是底层 `CFNetwork` / `nsurlsessiond` / `nw_path` 或 HarmonyOS socket 路径问题，待进一步排查。
+- **`v1001717`（`591d578ec96d4397`）`flight` 与诊断日志进一步收窄**：
+  - `SimWifi:`、`SimNecp:`、`SimNetConnect:` 与 `SimDnssd:` 在 `hilog` 中均为 0 次（而同进程 Rust `eprintln!` 的 `SimIOServiceOpen:` 正常出现），且 `weatherd`（`pid=281`）的 `PUT https://weather-edge.apple.com/v1/configs` 在 `0.101s` 内直接报 **`-1009`**。
+  - `harmonios shell` `flight 281` 证实 `weatherd` 已向 `conn:com.apple.dnssd.service`（`mDNSResponder` `pid=68`）发送 `id=0x10000000` 并在 **0.75ms** 收到 `id=0x20000000` 回复；但 `ls /private/var` 仅见 `mobile tmp`（无 `run/`），`cat /private/etc/resolv.conf` 与 `cat /private/var/run/resolv.conf` 均显示缺失。下一步重点核查 `ensure_guest_resolv_conf` 写入路径与 `mDNSResponder` 实际 DNS 返回值。
+
+### 2026-12-30 禁用 `com.apple.communicationtrustd` 消除 14× 重试风暴并实测 `AMSMescal` 未被调用（`v1001711`）
+
+- **改动**：
+  1. [ffi.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc/ffi.rs)：将 `com.apple.communicationtrustd`（`iDroid` `launchd.go:182` 已禁用）加入 `DISABLED_HARDWARE_OR_TELEMETRY_LABELS`，递增 `boot_fast=16` → `17`。
+  2. [location_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/location/location_kit.cpp)：`WeatherHTTP` 只读日志新增 `auth=` / `mescal=` 请求头长度，并新增 `AMSMescal`（`primeTheConnectionWithBag:error:` / `signatureFromData:type:bag:error:` / `signatureUsingRequest:type:bag:error:`）只读透传日志。
+- **真机验证（`MRT-AL10` / `v1001711` / `hmruntime payloadSha256: 1f3e1828fca5e56e`）**：
+  - `cargo test --manifest-path runtime/Cargo.toml --lib services::profile` 2/2 通过；`package_installer.sh --rebuild-runtime --sign --install` 全量通过。
+  - `com.apple.communicationtrustd` 14× `xpcproxy` 重试风暴彻底消失（0 次）；本轮零 `trustd` / `trustdFileHelper` / `Weather.app` Jetsam 驱逐。
+  - `WeatherWidget`（`pid=97`）、`Weather.app`（`pid=187`）、`weatherd`（`pid=238`）均正常加载 `WeatherHTTP` 与 `AMSMescal` logger：所有 `PUT https://weather-edge.apple.com/v1/configs` 与 `GET https://bag.itunes.apple.com/bag.xml?...` 均为 **`auth=0 mescal=0`**。
+  - 全程 **`AMSMescal[prime/sigData/sigReq]` 零次调用**，`WDSJWTAuthenticatorServiceListener.generateTokenWithUrl:` 与 `weather-data.apple.com` 仍零次调用；同时 `Weather.app` 在 `09:31:41.848` 等候 `conn:com.apple.weatherd.predicted-locations` 时 `weatherd` 尚在启动（`09:31:43.450` 才进 dyld），随后 `09:32` `backboardd` 卡在 `gateTid`（`w_1711.jpeg` 为加载转圈）。
+
+### 2026-12-30 `WeatherHTTP` 实测抓包定位真实请求链与 `trustd`/`Weather.app` 被 Jetsam 误杀（`v1001710`）
+
+- **实测抓包（`MRT-AL10` / `pid=41873`，只读透传 `WeatherHTTP` 已生效）**：
+  - `WeatherWidget`（`pid=86`）、`Weather.app`（`pid=232`）与 `weatherd`（`pid=242`）均发出 `PUT https://weather-edge.apple.com/v1/configs`（macOS `curl` 实测 `HTTP/2 200`）；
+  - `Weather.app` 发出 `GET https://weather-map2.apple.com/v1/mapOverlay/zh-Hans-CN/metadata?`（macOS `curl` 实测 `HTTP/2 401 {"reason": "UNKNOWN"}`）；
+  - `WeatherWidget` 与 `Weather.app` 均发出 `GET https://bag.itunes.apple.com/bag.xml?...&profile=appstored|AppAnalytics`（macOS `curl` 实测 `HTTP/2 200`, `77,876 B`，内含 `sign-sap-setup-cert = https://s.mzstatic.com/sap/setupCert.plist`、`sign-sap-setup = https://fpinit.itunes.apple.com/v1/signSapSetup`、`sf-api-token-service-url = https://sf-api-token-service.itunes.apple.com/apiToken`）。
+  - 全程仍未发起 `weather-edge.apple.com/v2/token` 或 `weather-data.apple.com`。
+- **同次启动暴露的 VA 槽位争抢与后台错误**：
+  - `VPM Jetsam` 在 Weather 请求期间直接驱逐了 `trustd`（`pid=98`）、`trustdFileHelper`（`pid=100`）与 `WeatherWidget`（`pid=86`）；`01:35:39.489` `VPM Lifecycle` 又以 `reason=pressure-bg-app`（`rss=3825MB vmas=46772 procs=57`）驱逐了 `Weather.app`（`pid=232`）。
+  - 最高频 `xpcproxy` 重试风暴：`16× FontServices.UserFontManager`、`14× com.apple.communicationtrustd`（`iDroid` `launchd.go:182` 已禁用）、`14× ABDatabaseDoctor`，以及大量小组件扩展各自重试 5–12 次。
+  - `eligibilityd` 报 `CoreData NSCocoaErrorDomain Code=257`，实测 `/private/var/db/eligibilityd` 不存在。
+  - **安装器备注**：`Installer-1001710` 本机回环 `127.0.0.1:37269` 在 `muka_rust_hdc` 等待 `AuthType::Ok` 期间持续停在「连接中」，待用户在手机侧确认无线调试授权或允许 `hdc` 直接签名热装。
+
+### 2026-12-30 修复 `hm_vpm_is_service_promoted` 动态 token 匹配解除 `amsaccountsd` 阻塞（`v1001708` → `v1001709`）
+
+- **改动（`630a5294`）**：
+  1. [state.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/state.rs#L153-L166)：`hm_vpm_is_service_promoted` 此前仅对 `arg1` 做前缀匹配，导致前台 `Weather.app` 等待 `com.apple.xpc.amsaccountsd` 时无法匹配 `xpcproxy` 的 `arg1=com.apple.amsaccountsd`，长期被 `fg-reserved` / `private-cache-reserve-alias` 阻塞。改为共享非通用 token 匹配（无任何硬编码优先级列表），并补单测 `promoted_service_matches_xpcproxy_arg_token`（`mach_hub` **20/20** 通过）。
+  2. [location_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/location/location_kit.cpp)：将 JWT hook 目标类从 Swift 对象 `WDSJWTAuthenticatorService` 修正为 `WeatherDaemon.WDSJWTAuthenticatorServiceListener`，并打印 `generateTokenWithUrl:` 实际 URL。
+- **真机验证（`MRT-AL10` / `v1001709` / `hmruntime payloadSha256: b40c62a9b53b568f`）**：
+  - `amsaccountsd`（`pid=237`）不再被 `fg-reserved` 拦截，正常启动并 check-in `com.apple.xpc.amsaccountsd`；`weatherd`（`pid=240`）、`trustd`（`pid=284`）、`trustdFileHelper`（`pid=285`）、`nsurlsessiond`（`pid=52`）全部存活且零 `SimXpcWait`。
+  - `/proc/net/tcp` 证实同时维持 **9 条真实 Apple 官方 HTTPS (`:443`) `ESTABLISHED` 连接**（含 2 条 `17.248.216.42:443` `weather-edge.apple.com`）。
+  - `WDSJWTAuthenticatorServiceListener` 已成功 swizzle（`orig=0x69eb139b14`），但全程仍未触发 `generateTokenWithUrl:`、`performRequestsWith:` 或 `fetchAvailableDataSetsWith:`；`Weather.app` 仍显示 `--`（`w_1709_ready.jpeg`）。
+- **对比 `iDroid`（HEAD `f9e0bf30`）核查结论**：`iDroid` 同样禁用了 `fairplayd.H2/A2` 与 `devicecheckd`，无任何 FairPlay/Mescal 绕过提交，仅保留了 `com.apple.weatherd` 的 `LaunchEvents`（我们已对齐）与 `AppleKeyStore` selector 43（我们已实现）。
+
 ### 2026-12-29 托管 `usernotificationsd` 消除 10s 崩溃循环与 `weatherd` 阻塞 + 修复安装器 `cliAction` 竞态（`v1001707`）
 
 - **改动**：

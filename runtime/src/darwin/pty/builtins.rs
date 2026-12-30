@@ -195,9 +195,35 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
                     let (inbox, kq) = crate::mach_hub::MachHub::global().debug_process_ipc_state(pid);
                     format!("PID {pid} inbox={inbox}\nPID {pid} kq={kq}\n")
                 }
+                "profile" | "backend" | "mode" => {
+                    let action = args.get(2).map(|s| s.as_str()).unwrap_or("list");
+                    let target = args.get(3).map(|s| s.as_str());
+                    match action {
+                        "list" | "status" => crate::services::profile::format_profiles_report(target),
+                        "rust" | "native" | "reset" | "default" => {
+                            let Some(id) = target else {
+                                st.last_status = 1;
+                                return (true, "usage: launchctl profile <list|rust|native|reset> <id|mach_service|label|all>\n".to_string());
+                            };
+                            let mode = match action {
+                                "rust" => Some(true),
+                                "native" => Some(false),
+                                _ => None,
+                            };
+                            match crate::services::profile::set_runtime_override(id, mode) {
+                                Ok(msg) => msg,
+                                Err(err) => {
+                                    st.last_status = 1;
+                                    err
+                                }
+                            }
+                        }
+                        other => crate::services::profile::format_profiles_report(Some(other)),
+                    }
+                }
                 _ => {
                     st.last_status = 1;
-                    "usage: launchctl <list|print|ports|storms> [filter]\n".to_string()
+                    "usage: launchctl <list|print|ports|storms|profile> [filter|action]\n".to_string()
                 }
             };
             (true, out)

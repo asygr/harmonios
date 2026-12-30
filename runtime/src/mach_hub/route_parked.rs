@@ -263,8 +263,34 @@ impl MachHub {
                 }
             }
             NativeServiceKind::Dnssd => {
-                let payload = Self::extract_xpc_payload(&bytes, complex);
+                let inline_payload = Self::extract_xpc_payload(&bytes, complex);
+                let ool_payload = if inline_payload.is_none() {
+                    pre_ool_payloads.iter().find(|buf| {
+                        buf.len() >= 4 && read_u32(buf, 0) == crate::xpc::XPC_MAGIC
+                    })
+                } else {
+                    None
+                };
+                let payload = inline_payload.or_else(|| ool_payload.map(|v| v.as_slice()));
                 let outcome = self.native_dnssd.handle_message(payload, reply_port);
+                if outcome.lookup.is_none() {
+                    let cmd_str = payload
+                        .and_then(crate::xpc::XpcDecoder::parse_root)
+                        .and_then(|r| crate::xpc::XpcDecoder::dictionary_get(r, b"command"))
+                        .and_then(crate::xpc::XpcDecoder::string)
+                        .map(|s| s.trim_end_matches('\0').to_string())
+                        .unwrap_or_else(|| "none".to_string());
+                    eprintln!(
+                        "SimDnssd: rx pid={} id=0x{:x} complex={} inl={} ool={} rp=0x{:x} cmd={}",
+                        sender.pid,
+                        msg_id,
+                        complex as u8,
+                        inline_payload.map(|p| p.len()).unwrap_or(0),
+                        pre_ool_payloads.len(),
+                        reply_port,
+                        cmd_str
+                    );
+                }
                 if let Some(reply) = outcome.reply {
                     Self::queue_parked_xpc_reply(sender, reply_port, reply, 0);
                 }
@@ -282,16 +308,30 @@ impl MachHub {
                             .name("hm-dnssd".to_string())
                             .spawn(move || {
                                 let (v4, v6) = engine.resolve_addresses(&req);
-                                if let Some(event) =
-                                    crate::services::NativeDnssdEngine::build_results_event(
-                                        &req, &v4, &v6, dest_port,
-                                    )
-                                {
+                                let built = crate::services::NativeDnssdEngine::build_results_event(
+                                    &req, &v4, &v6, dest_port,
+                                );
+                                eprintln!(
+                                    "SimDnssd: pid={} id={} host={} ev=0x{:x} v4={} v6={} built={}",
+                                    sender_pid,
+                                    req.req_id,
+                                    req.hostname,
+                                    dest_port,
+                                    v4.len(),
+                                    v6.len(),
+                                    built.as_ref().map(|b| b.len()).unwrap_or(0)
+                                );
+                                if let Some(event) = built {
                                     MachHub::global().send_kernel_notification(
                                         sender_pid, dest_port, event,
                                     );
                                 }
                             });
+                    } else {
+                        eprintln!(
+                            "SimDnssd: pid={} id={} host={} MISSING ev_port (gid={:?})",
+                            sender.pid, req.req_id, req.hostname, remote_binding.global_id
+                        );
                     }
                 }
             }
