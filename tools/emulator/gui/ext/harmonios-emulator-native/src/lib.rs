@@ -2038,10 +2038,19 @@ fn spawn_log_pipe<R: std::io::Read + Send + 'static>(reader: R, prefix: &'static
     thread::Builder::new()
         .name(format!("hm-vpm-{prefix}"))
         .spawn(move || {
+            use std::io::Write;
+            let mut log_file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(PathBuf::from(DEFAULT_IPC_DIR).join("vpm_boot.log"))
+                .ok();
             let buf = BufReader::new(reader);
             for line in buf.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
+                    if let Some(ref mut f) = log_file {
+                        let _ = writeln!(f, "[{prefix}] {trimmed}");
+                    }
                     session().append_log(trimmed.to_string());
                 }
             }

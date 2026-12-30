@@ -208,29 +208,46 @@ impl Framebuffer {
             return false;
         }
 
-        // Detect Apple MTLPixelFormatBGR10_XR ('w30r'): bits [30..32) are
-        // always 0 (top byte <= 0x3F), whereas opaque BGRA8888 pixels have
-        // alpha == 0xFF (top byte >= 0xC0).
+        // Detect Apple MTLPixelFormatBGR10_XR ('w30r') / BGRA10_XR ('w40a'):
+        // 10-bit extended-range channels B=[0..10), G=[10..20), R=[20..30)
+        // where 0.0 = 384 (0x180) and 1.0 = 894 (0x37E), and top 2 bits [30..32)
+        // may be 0x00 (BGR10_XR) or 0xC0 (2-bit alpha = 1.0).
+        // Pure XR10 black is 0x18060180 or 0xD8060180; pure XR10 white is
+        // 0x37EDFB7E or 0xF7EDFB7E.
         let is_bgr10_xr = {
-            let mut top_zero = 0u32;
-            let mut non_zero_top_byte = 0u32;
+            let mut xr_like = 0u32;
+            let mut bgra_alpha_ff = 0u32;
             let mut samples = 0u32;
             for gy in 0..8usize {
                 let sy = (gy * src_height as usize) / 8;
                 let row = &bgra[sy * stride..sy * stride + min_row];
                 for gx in 0..8usize {
                     let sx = (gx * src_width as usize) / 8;
-                    let top = row[sx * 4 + 3];
+                    let sp = sx * 4;
+                    let word = u32::from_le_bytes([
+                        row[sp],
+                        row[sp + 1],
+                        row[sp + 2],
+                        row[sp + 3],
+                    ]);
                     samples += 1;
-                    if (top & 0xC0) == 0 {
-                        top_zero += 1;
-                        if top != 0 {
-                            non_zero_top_byte += 1;
-                        }
+                    let top = row[sp + 3];
+                    if top == 0xFF {
+                        bgra_alpha_ff += 1;
+                    }
+                    let b10 = word & 0x3FF;
+                    let g10 = (word >> 10) & 0x3FF;
+                    let r10 = (word >> 20) & 0x3FF;
+                    if (350..=920).contains(&b10)
+                        && (350..=920).contains(&g10)
+                        && (350..=920).contains(&r10)
+                        && top != 0xFF
+                    {
+                        xr_like += 1;
                     }
                 }
             }
-            samples > 0 && top_zero * 10 >= samples * 9 && non_zero_top_byte > 0
+            samples > 0 && bgra_alpha_ff * 2 < samples && xr_like * 10 >= samples * 7
         };
 
         #[inline]
