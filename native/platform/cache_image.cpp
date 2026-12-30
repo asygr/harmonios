@@ -475,7 +475,8 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     [[maybe_unused]] uint8_t *bootstrap, [[maybe_unused]] const HmTargetDescriptor *target,
     [[maybe_unused]] const HmObjcAotMapping *objc, [[maybe_unused]] bool legacy,
     [[maybe_unused]] const HmLazyExecSegment *lazyExec = nullptr,
-    [[maybe_unused]] size_t lazyExecCount = 0)
+    [[maybe_unused]] size_t lazyExecCount = 0,
+    [[maybe_unused]] bool timeShared = false)
 {
     HmCacheImage image;
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
@@ -611,7 +612,8 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         }
 #else
         const bool skipLazyExecProtect = !legacy && !r.original && ((r.protection & 4) != 0);
-        if (!skipLazyExecProtect && mprotect(base + r.start, r.size, r.protection)) {
+        const bool skipTimeSharedWritable = timeShared && !r.original && ((r.protection & 2) != 0);
+        if (!skipLazyExecProtect && !skipTimeSharedWritable && mprotect(base + r.start, r.size, r.protection)) {
             image.error = "cache-data-final-protection-failed"; return image;
         }
 #endif
@@ -1008,9 +1010,10 @@ HmCacheImage hm_prepare_cache_image()
 #endif
 }
 HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase, const HmTargetDescriptor *target,
-    const HmObjcAotMapping *objc, const HmLazyExecSegment *lazyExec, size_t lazyExecCount)
+    const HmObjcAotMapping *objc, const HmLazyExecSegment *lazyExec, size_t lazyExecCount,
+    bool timeShared)
 {
-    return PrepareCacheView(cacheBase, bootstrapBase, target, objc, false, lazyExec, lazyExecCount);
+    return PrepareCacheView(cacheBase, bootstrapBase, target, objc, false, lazyExec, lazyExecCount, timeShared);
 }
 
 void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages)
@@ -1039,6 +1042,18 @@ void hm_cache_set_record_hot_clusters(HmCacheImage &image, bool record)
     if (image.memory && image.memory->dataPager) {
         image.memory->dataPager->SetRecordHotClusters(record);
     }
+}
+
+void hm_cache_set_data_time_shared(HmCacheImage &image, bool enabled)
+{
+    if (image.memory && image.memory->dataPager) {
+        image.memory->dataPager->SetTimeShared(enabled);
+    }
+}
+
+HmDataPager *hm_cache_data_pager(const HmCacheImage &image)
+{
+    return (image.memory && image.memory->dataPager) ? image.memory->dataPager.get() : nullptr;
 }
 
 bool hm_cache_adopt_prewarmed_pager(HmCacheImage &image, std::unique_ptr<HmDataPager> pager)
@@ -1171,8 +1186,17 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
         if (error[0]) return error;
         return !image.dataPackRequired && std::strcmp(detail, "cache-data-not-staged") == 0 ? "" : detail;
     }
-    for (const auto &range : ranges)
+    for (const auto &range : ranges) {
+        if (dataPager.IsTimeShared() && (range.protection & 2) != 0) continue;
         dataPager.MarkLoaded(range.start, range.size, range.protection);
+    }
+    if (dataPager.IsTimeShared()) {
+        for (const auto &ew : image.timeSharedWritables) {
+            if (!dataPager.Contains(reinterpret_cast<uint64_t>(image.base) + ew.offset, ew.size)) {
+                (void)dataPager.RegisterExtraWritable(ew.offset, ew.size, ew.fd, ew.fileOffset, ew.filesz, ew.prot);
+            }
+        }
+    }
     for (const auto &le : image.memory->lazyExec) {
         dataPager.MarkLoaded(le.start, le.size, 5);
         dataPager.RegisterExecRange(reinterpret_cast<uint64_t>(image.base) + le.start, le.size);

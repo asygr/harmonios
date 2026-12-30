@@ -221,24 +221,27 @@ void HmDataPager::Reset() {
         registered_ = false;
     }
     WaitReclaimIdle();
-    for (const auto &mapping : mappings_) {
-        if (mapping.sparseMemfdMapped) {
-            mmap(base_ + mapping.start, static_cast<size_t>(mapping.size),
-                 PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            continue;
-        }
-        const size_t total = mapping.loaded.size();
-        size_t i = 0;
-        while (i < total) {
-            while (i < total && mapping.loaded[i] != 2) ++i;
-            if (i >= total) break;
-            const size_t runStart = i;
-            while (i < total && mapping.loaded[i] == 2) ++i;
-            mmap(base_ + mapping.start + runStart * PAGE, (i - runStart) * PAGE,
-                 PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (!timeSharedMode_) {
+        for (const auto &mapping : mappings_) {
+            if (mapping.sparseMemfdMapped) {
+                mmap(base_ + mapping.start, static_cast<size_t>(mapping.size),
+                     PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                continue;
+            }
+            const size_t total = mapping.loaded.size();
+            size_t i = 0;
+            while (i < total) {
+                while (i < total && mapping.loaded[i] != 2) ++i;
+                if (i >= total) break;
+                const size_t runStart = i;
+                while (i < total && mapping.loaded[i] == 2) ++i;
+                mmap(base_ + mapping.start + runStart * PAGE, (i - runStart) * PAGE,
+                     PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            }
         }
     }
     mappings_.clear();
+    extraWritables_.clear();
     execRanges_.clear();
     lastExecTrimSec_.store(0, std::memory_order_relaxed);
     if (fd_ >= 0) close(fd_);
@@ -600,7 +603,8 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     // Whole-mapping lazy load for zero-rebase pure read-only mappings:
     // Untouched mappings consume 0 VMAs; once touched, map the whole mapping in
     // ONE single `packFd` VMA with 0 disk writes and 4 KiB hardware demand paging.
-    if (m.slidePage == 0 && targetPerm == PROT_READ && packFd >= 0 && !verifyCrc) {
+    const bool allowImmutablePack = !timeSharedMode_ || ((m.maximum & PROT_WRITE) == 0);
+    if (allowImmutablePack && m.slidePage == 0 && targetPerm == PROT_READ && packFd >= 0 && !verifyCrc) {
         bool allUnloadedRo = true;
         for (size_t i = 0; i < totalPages; ++i) {
             if (m.loaded[i] != 0 || m.permissions[i] != PROT_READ) {
@@ -685,8 +689,10 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     }
 
     // Level 0: Direct file-backed MAP_PRIVATE | MAP_FIXED mapping for clean clusters.
+    // In time-shared mode, any mapping that can ever be written MUST go through
+    // per-process `backingFd_` (`MAP_SHARED`) so writes persist across slot swaps.
     bool mappedSharedClean = false;
-    if (!anyRebased && packFd >= 0 && !verifyCrc) {
+    if (allowImmutablePack && !anyRebased && packFd >= 0 && !verifyCrc) {
         const off_t packOff = static_cast<off_t>(m.dataOffset + clusterStart * PAGE);
         void *mappedAddr = mmap(clusterAddr, static_cast<size_t>(clusterBytes),
             targetPerm, MAP_PRIVATE | MAP_FIXED, packFd, packOff);
@@ -845,6 +851,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                 if (m.sparseMemfdMapped) {
                     if (mprotect(clusterAddr, static_cast<size_t>(clusterBytes), targetPerm) == 0) {
                         mappedViaBacking = true;
+                        m.backingTouched = true;
                         dirtySinceSync_.store(true, std::memory_order_release);
                         gSparseMprotHits.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -853,6 +860,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                         targetPerm, MAP_SHARED | MAP_FIXED, backingFd_, static_cast<off_t>(fileOff));
                     if (mappedAddr != MAP_FAILED) {
                         mappedViaBacking = true;
+                        m.backingTouched = true;
                         dirtySinceSync_.store(true, std::memory_order_release);
                     } else {
                         const int err = errno;
@@ -1085,4 +1093,138 @@ uint32_t HmDataPager::Protect(uint64_t address, uint64_t size, uint32_t protecti
         at = runEnd;
     }
     return 0;
+}
+
+namespace {
+std::atomic<uint64_t> gTimeShareSwaps {0};
+std::atomic<uint64_t> gTimeShareSwapUs {0};
+std::atomic<uint64_t> gTimeShareSwapMaps {0};
+} // namespace
+
+void HmDataPager::SetTimeShared(bool enabled) {
+    timeSharedMode_ = enabled;
+    if (enabled) {
+        ephemeralAnon_ = false;
+    }
+}
+
+void HmDataPager::GetTimeShareStats(uint64_t &swaps, uint64_t &totalUs, uint64_t &maps) {
+    swaps = gTimeShareSwaps.load(std::memory_order_relaxed);
+    totalUs = gTimeShareSwapUs.load(std::memory_order_relaxed);
+    maps = gTimeShareSwapMaps.load(std::memory_order_relaxed);
+}
+
+bool HmDataPager::RegisterExtraWritable(uint64_t offset, uint64_t size, int fd,
+    uint64_t fileOffset, uint64_t filesz, uint32_t prot) {
+    if (!base_ || backingFd_ < 0 || !backingSparse_ || size == 0 || offset + size > span_) return false;
+    // Write initial bytes (file contents + zero BSS) into backingFd_ at `offset`.
+    std::vector<uint8_t> buf(static_cast<size_t>(std::min<uint64_t>(size, 256 * 1024)), 0);
+    uint64_t pos = 0;
+    while (pos < size) {
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(buf.size(), size - pos));
+        if (fd >= 0 && pos < filesz) {
+            const size_t readLen = static_cast<size_t>(std::min<uint64_t>(chunk, filesz - pos));
+            if (!Read(fd, fileOffset + pos, buf.data(), readLen)) return false;
+            if (readLen < chunk) std::memset(buf.data() + readLen, 0, chunk - readLen);
+        } else {
+            std::memset(buf.data(), 0, chunk);
+        }
+        if (!PwriteAll(backingFd_, buf.data(), chunk, static_cast<off_t>(offset + pos))) return false;
+        pos += chunk;
+    }
+    if (mmap(base_ + offset, static_cast<size_t>(size), static_cast<int>(prot),
+             MAP_SHARED | MAP_FIXED, backingFd_, static_cast<off_t>(offset)) == MAP_FAILED) {
+        return false;
+    }
+    extraWritables_.push_back({offset, size, prot});
+    return true;
+}
+
+void HmDataPager::WipeSlot() {
+    if (!base_) return;
+    for (auto &m : mappings_) {
+        bool anyLoaded = m.backingTouched || m.sparseMemfdMapped;
+        if (!anyLoaded) {
+            for (uint8_t st : m.loaded) {
+                if (st == 2) { anyLoaded = true; break; }
+            }
+        }
+        if (!anyLoaded) continue;
+        (void)mmap(base_ + m.start, static_cast<size_t>(m.size), PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        m.sparseMemfdMapped = false;
+    }
+    for (const auto &ew : extraWritables_) {
+        (void)mmap(base_ + ew.start, static_cast<size_t>(ew.size), PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    }
+}
+
+bool HmDataPager::SwapInFrom(HmDataPager *prev) {
+    if (prev == this) return true;
+    if (!base_ || backingFd_ < 0 || !backingSparse_) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t mapOps = 0;
+    const size_t n = mappings_.size();
+    for (size_t i = 0; i < n; ++i) {
+        auto &curM = mappings_[i];
+        const bool curTouched = curM.backingTouched;
+        const bool prevTouched = (prev && i < prev->mappings_.size()) ? prev->mappings_[i].backingTouched : false;
+        if (!curTouched && !prevTouched) continue;
+        if (curTouched) {
+            void *addr = base_ + curM.start;
+            if (mmap(addr, static_cast<size_t>(curM.size), PROT_NONE,
+                     MAP_SHARED | MAP_FIXED, backingFd_, static_cast<off_t>(curM.start)) == MAP_FAILED) {
+                return false;
+            }
+            curM.sparseMemfdMapped = true;
+            ++mapOps;
+            const size_t totalPages = curM.loaded.size();
+            size_t p = 0;
+            while (p < totalPages) {
+                while (p < totalPages && curM.loaded[p] == 0) ++p;
+                if (p >= totalPages) break;
+                const uint8_t perm = curM.permissions[p];
+                const size_t runStart = p;
+                while (p < totalPages && curM.loaded[p] != 0 && curM.permissions[p] == perm) ++p;
+                if (perm != PROT_NONE) {
+                    if (mprotect(base_ + curM.start + runStart * PAGE,
+                                 (p - runStart) * PAGE, perm) != 0) {
+                        return false;
+                    }
+                    ++mapOps;
+                }
+            }
+        } else {
+            if (mmap(base_ + curM.start, static_cast<size_t>(curM.size), PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+                return false;
+            }
+            curM.sparseMemfdMapped = false;
+            ++mapOps;
+        }
+    }
+    for (const auto &ew : extraWritables_) {
+        if (mmap(base_ + ew.start, static_cast<size_t>(ew.size), static_cast<int>(ew.prot),
+                 MAP_SHARED | MAP_FIXED, backingFd_, static_cast<off_t>(ew.start)) == MAP_FAILED) {
+            return false;
+        }
+        ++mapOps;
+    }
+    const auto us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    const uint64_t count = gTimeShareSwaps.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t sumUs = gTimeShareSwapUs.fetch_add(us, std::memory_order_relaxed) + us;
+    const uint64_t sumMaps = gTimeShareSwapMaps.fetch_add(mapOps, std::memory_order_relaxed) + mapOps;
+    if (count == 1 || count == 10 || count == 100 || (count % 500) == 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
+            "TimeShareSwap #%{public}llu curUs=%{public}llu avgUs=%{public}llu maps=%{public}zu avgMaps=%{public}llu",
+            static_cast<unsigned long long>(count),
+            static_cast<unsigned long long>(us),
+            static_cast<unsigned long long>(sumUs / count),
+            mapOps,
+            static_cast<unsigned long long>(sumMaps / count));
+    }
+    return true;
 }

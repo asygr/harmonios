@@ -42,7 +42,7 @@ void HmDataPager::WaitReclaimIdle() {
 
 size_t HmDataPager::ReclaimPagesBg(int advice, size_t maxBytes, bool allowSync, bool &completedSweep) {
     completedSweep = false;
-    if (closing_.load(std::memory_order_acquire) || !base_ || maxBytes == 0) return 0;
+    if (closing_.load(std::memory_order_acquire) || !base_ || maxBytes == 0 || timeSharedMode_) return 0;
 
     std::vector<ReclaimRun> runs;
     int backingFdLocal = -1;

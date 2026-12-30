@@ -152,6 +152,18 @@ public:
     void SetEphemeralAnon(bool ephemeral);
     void SetForeground(bool foreground);
     void SetRecordHotClusters(bool record);
+    void SetTimeShared(bool enabled);
+    bool IsTimeShared() const { return timeSharedMode_; }
+    // Swap the shared VA slot's __DATA PTEs from `prev` (which may be nullptr)
+    // to `this`. Caller MUST hold the slot's exclusive execution mutex so no
+    // guest thread in this slot is executing.
+    bool SwapInFrom(HmDataPager *prev);
+    void WipeSlot();
+    // Copy initial bytes of any ELF PF_W PT_LOAD segment not covered by
+    // cache-data.pack into backingFd_ so it is isolated per process across swaps.
+    bool RegisterExtraWritable(uint64_t offset, uint64_t size, int fd,
+        uint64_t fileOffset, uint64_t filesz, uint32_t prot);
+    static void GetTimeShareStats(uint64_t &swaps, uint64_t &totalUs, uint64_t &maps);
     bool IsAttached() const { return base_ != nullptr && index_ != nullptr; }
     static size_t RecordedHotClusterCount();
     static std::vector<HmHotCluster> SnapshotHotClusters(size_t maxCount = 512);
@@ -178,6 +190,7 @@ private:
         uint64_t start, size, dataOffset, maximum, slidePage, valueAdd, startsOffset, startsCount, crcOffset;
         std::vector<uint8_t> permissions, loaded;
         bool sparseMemfdMapped = false;
+        bool backingTouched = false;
     };
     struct ReclaimRun {
         uint8_t *addr = nullptr;
@@ -202,11 +215,18 @@ private:
     uint64_t span_ = 0, preferred_ = 0, pages_ = 0, clusterPages_ = 8, clusterPagesOverride_ = 0;
     bool ephemeralAnon_ = false;
     bool recordHotClusters_ = false;
+    bool timeSharedMode_ = false;
     uint64_t sharedCleanClusters_ = 0, rebasedMemfdClusters_ = 0, anonFallbackClusters_ = 0;
     Signer signer_ = nullptr;
     std::shared_ptr<const HmDataIndex> index_;
     const char *error_ = "";
+    struct ExtraWritable {
+        uint64_t start = 0;
+        uint64_t size = 0;
+        uint32_t prot = 0;
+    };
     std::vector<Mapping> mappings_;
+    std::vector<ExtraWritable> extraWritables_;
     std::vector<std::pair<uint64_t, uint64_t>> execRanges_;
     std::atomic<uint64_t> lastExecTrimSec_ {0};
 

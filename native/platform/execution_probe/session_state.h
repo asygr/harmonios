@@ -13,6 +13,7 @@
 #include <pthread.h>
 struct HmCacheImage;
 struct HmProcess;
+class HmDataPager;
 namespace hm::probe { struct GuestTouchEvent; }
 struct HmTouchQueue;
 extern "C" HmTouchQueue *hm_touch_queue_create(void);
@@ -25,6 +26,7 @@ extern "C" bool hm_touch_queue_front(HmTouchQueue *, hm::probe::GuestTouchEvent 
 extern "C" void hm_touch_queue_clear(HmTouchQueue *);
 namespace hm::graphics { struct RendererSessionState; struct GuestSurfaceState; }
 namespace hm::exec { class InterpretedCodeRegistry; }
+class HmDataPager;
 namespace hm::probe {
 struct GuestWorkers;
 struct GuestTouchEvent { int32_t type; int32_t pointerId; double x, y; uint64_t timestampNs; };
@@ -442,6 +444,9 @@ struct GuestSessionState {
     std::vector<std::string> customArgv;
     std::vector<std::string> customEnvp;
     bool execReplaced = false;
+    // Same-VA Time-Shared Cache Slot binding (-1 = dedicated slot).
+    int timeSharedSlot = -1;
+    ::HmDataPager *timeSharedPager = nullptr;
 
 };
 GuestSessionState &CurrentSession() noexcept;
