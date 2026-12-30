@@ -373,25 +373,6 @@ impl State {
                     };
                     (avail, is_eof, None)
                 };
-                if let Some(matched) = sock_fflags {
-                    static SWL_LOG: AtomicU32 = AtomicU32::new(0);
-                    if SWL_LOG.fetch_add(1, Ordering::Relaxed) < 15 {
-                        let msg = format!(
-                            "[kevent] pid={} EVFILT_SOCK fire wl={workloop:#x} fd={} fflags={:#x} eof={}\n",
-                            process.pid, reg.ident, matched, is_eof
-                        );
-                        console_log(process, &msg);
-                    }
-                } else if filter == EVFILT_WRITE {
-                    static WWL_LOG: AtomicU32 = AtomicU32::new(0);
-                    if WWL_LOG.fetch_add(1, Ordering::Relaxed) < 10 {
-                        let msg = format!(
-                            "[kevent] pid={} EVFILT_WRITE fire wl={workloop:#x} fd={} avail={} eof={}\n",
-                            process.pid, reg.ident, avail, is_eof
-                        );
-                        console_log(process, &msg);
-                    }
-                }
                 let mut bytes = reg.raw_event;
                 bytes[8..10].copy_from_slice(&filter.to_le_bytes());
                 if let Some(matched) = sock_fflags {

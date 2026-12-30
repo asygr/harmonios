@@ -306,22 +306,6 @@ fn dispatch_changes(
         } else {
             apply()
         };
-        if matches!(note.filter, EVFILT_READ | EVFILT_WRITE | EVFILT_SOCK) && process.pid > 50 {
-            static RWREG_LOG: AtomicU32 = AtomicU32::new(0);
-            if RWREG_LOG.fetch_add(1, Ordering::Relaxed) < 30 {
-                let msg = format!(
-                    "[kevent] pid={} filt={} wl={:#x} fd={} flags={:#x} fflags={:#x} res={:?}\n",
-                    process.pid,
-                    note.filter,
-                    if workloop { frame.arguments[0] } else { 0 },
-                    note.ident,
-                    note.flags,
-                    note.fflags,
-                    result
-                );
-                console_log(process, &msg);
-            }
-        }
         if note.filter == EVFILT_WORKLOOP {
             let wl_cmd = note.fflags & NOTE_WL_COMMANDS_MASK;
             if matches!(wl_cmd, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE) {

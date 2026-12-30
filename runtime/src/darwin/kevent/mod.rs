@@ -423,14 +423,6 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn console_log(process: &Process, msg: &str) {
-    if let Some(console) = process.console {
-        unsafe {
-            console(process.host_context, 2, msg.as_ptr(), msg.len());
-        }
-    }
-}
-
 fn reg_filter(raw_event: &[u8; KEVENT_QOS_SIZE]) -> i16 {
     i16::from_le_bytes(raw_event[8..10].try_into().unwrap())
 }
