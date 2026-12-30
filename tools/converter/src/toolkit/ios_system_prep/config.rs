@@ -2,7 +2,7 @@ use super::super::{ipsw_fs, Result};
 use std::fs;
 use std::path::Path;
 
-pub(super) const LAUNCHD_PRUNE_VERSION: &str = "p1-2-v13\n";
+pub(super) const LAUNCHD_PRUNE_VERSION: &str = "p1-2-v14\n";
 pub(super) const REGISTRY_VERSION_PHONE: &str = "6\n";
 
 pub(super) const WATCH_KEEP_LABELS: &[&str] = &["com.apple.Carousel"];
@@ -108,6 +108,24 @@ pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
     // metadata through `com.apple.linkd.registry` / `.autoShortcut`; without linkd every
     // widget/control extension traps with `nilError` and widgets render blank.
     "com.apple.linkd",
+    // Keep user-space auth, account, and device identity services enabled on demand.
+    "com.apple.absd",
+    "com.apple.adid",
+    "com.apple.akd",
+    "com.apple.amsaccountsd",
+    "com.apple.appleaccountd",
+    "com.apple.appleidsetupd",
+    "com.apple.appstored",
+    "com.apple.apsd",
+    "com.apple.cdpd",
+    "com.apple.cloudd",
+    "com.apple.ctkd",
+    "com.apple.fairplaydeviceidentityd",
+    "com.apple.followupd",
+    "com.apple.identityservicesd",
+    "com.apple.imagent",
+    "com.apple.itunesstored",
+    "com.apple.syncdefaultsd",
 ];
 
 pub const LAUNCHD_DISABLED_LABELS: &[&str] = &[
@@ -211,29 +229,15 @@ pub const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.telephonyutilities.callservicesd",
     "com.apple.callverificationd",
     "com.apple.voicemail.vmd",
-    "com.apple.identityservicesd",
-    "com.apple.imagent",
     "com.apple.transparencyd",
     "com.apple.StatusKitAgent",
     "com.apple.sociallayerd",
     "com.apple.cmfsyncagent",
-    "com.apple.cloudd",
-    "com.apple.apsd",
-    "com.apple.syncdefaultsd",
     "com.apple.backupd",
-    "com.apple.appleaccountd",
-    "com.apple.appleidsetupd",
-    "com.apple.akd",
-    "com.apple.cdpd",
     "com.apple.ind",
-    "com.apple.followupd",
     "com.apple.ndoagent",
     "com.apple.devicecheckd",
-    "com.apple.adid",
     "com.apple.amsengagementd",
-    "com.apple.amsaccountsd",
-    "com.apple.appstored",
-    "com.apple.itunesstored",
     "com.apple.bookassetd",
     "com.apple.jetpackassetd",
     "com.apple.watchlistd",
