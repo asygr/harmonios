@@ -243,6 +243,15 @@ pub(super) fn add_virtual_services(reg: &mut SimRegistry) {
             ));
             reg.nodes[platform].children.push(idx);
         }
+        let avp = hid::hinge::AVP_RELAY_USAGE;
+        if reg.duo_panels.is_some() && !has_hid_usage(reg, avp.page, avp.usage) {
+            top += 1;
+            let idx = reg.nodes.len();
+            reg.nodes.push(make_hid_event_service_node(
+                top, platform, "avp", "CLAVPMonitor", avp.page, avp.usage, false,
+            ));
+            reg.nodes[platform].children.push(idx);
+        }
         if !has_hid_usage(reg, USAGE_PAGE_SENSOR, USAGE_DEVICE_ORIENTATION) {
             top += 1;
             let idx = reg.nodes.len();

@@ -337,6 +337,7 @@ vertex DuoFoldVertexOut duoFoldVert(
 ) {
     DuoFoldVertexOut out;
     float side = in.meta.x;
+    float matId = in.meta.y;
     float lx = in.pos.x * u.halfW;
     float ly = in.pos.y * u.halfH;
     float lz = in.pos.z * u.thickness;
@@ -349,7 +350,39 @@ vertex DuoFoldVertexOut duoFoldVert(
     float wny = n.y;
     float wnz = n.z;
 
-    if (side < 0.5) {
+    // Smooth cylindrical flexible-OLED hinge bend (16-segment curved spine, C1-continuous with rigid wings)
+    float zone = 0.085 * u.halfW;
+    float halfPhi = u.foldRad * 0.5;
+    float rightTilt = atan2(u.sinR, u.cosR);
+    float leftAngle = atan2(u.sinL, u.cosL);
+    float theta0 = (rightTilt - leftAngle) * 0.5;
+    bool useArc = (matId < 0.5) && (halfPhi > 0.004);
+
+    if (useArc) {
+        float R = zone / halfPhi;
+        float t = clamp(lx / max(0.0001, zone), -1.0, 1.0);
+        float ang = theta0 + t * halfPhi;
+        float ax = R * (sin(ang) - sin(theta0));
+        float az = R * (cos(theta0) - cos(ang));
+        if (lx > zone) {
+            float wing = lx - zone;
+            wx = u.spineX + ax + wing * u.cosR;
+            wz = u.spineZ + az + wing * u.sinR;
+            wnx = -u.sinR;
+            wnz = u.cosR;
+        } else if (lx < -zone) {
+            float wing = lx + zone;
+            wx = u.spineX + ax + wing * u.cosL;
+            wz = u.spineZ + az - wing * u.sinL;
+            wnx = u.sinL;
+            wnz = u.cosL;
+        } else {
+            wx = u.spineX + ax;
+            wz = u.spineZ + az;
+            wnx = -sin(ang);
+            wnz = cos(ang);
+        }
+    } else if (side < 0.5) {
         // Right half: rotates inward toward +Z by +rightTilt
         wx = u.spineX + lx * u.cosR - lz * u.sinR;
         wz = u.spineZ + lx * u.sinR + lz * u.cosR;
@@ -374,18 +407,63 @@ vertex DuoFoldVertexOut duoFoldVert(
         wnz = -n.x * midSin + n.z * midCos;
     }
 
-    float rx = wx * u.cosRoll + wy * u.sinRoll;
-    float ry = -wx * u.sinRoll + wy * u.cosRoll;
-    float rnx = wnx * u.cosRoll + wny * u.sinRoll;
-    float rny = -wnx * u.sinRoll + wny * u.cosRoll;
-    float w = max(0.35, u.camD - wz);
+    // Subtle x86sim defaultView studio pitch (+7° * sin(foldRad)) during mid-fold, 0° when flat
+    float pitch = 0.122 * sin(u.foldRad);
+    float cp = cos(pitch);
+    float sp = sin(pitch);
+    float py = wy * cp - wz * sp;
+    float pz = wy * sp + wz * cp;
+    float pny = wny * cp - wnz * sp;
+    float pnz = wny * sp + wnz * cp;
+
+    float rx = wx * u.cosRoll + py * u.sinRoll;
+    float ry = -wx * u.sinRoll + py * u.cosRoll;
+    float rnx = wnx * u.cosRoll + pny * u.sinRoll;
+    float rny = -wnx * u.sinRoll + pny * u.cosRoll;
+    float w = max(0.35, u.camD - pz);
     out.position = float4(rx * u.camD * u.invStageAspect, ry * u.camD, 0.0, w);
-    out.worldPos = float3(rx, ry, wz);
-    out.worldNormal = float3(rnx, rny, wnz);
+    out.worldPos = float3(rx, ry, pz);
+    out.worldNormal = float3(rnx, rny, pnz);
     out.uv = in.uv;
     out.localXY = float2(lx, ly);
     out.meta = in.meta;
     return out;
+}
+
+static inline float studioBox(float x, float a, float b, float soft) {
+    return smoothstep(a - soft, a + soft, x) * (1.0 - smoothstep(b - soft, b + soft, x));
+}
+
+// Photo studio IBL ported from x86sim/duo3d (overhead softbox, warm left key, cool right rim)
+static inline float3 studioIbl(float3 d, float r) {
+    float s = r * r;
+    float k = 1.0 / (1.0 + 5.0 * s);
+    float e = 0.9 * s;
+    float up = d.y * 0.5 + 0.5;
+    float3 c = mix(float3(0.012, 0.012, 0.014), float3(0.085, 0.087, 0.094), smoothstep(0.2 - e, 0.9 + e, up));
+    c += float3(2.0) * k * smoothstep(0.6 - e, 0.8 + e * 0.5, d.y)
+        * studioBox(d.x, -0.55, 0.55, 0.12 + e) * studioBox(d.z, -0.2, 0.9, 0.15 + e);
+    c += float3(1.05, 1.03, 1.0) * k * smoothstep(0.75 - e, 0.9 + e * 0.2, -d.x)
+        * studioBox(d.y, -0.3, 0.65, 0.12 + e);
+    c += float3(0.42, 0.45, 0.52) * k * smoothstep(0.76 - e, 0.92 + e * 0.2, d.x)
+        * studioBox(d.y, -0.2, 0.6, 0.15 + e);
+    c += float3(0.10) * smoothstep(0.75 - e, 0.97, d.z);
+    return c + float3(0.14) * s;
+}
+
+static inline float3 linColor(float3 g) { return pow(max(g, float3(0.0)), float3(2.2)); }
+static inline float3 srgbColor(float3 l) { return pow(clamp(l, float3(0.0), float3(1.0)), float3(1.0 / 2.2)); }
+static inline float3 acesTone(float3 c) { return c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14); }
+
+static inline float3 pbrTitanium(float3 N, float3 V, float3 baseCol, float metal, float rough, float coat) {
+    float3 R = reflect(-V, N);
+    float fr = pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    float3 f0 = mix(float3(0.04), baseCol, metal);
+    float3 f = f0 + (max(float3(1.0 - rough), f0) - f0) * fr;
+    float3 col = baseCol * (1.0 - metal) * studioIbl(N, 1.0) * 1.6 + f * studioIbl(R, rough);
+    float fc = (0.04 + 0.96 * fr) * coat;
+    col = col * (1.0 - fc) + studioIbl(R, 0.06) * fc;
+    return srgbColor(acesTone(col));
 }
 
 fragment float4 duoFoldFrag(
@@ -404,27 +482,23 @@ fragment float4 duoFoldFrag(
 
     float side = in.meta.x;
     float matId = in.meta.y;
+    float3 R = reflect(-V, N);
+    float fr = pow(1.0 - max(ndotv, 0.0), 5.0);
 
-    // Studio 2-point titanium lighting (matches Xcode DeviceHub soft top-front key light)
-    float3 L1 = normalize(float3(-0.32, 0.48, 0.82));
-    float3 L2 = normalize(float3(0.55, -0.25, 0.78));
-    float diff1 = max(0.0, dot(N, L1));
-    float diff2 = max(0.0, dot(N, L2));
-    float3 H1 = normalize(L1 + V);
-    float spec1 = pow(max(0.0, dot(N, H1)), 28.0);
-
-    // Mat 1: 3D Extruded Brushed Titanium Side Wall
+    // Mat 1: 3D Extruded Brushed Natural Titanium Side Wall (with chamfer + antenna breaks)
     if (matId > 0.5 && matId < 1.5) {
         if (u.showBezel < 0.5) {
             discard_fragment();
         }
-        float edgeBevel = 1.0 - abs(in.uv.y * 2.0 - 1.0); // 0 at front/back edge, 1 at center of thickness
-        float bevelShade = mix(0.68, 1.04, smoothstep(0.0, 0.28, edgeBevel));
-        float brushed = 0.96 + 0.04 * sin(in.localXY.y * 140.0);
-        float3 baseTi = float3(0.185, 0.186, 0.198);
-        float3 litTi = baseTi * (0.58 + 0.88 * diff1 + 0.28 * diff2) * bevelShade * brushed
-            + float3(0.18, 0.185, 0.20) * spec1;
-        return float4(litTi, 1.0);
+        float edgeBevel = 1.0 - abs(in.uv.y * 2.0 - 1.0);
+        float bevelShade = mix(0.62, 1.06, smoothstep(0.0, 0.25, edgeBevel));
+        float brushed = 0.96 + 0.04 * sin(in.localXY.y * 160.0);
+        float normY = abs(in.localXY.y) / max(0.001, u.halfH);
+        bool isAntenna = (abs(normY - 0.82) < 0.014);
+        float3 baseTi = isAntenna ? float3(0.09, 0.092, 0.10) : float3(0.42, 0.43, 0.46) * bevelShade * brushed;
+        float metal = isAntenna ? 0.15 : 0.92;
+        float rough = isAntenna ? 0.48 : 0.22;
+        return float4(pbrTitanium(N, V, baseTi, metal, rough, 0.35), 1.0);
     }
 
     // Mat 3: Cylindrical Titanium Hinge Barrel
@@ -432,10 +506,7 @@ fragment float4 duoFoldFrag(
         if (u.showBezel < 0.5) {
             discard_fragment();
         }
-        float3 baseTi = float3(0.175, 0.178, 0.192);
-        float3 litTi = baseTi * (0.52 + 0.95 * diff1 + 0.30 * diff2)
-            + float3(0.22, 0.225, 0.24) * spec1;
-        return float4(litTi, 1.0);
+        return float4(pbrTitanium(N, V, float3(0.38, 0.39, 0.42), 0.94, 0.20, 0.40), 1.0);
     }
 
     // Mat 4: Right-Edge Power / Touch ID Side Button
@@ -443,10 +514,7 @@ fragment float4 duoFoldFrag(
         if (u.showBezel < 0.5) {
             discard_fragment();
         }
-        float3 btnTi = float3(0.22, 0.225, 0.242);
-        float3 litBtn = btnTi * (0.62 + 0.85 * diff1 + 0.25 * diff2)
-            + float3(0.24, 0.245, 0.26) * spec1;
-        return float4(litBtn, 1.0);
+        return float4(pbrTitanium(N, V, float3(0.48, 0.49, 0.52), 0.95, 0.18, 0.45), 1.0);
     }
 
     // Mat 2: Left Half Back Face = Outer Cover Display (faces camera when folded!)
@@ -462,15 +530,13 @@ fragment float4 duoFoldFrag(
 
         // Brushed titanium hinge rail on the spine edge (localXY.x near 0)
         float distFromSpine = abs(in.localXY.x);
-        float3 rimCol = float3(0.255, 0.258, 0.272) * (0.85 + 0.25 * diff1)
-            + float3(0.09, 0.092, 0.10) * spec1;
+        float3 rimCol = pbrTitanium(N, V, float3(0.46, 0.47, 0.50), 0.92, 0.22, 0.35);
         if (u.showBezel > 0.5 && distFromSpine < u.hingeRailW) {
             float tRail = distFromSpine / max(0.0001, u.hingeRailW);
             float railCurve = 0.78 + 0.34 * sin(tRail * 3.14159);
-            float3 railCol = float3(0.225, 0.226, 0.238) * railCurve;
-            // Thin dark seam between hinge rail and cover glass
+            float3 railCol = pbrTitanium(N, V, float3(0.40, 0.41, 0.44) * railCurve, 0.92, 0.24, 0.30);
             if (tRail > 0.86) {
-                railCol = mix(railCol, float3(0.06, 0.06, 0.07), (tRail - 0.86) / 0.14);
+                railCol = mix(railCol, float3(0.04, 0.04, 0.05), (tRail - 0.86) / 0.14);
             }
             return float4(railCol, 1.0);
         }
@@ -488,20 +554,18 @@ fragment float4 duoFoldFrag(
         float screenMaxX = -railW - lipW * 0.5;
         float screenMinY = -u.halfH + bezelW;
         float screenMaxY = u.halfH - bezelW;
-        float su = (screenMaxX - in.localXY.x) / max(0.0001, screenMaxX - screenMinX); // 0 at left spine -> 1 at right edge
-        float sv = (screenMaxY - in.localXY.y) / max(0.0001, screenMaxY - screenMinY); // 0 at top -> 1 at bottom
+        float su = (screenMaxX - in.localXY.x) / max(0.0001, screenMaxX - screenMinX);
+        float sv = (screenMaxY - in.localXY.y) / max(0.0001, screenMaxY - screenMinY);
 
-        // Inner screen rounded corner SDF (inset from outer bezel)
         float dScreen = dOuter + bezelW;
         float screenMask = 1.0 - smoothstep(-aa, aa, dScreen);
         if (su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0) {
             screenMask = 0.0;
         }
 
-        // Glossy dark cover glass when display is off/dimming during fold
-        float glassSheen = 0.032 * pow(max(0.0, 1.0 - ndotv), 2.2)
-            + 0.025 * exp(-pow((su - 0.35 + sv * 0.25) / 0.22, 2.0));
-        float3 glassCol = float3(0.014, 0.015, 0.019) + float3(glassSheen, glassSheen, glassSheen * 1.1);
+        // Studio Fresnel cover glass reflection (matches x86sim AFS)
+        float3 glassRefl = studioIbl(R, 0.0) * (0.04 + 0.96 * fr) * 0.28;
+        float3 glassCol = srgbColor(float3(0.004, 0.004, 0.006) + glassRefl);
 
         float3 coverScreen = glassCol;
         if (u.outerAlpha > 0.005 && screenMask > 0.001) {
@@ -509,19 +573,18 @@ fragment float4 duoFoldFrag(
             if (u.hasOuterTex > 0.5) {
                 texCol = outerTex.sample(samp, clamp(float2(su, sv), float2(0.0), float2(1.0))).rgb;
             } else {
-                // Live fold from unfolded: project the right half of the wide-fold inner screen
-                // (4x4 icons + right vertical Dock) onto the cover display instead of black.
                 float2 rightHalfUv = applyRotUv(clamp(float2(0.5 + su * 0.5, sv), float2(0.0), float2(1.0)), u.innerRotMode);
                 texCol = innerTex.sample(samp, rightHalfUv).rgb;
             }
-            coverScreen = mix(glassCol, texCol, u.outerAlpha);
+            float3 litPic = srgbColor(linColor(texCol) + glassRefl * 0.65);
+            coverScreen = mix(glassCol, litPic, u.outerAlpha);
         }
-        float3 bezelCol = float3(0.015, 0.015, 0.018);
+        float3 bezelCol = srgbColor(float3(0.003, 0.003, 0.005) + glassRefl * 0.55);
         float3 col = mix(bezelCol, coverScreen, screenMask);
         return float4(col, 1.0);
     }
 
-    // Mat 0: Inner Display Front Face (Right Half side=0, Left Half side=1)
+    // Mat 0: Inner Display Front Face (Curved flexible OLED across both halves)
     bool isLeft = (side > 0.5);
     float dOuter = sdRoundedHalf(in.localXY, u.halfW, u.halfH, u.cornerR, 0.0, isLeft);
     if (dOuter > 0.001) {
@@ -531,47 +594,38 @@ fragment float4 duoFoldFrag(
     float bezelW = (u.showBezel > 0.5) ? u.bezelTotal : 0.0;
     float lipW = (u.showBezel > 0.5) ? u.bezelLip : 0.0;
 
-    // Exclude the spine edge (localXY.x == 0) from bezel/lip so the two halves join seamlessly!
     float distSpine = abs(in.localXY.x);
     float distOuterX = u.halfW - distSpine;
     float distOuterY = u.halfH - abs(in.localXY.y);
     float distToOuterEdge = min(distOuterX, distOuterY);
 
-    // Outer boundary distance excluding spine (top, bottom, outer vertical edge, and rounded outer corners)
     float dEdgeOuter = (distOuterX < u.cornerR && distOuterY < u.cornerR)
         ? dOuter
         : -distToOuterEdge;
 
     // Metallic outer titanium lip on top/bottom/outer edges (never on spine!)
     if (u.showBezel > 0.5 && dEdgeOuter > -lipW) {
-        float3 rimCol = float3(0.26, 0.265, 0.28) * (0.82 + 0.28 * diff1)
-            + float3(0.11, 0.112, 0.12) * spec1;
-        return float4(rimCol, 1.0);
+        return float4(pbrTitanium(N, V, float3(0.46, 0.47, 0.50), 0.92, 0.22, 0.35), 1.0);
     }
 
-    // Inner live screen mask (inset on outer/top/bottom, flush at spine x=0)
     float dScreen = dEdgeOuter + bezelW;
     float screenMask = 1.0 - smoothstep(-aa, aa, dScreen);
 
-    // Map localXY cleanly into full inner screen UV [0..1, 0..1]
     float usableW = max(0.0001, u.halfW - bezelW);
     float usableH = max(0.0001, u.halfH - bezelW);
     float iu = 0.5 + clamp(in.localXY.x / usableW, -1.0, 1.0) * 0.5;
     float iv = 0.5 - clamp(in.localXY.y / usableH, -1.0, 1.0) * 0.5;
     float2 sampleUv = applyRotUv(float2(iu, iv), u.innerRotMode);
-    float3 screenCol = innerTex.sample(samp, sampleUv).rgb;
+    float3 screenLin = linColor(innerTex.sample(samp, sampleUv).rgb);
 
-    // Subtle Xcode crease AO & leaf shading proportional to sin(foldRad)
+    // Curved OLED crease ambient occlusion + x86sim Fresnel cover-glass studio reflection
     float sinFold = sin(u.foldRad);
-    float creaseBand = exp(-pow(distSpine / max(0.001, u.halfW * 0.085), 1.6));
-    float creaseAo = 1.0 - creaseBand * 0.30 * sinFold;
-    float leafShade = isLeft ? (1.0 - 0.10 * sinFold) : (1.0 - 0.04 * sinFold);
-    float glassHighlight = isLeft
-        ? exp(-pow((distSpine / max(0.001, u.halfW) - 0.28) / 0.18, 2.0)) * 0.055 * sinFold
-        : 0.0;
-    screenCol = screenCol * creaseAo * leafShade + float3(glassHighlight);
+    float creaseBand = exp(-pow(distSpine / max(0.001, u.halfW * 0.09), 1.8));
+    float creaseAo = 1.0 - creaseBand * 0.22 * sinFold;
+    float3 glassRefl = studioIbl(R, 0.0) * (0.04 + 0.96 * fr) * 0.26 * (0.15 + 0.85 * sinFold);
+    float3 screenCol = srgbColor(screenLin * creaseAo + glassRefl);
 
-    float3 bezelCol = float3(0.012, 0.012, 0.015);
+    float3 bezelCol = srgbColor(float3(0.003, 0.003, 0.005) + glassRefl * 0.5);
     float3 finalCol = mix(bezelCol, screenCol, screenMask);
     return float4(finalCol, 1.0);
 }
@@ -642,17 +696,38 @@ fn build_duo_case_mesh() -> Vec<DuoFoldVertex> {
         let side = if is_left { 1.0 } else { 0.0 };
         let sign = if is_left { -1.0f32 } else { 1.0f32 };
 
-        // 1. Front face (z = 0, normal = +Z, matId = 0)
-        //    Right half: x in [0, 1]; Left half: x in [-1, 0]
+        // 1. Front face (z = 0, normal = +Z, matId = 0):
+        //    Subdivide the inner hinge zone (|x| <= 0.085) into 8 smooth strips per half
+        //    (16 total across the spine) so the flexible OLED curves smoothly like x86sim's V68.
         let x0 = if is_left { -1.0 } else { 0.0 };
         let x1 = if is_left { 0.0 } else { 1.0 };
-        push_quad(
-            verts,
-            DuoFoldVertex { pos: [x0, -1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0], meta: [side, 0.0] },
-            DuoFoldVertex { pos: [x1, -1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 1.0], meta: [side, 0.0] },
-            DuoFoldVertex { pos: [x1,  1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0], meta: [side, 0.0] },
-            DuoFoldVertex { pos: [x0,  1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], meta: [side, 0.0] },
-        );
+        let hinge_zone = 0.085f32;
+        let hinge_segs = 8usize;
+        let mut xs: Vec<f32> = Vec::with_capacity(hinge_segs + 2);
+        if is_left {
+            xs.push(-1.0);
+            for i in 0..=hinge_segs {
+                xs.push(-hinge_zone * (1.0 - i as f32 / hinge_segs as f32));
+            }
+        } else {
+            for i in 0..=hinge_segs {
+                xs.push(hinge_zone * (i as f32 / hinge_segs as f32));
+            }
+            xs.push(1.0);
+        }
+        for pair in xs.windows(2) {
+            let xa = pair[0];
+            let xb = pair[1];
+            let ua = (xa - x0) / (x1 - x0);
+            let ub = (xb - x0) / (x1 - x0);
+            push_quad(
+                verts,
+                DuoFoldVertex { pos: [xa, -1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [ua, 1.0], meta: [side, 0.0] },
+                DuoFoldVertex { pos: [xb, -1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [ub, 1.0], meta: [side, 0.0] },
+                DuoFoldVertex { pos: [xb,  1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [ub, 0.0], meta: [side, 0.0] },
+                DuoFoldVertex { pos: [xa,  1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [ua, 0.0], meta: [side, 0.0] },
+            );
+        }
 
         // 2. Back face (z = -1, normal = -Z):
         //    Left half back face is the Cover Display (matId = 2);

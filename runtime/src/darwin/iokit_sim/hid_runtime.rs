@@ -460,24 +460,38 @@ pub(super) fn schedule_hinge_sample() {
                 let mut previous: Option<(u64, f64)> = None;
                 while rx.recv().is_ok() {
                     let angle = f64::from(DUO_HINGE_ANGLE_MILLIDEG.load(Ordering::Acquire)) / 1000.;
-                    let pending = {
+                    let pending_list = {
                         let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
-                        let Some(svc) = hid.services.iter_mut().find(|s| {
+                        let mut out = Vec::with_capacity(2);
+                        if let Some(svc) = hid.services.iter_mut().find(|s| {
                             hid::hinge::USAGE.matches(s.usage_page, s.usage)
-                        }) else { continue };
-                        let ts = mach_time_of(&mut svc.input_time_ns, 0);
-                        let now = svc.input_time_ns;
-                        let speed = previous.map_or(0., |(t, a)| {
-                            let dt = now.saturating_sub(t);
-                            if (1_000_000..=250_000_000).contains(&dt) && angle > 0. && angle < 180. {
-                                (angle - a) * 1e9 / dt as f64
-                            } else { 0. }
-                        });
-                        previous = Some((now, angle));
-                        let pkt = hid::hinge::sample(ts, svc.node_id, angle, speed);
-                        hid_enqueue_bytes(svc, pkt.as_wire_bytes(), true)
+                        }) {
+                            let ts = mach_time_of(&mut svc.input_time_ns, 0);
+                            let now = svc.input_time_ns;
+                            let speed = previous.map_or(0., |(t, a)| {
+                                let dt = now.saturating_sub(t);
+                                if (1_000_000..=250_000_000).contains(&dt) && angle > 0. && angle < 180. {
+                                    (angle - a) * 1e9 / dt as f64
+                                } else { 0. }
+                            });
+                            previous = Some((now, angle));
+                            let pkt = hid::hinge::sample(ts, svc.node_id, angle, speed);
+                            if let Some(n) = hid_enqueue_bytes(svc, pkt.as_wire_bytes(), true) {
+                                out.push(n);
+                            }
+                        }
+                        if let Some(svc) = hid.services.iter_mut().find(|s| {
+                            hid::hinge::AVP_RELAY_USAGE.matches(s.usage_page, s.usage)
+                        }) {
+                            let ts = mach_time_of(&mut svc.input_time_ns, 0);
+                            let pkt = hid::hinge::avp_hinge_sample(ts, svc.node_id, angle);
+                            if let Some(n) = hid_enqueue_bytes(svc, &pkt, true) {
+                                out.push(n);
+                            }
+                        }
+                        out
                     };
-                    if let Some((pid, port, msg)) = pending {
+                    for (pid, port, msg) in pending_list {
                         let _ = crate::mach_hub::MachHub::global()
                             .send_kernel_notification(pid, port, msg);
                     }
