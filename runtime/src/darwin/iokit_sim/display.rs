@@ -94,8 +94,8 @@ pub const DUO_POSTURE_FOLDED: u32 = 0;
 pub const DUO_POSTURE_HALF_FOLDED: u32 = 1;
 pub const DUO_POSTURE_EXPANDED: u32 = 2;
 
-pub(super) static DUO_HINGE_ANGLE_MILLIDEG: AtomicU32 = AtomicU32::new(180_000);
-pub(super) static DUO_POSTURE: AtomicU32 = AtomicU32::new(DUO_POSTURE_EXPANDED);
+pub(super) static DUO_HINGE_ANGLE_MILLIDEG: AtomicU32 = AtomicU32::new(0);
+pub(super) static DUO_POSTURE: AtomicU32 = AtomicU32::new(DUO_POSTURE_FOLDED);
 pub(super) static DUO_CREASE_RECT_BITS: [AtomicU32; 4] = [
     AtomicU32::new(0),
     AtomicU32::new(0),

@@ -495,7 +495,7 @@ struct SimulatorRunner {
     } catch (_) {}
   }
 
-  private enableDuoMode(explicitFilesDir?: string): void {
+  private enableDuoMode(_explicitFilesDir?: string): void {
     if (this.isDuoMode) {
       return;
     }
@@ -503,27 +503,11 @@ struct SimulatorRunner {
     this.isDuoMode = true;
     this.duoHostClass = this.fitBootPanel ? 'native-wide-fold' :
       classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
-    // Booting the landscape Duo panel on HOP-AL00 crops and inverts the
-    // home screen. Keep one portrait guest panel even on an expanded boot.
-    let savedPosture: number | undefined = undefined;
-    if (!this.fitBootPanel && !isFoldableDevice()) {
-      let filesDir = explicitFilesDir ?? '';
-      if (filesDir.length === 0) {
-        try {
-          const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-          filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
-        } catch (_) {
-          filesDir = '/data/storage/el2/base/files';
-        }
-      }
-      savedPosture = this.loadSavedDuoPosture(filesDir);
-    }
-    const posture = this.fitBootPanel
-      ? DUO_POSTURE_FOLDED
-      : (savedPosture !== undefined ? savedPosture : queryCurrentPosture());
+    // Always boot iPhone Duo in the folded (closed, 0°) posture.
+    const posture = DUO_POSTURE_FOLDED;
     hilog.info(DOMAIN, TAG,
-      'enableDuoMode: fitBootPanel=%{public}s foldable=%{public}s savedPosture=%{public}s posture=%{public}d',
-      String(this.fitBootPanel), String(isFoldableDevice()), String(savedPosture), posture);
+      'enableDuoMode: fitBootPanel=%{public}s foldable=%{public}s posture=%{public}d (always folded on boot)',
+      String(this.fitBootPanel), String(isFoldableDevice()), posture);
     const panel = resolveDuoDisplayForPosture(posture);
     this.duoFrameLandscape = panel.width > panel.height;
     this.duoPosture = posture;
@@ -1960,16 +1944,6 @@ struct SimulatorRunner {
           bootPhaseText: this.bootPhaseText,
           bootErrorText: this.bootErrorText,
           elapsedText: this.elapsedText,
-          onAnimateHingeTo: (targetAngle: number, targetPosture?: number) => {
-            this.animateDuoHingeTo(targetAngle, targetPosture);
-          },
-          onSliderHingeChange: (angle: number) => {
-            this.stopDuoAnimation();
-            this.applyDuoHingeAngle(angle, undefined, true, true);
-          },
-          onHaptic: (strong: boolean) => {
-            this.triggerHaptic(strong);
-          },
         }) {
           this.simulatorSurface()
         }
@@ -2027,6 +2001,9 @@ struct SimulatorRunner {
       if (!this.tvModel && !this.isWatchMode && this.firstFramePresented && this.assistiveTouchEnabled) {
         AssistiveTouchOverlay({
           isWatchMode: this.isWatchMode,
+          isDuoMode: this.isDuoMode,
+          duoHingeAngle: this.duoHingeAngle,
+          duoPosture: this.duoPosture,
           hostViewportW: this.hostViewportW,
           hostViewportH: this.hostViewportH,
           onDispatchSwipe: (x0: number, y0: number, x1: number, y1: number, durationMs: number, holdEndMs?: number) => {
@@ -2037,6 +2014,13 @@ struct SimulatorRunner {
           },
           onDispatchButtonState: (usagePage: number, usage: number, down: boolean) => {
             this.dispatchButtonState(usagePage, usage, down);
+          },
+          onAnimateDuoHingeTo: (targetAngle: number, targetPosture?: number) => {
+            this.animateDuoHingeTo(targetAngle, targetPosture);
+          },
+          onSliderDuoHingeChange: (angle: number) => {
+            this.stopDuoAnimation();
+            this.applyDuoHingeAngle(angle, undefined, true, true);
           },
           onOpenInstaller: () => {
             this.openInstallerFromAssistive();
