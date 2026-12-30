@@ -1,3 +1,16 @@
+### 2026-12-30 `launchctl list` 标准化 + `kevent` `FIONREAD` 与立即唤醒修复（`v1001730`）
+
+- **提交**：`f77927a2`（`fix(pty,kevent): standardize launchctl list and FIONREAD`）。
+- **改动**：
+  - [report.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/report.rs)、[mod.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub/mod.rs)、[builtins.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty/builtins.rs)：`launchctl list` 改为标准 Darwin/macOS `PID\tStatus\tLabel` 格式（未运行显示 `-`，排除 `conn:` 内部别名）；原扩展视图保留在 `launchctl services` / `launchctl print`。
+  - [mod.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent/mod.rs)：可读 socket 返回真实 `FIONREAD`（监听 socket 回退 `1`，EOF+0 返回 `(0, true)`）。
+  - [apply.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent/apply.rs)：`EV_ADD | EV_ENABLE` 注册/重启用 `EVFILT_READ | EVFILT_WRITE | EVFILT_SOCK` 后立即 `wake_workers()` / `dispatch_manager_message_arrived()`。
+  - [ffi.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc/ffi.rs)：槽位上限突破后放开 `com.apple.devicecheckd`、`com.apple.amsengagementd`、`com.apple.frauddefensed`（`boot_fast=20`）。
+- **真机验证（`MRT-AL10` / `v1001730` / `payloadSha256: ebd29e1b548c8c4f`）**：
+  - `launchctl list` 与原版 Darwin 输出格式完全一致。
+  - `Weather.app`（`pid=172`）：`bag.xml (AppAnalytics)` **`200 OK`（23,247 B，`0.48s`）**、`bag.xml (appstored)` **`200 OK`（76,006 B，`1.00s`）**、`weather-analytics-events` **连续 30+ 次快速返回 `401`（零 `-1001` 超时）**。
+  - `amsengagementd`（`pid=74`）正常启动，但 `Weather.app` 仍未调用 `WDSJWTAuthenticatorServiceListener` / `AMSMescal` / `/v2/token` / `weather-data.apple.com`（与 `471025ee` 记录的 FairPlay/Mescal 结论一致：`fairplayd.H2` 与 `fairplaydeviceidentityd` 均未 AOT 编译）。
+
 ### 2026-12-30 实现 `EVFILT_SOCK (-13)` `NOTE_CONNECTED` —— 原生 Apple HTTPS 全面打通 `200 OK`（`v1001728`）
 
 - **根因定位（`v1001724` `7a990df5750c8bf0` `[net443]` / `[kevent]` 实测）**：
