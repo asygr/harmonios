@@ -18,6 +18,7 @@ export interface DuoStageMetrics {
 export struct DuoShell {
   @Prop hingeAngle: number = 0;
   @Prop posture: number = DUO_POSTURE_FOLDED;
+  @Prop showBezel: boolean = true;
   @Prop frameLandscape: boolean = false;
   @Prop initialContainerWidthVp: number = 428;
   @Prop initialContainerHeightVp: number = 926;
@@ -99,13 +100,17 @@ export struct DuoShell {
       .width(this.computeMetrics().bootW)
       .height(this.computeMetrics().bootH)
       .backgroundColor('#050507')
-      .borderRadius({
-        topLeft: this.computeMetrics().bootHingeR,
-        bottomLeft: this.computeMetrics().bootHingeR,
-        topRight: this.computeMetrics().bootOuterR,
-        bottomRight: this.computeMetrics().bootOuterR,
-      })
-      .border({ width: 2.5, color: '#46484E' })
+      .borderRadius(this.showBezel
+        ? {
+            topLeft: this.computeMetrics().bootHingeR,
+            bottomLeft: this.computeMetrics().bootHingeR,
+            topRight: this.computeMetrics().bootOuterR,
+            bottomRight: this.computeMetrics().bootOuterR,
+          }
+        : 0)
+      .border(this.showBezel
+        ? { width: 2.5, color: '#46484E' }
+        : { width: 0, color: '#00000000' })
       .shadow({ radius: 32, color: '#AA000000', offsetX: 0, offsetY: 14 })
       .hitTestBehavior(HitTestMode.None)
     }

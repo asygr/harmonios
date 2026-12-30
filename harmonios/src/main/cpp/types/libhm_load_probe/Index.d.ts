@@ -103,6 +103,7 @@ export interface RuntimeExports {
   dispatchIosSimulatorButton?: (usagePage: number, usage: number, down: boolean, timeNs?: number) => boolean;
   dispatchIosSimulatorScroll?: (dx: number, dy: number, timeNs?: number) => boolean;
   dispatchIosSimulatorHinge?: (angleDeg: number, posture: number) => void;
+  setIosSimulatorDuoShowBezel?: (show: boolean) => void;
   setIosSimulatorCreaseRegion?: (x: number, y: number, w: number, h: number) => void;
   setIosSimulatorDisplayGeometry?: (widthPx: number, heightPx: number, ppi: number, hz: number) => void;
   setIosSimulatorDeviceModel?: (model: string) => void;

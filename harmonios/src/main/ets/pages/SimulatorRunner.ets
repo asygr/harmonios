@@ -274,6 +274,7 @@ interface SimulatorHwRuntimeExports extends RuntimeExports {
   ) => boolean;
   getIosSimulatorBrightness?: () => SimulatorBrightnessPayload;
   dispatchIosSimulatorHinge?: (angleDeg: number, posture: number) => void;
+  setIosSimulatorDuoShowBezel?: (show: boolean) => void;
   setIosSimulatorCreaseRegion?: (x: number, y: number, w: number, h: number) => void;
   setIosSimulatorDisplayGeometry?: (widthPx: number, heightPx: number, ppi: number, hz: number) => void;
   setIosSimulatorDeviceModel?: (model: string) => void;
@@ -342,6 +343,7 @@ struct SimulatorRunner {
   @State duoHostClass: DuoHostClass = 'adaptive-case';
   @State duoHingeAngle: number = 0;
   @State duoPosture: number = DUO_POSTURE_FOLDED;
+  @State duoShowBezel: boolean = true;
   @State duoCreaseRectPt: DuoCreaseRectPt = { x: 0, y: 0, width: 0, height: 0 };
   @State duoContainerWidthVp: number = 428;
   @State duoContainerHeightVp: number = 926;
@@ -606,6 +608,7 @@ struct SimulatorRunner {
     }
     try {
       rt.dispatchIosSimulatorHinge?.(this.duoHingeAngle, this.duoPosture);
+      rt.setIosSimulatorDuoShowBezel?.(this.duoShowBezel);
     } catch (_) {}
     this.syncDuoCreaseFromHost();
   }
@@ -1937,6 +1940,7 @@ struct SimulatorRunner {
         DuoShell({
           hingeAngle: this.duoHingeAngle,
           posture: this.duoPosture,
+          showBezel: this.duoShowBezel,
           frameLandscape: this.duoFrameLandscape,
           initialContainerWidthVp: this.duoContainerWidthVp,
           initialContainerHeightVp: this.duoContainerHeightVp,
@@ -2004,6 +2008,7 @@ struct SimulatorRunner {
           isDuoMode: this.isDuoMode,
           duoHingeAngle: this.duoHingeAngle,
           duoPosture: this.duoPosture,
+          duoShowBezel: this.duoShowBezel,
           hostViewportW: this.hostViewportW,
           hostViewportH: this.hostViewportH,
           onDispatchSwipe: (x0: number, y0: number, x1: number, y1: number, durationMs: number, holdEndMs?: number) => {
@@ -2021,6 +2026,12 @@ struct SimulatorRunner {
           onSliderDuoHingeChange: (angle: number) => {
             this.stopDuoAnimation();
             this.applyDuoHingeAngle(angle, undefined, true, true);
+          },
+          onToggleDuoShowBezel: (show: boolean) => {
+            this.duoShowBezel = show;
+            try {
+              (this.runtime as SimulatorHwRuntimeExports | undefined)?.setIosSimulatorDuoShowBezel?.(show);
+            } catch (_) {}
           },
           onOpenInstaller: () => {
             this.openInstallerFromAssistive();

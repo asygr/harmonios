@@ -12,6 +12,7 @@ export struct AssistiveTouchOverlay {
   @Prop isDuoMode: boolean = false;
   @Prop duoHingeAngle: number = 0;
   @Prop duoPosture: number = DUO_POSTURE_FOLDED;
+  @Prop duoShowBezel: boolean = true;
   @Prop hostViewportW: number = 400;
   @Prop hostViewportH: number = 840;
 
@@ -21,6 +22,7 @@ export struct AssistiveTouchOverlay {
   onDispatchButtonState: (usagePage: number, usage: number, down: boolean) => void = () => {};
   onAnimateDuoHingeTo: (targetAngle: number, targetPosture?: number) => void = () => {};
   onSliderDuoHingeChange: (angle: number) => void = () => {};
+  onToggleDuoShowBezel: (show: boolean) => void = () => {};
   onOpenInstaller: () => void = () => {};
   onHaptic: (strong: boolean) => void = () => {};
   onSamplePerf: () => string = () => '';
@@ -384,12 +386,32 @@ export struct AssistiveTouchOverlay {
               .alignItems(VerticalAlign.Center)
             }
             .width('100%')
-            .padding({ left: 8, right: 8, top: 10, bottom: 10 })
+            .padding({ left: 8, right: 8, top: 8, bottom: 8 })
             .borderRadius(18)
             .backgroundColor('#1EFFFFFF')
+
+            // Case / Bezel visibility toggle switch
+            Row() {
+              Text('显示外壳')
+                .fontSize(13)
+                .fontColor('#EBEBF0')
+              Blank()
+              Toggle({ type: ToggleType.Switch, isOn: this.duoShowBezel })
+                .selectedColor('#34D399')
+                .switchPointColor('#FFFFFF')
+                .onChange((isOn: boolean) => {
+                  this.onHaptic(false);
+                  this.onToggleDuoShowBezel(isOn);
+                })
+            }
+            .width('100%')
+            .padding({ left: 12, right: 10, top: 6, bottom: 6 })
+            .borderRadius(18)
+            .backgroundColor('#1EFFFFFF')
+            .alignItems(VerticalAlign.Center)
           }
           .width(286)
-          .padding({ left: 16, right: 16, top: 18, bottom: 18 })
+          .padding({ left: 16, right: 16, top: 16, bottom: 16 })
           .opacity(this.menuOpen ? 1 : 0)
           .scale({
             x: this.menuOpen ? 1.0 : 0.55,
@@ -478,7 +500,7 @@ export struct AssistiveTouchOverlay {
         }
       }
       .width(this.menuOpen ? 286 : 54)
-      .height(this.menuOpen ? 288 : 54)
+      .height(this.menuOpen ? ((this.isDuoMode && this.duoSubmenuOpen) ? 344 : 288) : 54)
       .clip(true)
       .borderRadius(this.menuOpen ? 42 : 27)
       .backgroundColor(this.menuOpen ? '#381A1C24' : '#451C1C1E')
@@ -504,7 +526,7 @@ export struct AssistiveTouchOverlay {
           ? Math.max(8, (this.hostViewportW - 286) / 2)
           : this.resolvedX(),
         y: this.menuOpen
-          ? Math.max(72, (this.hostViewportH - 288) / 2)
+          ? Math.max(72, (this.hostViewportH - ((this.isDuoMode && this.duoSubmenuOpen) ? 344 : 288)) / 2)
           : this.resolvedY(),
       })
       .zIndex(950)

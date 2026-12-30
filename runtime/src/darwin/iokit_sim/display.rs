@@ -96,6 +96,7 @@ pub const DUO_POSTURE_EXPANDED: u32 = 2;
 
 pub(super) static DUO_HINGE_ANGLE_MILLIDEG: AtomicU32 = AtomicU32::new(0);
 pub(super) static DUO_POSTURE: AtomicU32 = AtomicU32::new(DUO_POSTURE_FOLDED);
+pub(super) static DUO_SHOW_BEZEL: AtomicBool = AtomicBool::new(true);
 pub(super) static DUO_CREASE_RECT_BITS: [AtomicU32; 4] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
@@ -244,6 +245,16 @@ pub fn set_duo_hinge_state(angle_deg: f32, posture: u32) {
     let millideg = (angle * 1000.0).round() as u32;
     DUO_HINGE_ANGLE_MILLIDEG.store(millideg, Ordering::Release);
     DUO_POSTURE.store(posture.clamp(DUO_POSTURE_FOLDED, DUO_POSTURE_EXPANDED), Ordering::Release);
+}
+
+/// Update whether the 3D titanium case/bezel is rendered around the iPhone Duo display.
+pub fn set_duo_show_bezel(show: bool) {
+    DUO_SHOW_BEZEL.store(show, Ordering::Release);
+}
+
+/// Returns whether the 3D titanium case/bezel should be rendered for iPhone Duo.
+pub fn duo_show_bezel() -> bool {
+    DUO_SHOW_BEZEL.load(Ordering::Acquire)
 }
 
 /// Update iPhone Duo hinge crease rect (`x, y, w, h` in guest pt).

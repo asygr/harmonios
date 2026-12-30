@@ -230,6 +230,13 @@ pub extern "C" fn hm_iokit_set_duo_hinge(angle_deg: f32, posture: u32) {
 }
 
 #[no_mangle]
+pub extern "C" fn hm_iokit_set_duo_show_bezel(show: bool) {
+    set_duo_show_bezel(show);
+    #[cfg(not(test))]
+    schedule_duo_case_represent();
+}
+
+#[no_mangle]
 pub extern "C" fn hm_iokit_is_iphone_duo() -> bool {
     crate::darwin::sysctl::is_iphone_duo()
 }
