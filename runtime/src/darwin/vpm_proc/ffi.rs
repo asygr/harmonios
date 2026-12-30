@@ -132,7 +132,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         native_profile.push_str(";watch_nfc=off");
     }
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=19;native={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=20;native={}\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready),
@@ -329,15 +329,12 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.backupd",
         "com.apple.ind",
         "com.apple.ndoagent",
-        "com.apple.devicecheckd",
-        "com.apple.amsengagementd",
         "com.apple.watchlistd",
         "com.apple.videosubscriptionsd",
         "com.apple.gamed",
         "com.apple.gamepolicyd",
         "com.apple.passd",
         "com.apple.seserviced",
-        "com.apple.frauddefensed",
         // Routine / Maps Push / Health.
         "com.apple.routined",
         "com.apple.Maps.mapspushd",
@@ -803,7 +800,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     {
         let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
         let stamp_final = format!(
-            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=19;native={}\n",
+            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=20;native={}\n",
             targets_arr.len(),
             new_cache_len,
             u8::from(pkd_daemon_ready),

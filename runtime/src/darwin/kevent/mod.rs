@@ -593,6 +593,10 @@ fn poll_readable_fd(process: &Process, fd: u32) -> Option<(u64, bool)> {
     if rc <= 0 || (pfd.revents & 0x0019) == 0 {
         return None;
     }
+    #[cfg(target_os = "macos")]
+    const FIONREAD: usize = 0x4004_667f;
+    #[cfg(not(target_os = "macos"))]
+    const FIONREAD: usize = 0x541b;
     if lease.kind() == crate::vfs::DescriptorKind::Socket {
         // On Linux, unconnected AF_UNIX SOCK_STREAM sockets spuriously report
         // bare POLLHUP (0x0010) without POLLIN, whereas listening sockets with
@@ -600,12 +604,17 @@ fn poll_readable_fd(process: &Process, fd: u32) -> Option<(u64, bool)> {
         if (pfd.revents & 0x0001) == 0 {
             return None;
         }
-        return Some((1, (pfd.revents & 0x0018) != 0));
+        let is_eof = (pfd.revents & 0x0018) != 0;
+        let mut avail: i32 = 0;
+        if unsafe { ioctl(host_fd, FIONREAD, &mut avail) } == 0 && avail > 0 {
+            return Some((avail as u64, is_eof));
+        }
+        if is_eof {
+            return Some((0, true));
+        }
+        // Listening sockets report POLLIN with FIONREAD == 0.
+        return Some((1, false));
     }
-    #[cfg(target_os = "macos")]
-    const FIONREAD: usize = 0x4004_667f;
-    #[cfg(not(target_os = "macos"))]
-    const FIONREAD: usize = 0x541b;
     let mut avail: i32 = 0;
     if unsafe { ioctl(host_fd, FIONREAD, &mut avail) } == 0 && avail > 0 {
         return Some((avail as u64, (pfd.revents & 0x0018) != 0));

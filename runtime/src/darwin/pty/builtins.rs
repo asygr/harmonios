@@ -2,6 +2,7 @@ use super::diag_cmds::{
     cmd_flight, cmd_free, cmd_log, cmd_peek, cmd_pgrep_pkill, cmd_probe, cmd_sleep, cmd_top,
     cmd_trace, cmd_vm_stat, cmd_vmmap, cmd_wm,
 };
+use super::launchctl_cmds::cmd_launchctl;
 use super::shell::{format_darwin_login_time, DarwinFs, ShellState, SHELL_BUILTINS};
 use super::sim_cmds::{cmd_input, cmd_open_app, cmd_simctl};
 use super::text_cmds::{cmd_cut, cmd_sort, cmd_tr, cmd_uniq};
@@ -180,54 +181,7 @@ pub(super) fn run_single_command(args: &[String], stdin_buf: &str, st: &mut Shel
                 (true, out)
             }
         }
-        "launchctl" => {
-            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("list");
-            let filter = args.get(2).map(|s| s.as_str());
-            let out = match sub {
-                "list" | "services" | "print" => crate::mach_hub::format_services_report(filter),
-                "storms" | "absent" => crate::mach_hub::format_storms_report(),
-                "ports" | "pending" => {
-                    let pid_filter = filter.and_then(|s| s.parse::<u32>().ok());
-                    crate::mach_hub::format_ports_report(pid_filter)
-                }
-                "inbox" | "ipc" => {
-                    let pid = filter.and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
-                    let (inbox, kq) = crate::mach_hub::MachHub::global().debug_process_ipc_state(pid);
-                    format!("PID {pid} inbox={inbox}\nPID {pid} kq={kq}\n")
-                }
-                "profile" | "backend" | "mode" => {
-                    let action = args.get(2).map(|s| s.as_str()).unwrap_or("list");
-                    let target = args.get(3).map(|s| s.as_str());
-                    match action {
-                        "list" | "status" => crate::services::profile::format_profiles_report(target),
-                        "rust" | "native" | "reset" | "default" => {
-                            let Some(id) = target else {
-                                st.last_status = 1;
-                                return (true, "usage: launchctl profile <list|rust|native|reset> <id|mach_service|label|all>\n".to_string());
-                            };
-                            let mode = match action {
-                                "rust" => Some(true),
-                                "native" => Some(false),
-                                _ => None,
-                            };
-                            match crate::services::profile::set_runtime_override(id, mode) {
-                                Ok(msg) => msg,
-                                Err(err) => {
-                                    st.last_status = 1;
-                                    err
-                                }
-                            }
-                        }
-                        other => crate::services::profile::format_profiles_report(Some(other)),
-                    }
-                }
-                _ => {
-                    st.last_status = 1;
-                    "usage: launchctl <list|print|ports|storms|profile> [filter|action]\n".to_string()
-                }
-            };
-            (true, out)
-        }
+        "launchctl" => cmd_launchctl(args, st),
         "log" => cmd_log(args, st),
         "pgrep" => cmd_pgrep_pkill(false, args, st),
         "pkill" => cmd_pgrep_pkill(true, args, st),
