@@ -221,8 +221,6 @@ fn read_address(process: &Process, pointer: u64, length: u64) -> Result<HmNetAdd
         ..Default::default()
     };
     address.address[..4].copy_from_slice(&bytes[4..8]);
-    // TODO(NET-2): AF_INET6/sockaddr_in6 conversion is intentionally outside
-    // the IPv4-only NET-1 scope.
     Ok(address)
 }
 
@@ -474,10 +472,11 @@ fn receive(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u6
         let actual_length = if source.family == 0 || source_capacity == 0 {
             0usize
         } else {
-            let bytes = darwin_address(&source)?;
-            let copied = (source_capacity as usize).min(bytes.len());
-            copy_out(process, source_pointer, &bytes[..copied])?;
-            bytes.len()
+            let mut address = [0u8; 28];
+            let address_len = darwin_address_any(&source, &mut address)?;
+            let copied = (source_capacity as usize).min(address_len);
+            copy_out(process, source_pointer, &address[..copied])?;
+            address_len
         };
         if source_length_pointer != 0 {
             copy_out(
@@ -1969,6 +1968,49 @@ mod tests {
             16
         );
         assert_eq!(host.last_flags, 0x40);
+    }
+
+    #[test]
+    fn recvfrom_writes_darwin_ipv6_source_and_truncates_to_guest_capacity() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        host.source = HmNetAddress {
+            family: 30,
+            address: [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42],
+            port: 0x1234,
+            scope_id: 7,
+        };
+        let expected = [
+            28, 30, 0x12, 0x34, 0, 0, 0, 0,
+            0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42,
+            7, 0, 0, 0,
+        ];
+        for capacity in [4u32, 16, 28, 32] {
+            host.memory[SOCKADDR as usize..SOCKADDR as usize + 32].fill(0xa5);
+            host.memory[ADDRLEN as usize..ADDRLEN as usize + 4]
+                .copy_from_slice(&capacity.to_le_bytes());
+            let mut frame = trap(29, [guest as u64, BUFFER, 9, 0, SOCKADDR, ADDRLEN, 0, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(
+                frame.result[0], 4,
+                "IPv6 source must not reject a successful receive"
+            );
+            assert_eq!(frame.nzcv & super::super::CARRY, 0);
+            assert_eq!(&host.memory[BUFFER as usize..BUFFER as usize + 4], b"echo");
+            let copied = (capacity as usize).min(expected.len());
+            assert_eq!(
+                &host.memory[SOCKADDR as usize..SOCKADDR as usize + copied],
+                &expected[..copied]
+            );
+            assert!(host.memory[SOCKADDR as usize + copied..SOCKADDR as usize + 32]
+                .iter()
+                .all(|&b| b == 0xa5));
+            assert_eq!(
+                &host.memory[ADDRLEN as usize..ADDRLEN as usize + 4],
+                &28u32.to_le_bytes()
+            );
+        }
     }
 
     #[test]

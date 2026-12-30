@@ -79,6 +79,18 @@ thread_local! {
     static ASSUMED_IDENTITY: Cell<Option<(u32, VpmCred)>> = const { Cell::new(None) };
 }
 
+/// Identity of a single local PID incarnation. A registered proc knote retains
+/// this small terminal snapshot independently of the wait/reap lifetime.
+#[derive(Clone, Debug, Default)]
+pub struct ProcWatchIdentity(Arc<OnceLock<ProcExitSnapshot>>);
+
+#[derive(Clone, Copy, Debug)]
+struct ProcExitSnapshot {
+    status: i32,
+    exec_count: u32,
+    fork_count: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct VpmProcEntry {
     pub pid: u32,
@@ -97,6 +109,7 @@ pub struct VpmProcEntry {
     pub exited: bool,
     pub reaped: bool,
     pub exit_status: i32,
+    watch_identity: ProcWatchIdentity,
     pub exec_count: u32,
     pub fork_count: u32,
     pub suspend_count: u32,
@@ -125,6 +138,7 @@ impl VpmProcEntry {
             exited: false,
             reaped: false,
             exit_status: 0,
+            watch_identity: ProcWatchIdentity::default(),
             exec_count: 0,
             fork_count: 0,
             suspend_count: 0,
@@ -563,6 +577,9 @@ pub fn register_process(pid: u32, ppid: u32, uid: u32, gid: u32, executable: &st
         .and_modify(|e| {
             e.executable = executable.to_string();
             set_comm_bytes(&mut e.comm, executable);
+            if e.exited {
+                e.watch_identity = ProcWatchIdentity::default();
+            }
             e.exited = false;
             e.reaped = false;
         })
@@ -592,19 +609,48 @@ pub fn wait_if_suspended(pid: u32, stopping: &AtomicBool) {
 }
 
 pub fn mark_process_exited(pid: u32, status: i32) {
-    super::posix_shm::cleanup_process(pid);
-    super::cleanup_process_iopol(pid);
-    super::files::cleanup_process(pid);
+    mark_process_exited_with_cleanup(pid, status, |pid| {
+        super::posix_shm::cleanup_process(pid);
+        super::cleanup_process_iopol(pid);
+        super::files::cleanup_process(pid);
+    });
+}
+
+fn mark_process_exited_with_cleanup(pid: u32, status: i32, cleanup: impl FnOnce(u32)) {
     let k = kernel();
+    let identity = {
+        let t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
+        t.procs.get(&pid).map(|entry| entry.watch_identity.clone())
+    };
+    // Preserve old PID-keyed resource cleanup outside proc_table. Do not
+    // subsequently publish against a new incarnation if the old one was
+    // reaped and the numeric PID reused during cleanup.
+    cleanup(pid);
     let mut ppid = 0u32;
     {
         let mut t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = t.procs.get_mut(&pid) {
+        let current = t.procs.get_mut(&pid);
+        let same_identity = match (identity.as_ref(), current.as_ref()) {
+            (Some(old), Some(entry)) => Arc::ptr_eq(&old.0, &entry.watch_identity.0),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_identity {
+            return;
+        }
+        if let Some(entry) = current {
             ppid = entry.ppid;
             if !entry.exited {
                 entry.exited = true;
                 entry.exit_status = status;
                 entry.suspend_count = 0;
+                // Publish while proc_table is locked, before wait4/waitid can
+                // erase the entry, without calling any knote locks or callbacks.
+                let _ = entry.watch_identity.0.set(ProcExitSnapshot {
+                    status,
+                    exec_count: entry.exec_count,
+                    fork_count: entry.fork_count,
+                });
             }
         }
         k.proc_epoch.fetch_add(1, Ordering::AcqRel);
@@ -923,10 +969,30 @@ pub fn pid_exists(pid: u32) -> bool {
 /// Updates `seen_execs`, `seen_forks`, and `delivered_exit` in-place when returning an event.
 pub fn poll_proc_watch(
     target_pid: u32,
+    identity: Option<&ProcWatchIdentity>,
     wanted_fflags: u32,
     seen_execs: &mut u32,
     seen_forks: &mut u32,
     delivered_exit: &mut bool,
+) -> Option<(u32, i64)> {
+    poll_proc_watch_with_remote(target_pid, identity, wanted_fflags, seen_execs, seen_forks,
+        delivered_exit, |pid| {
+            #[cfg(unix)]
+            if let Some(sock) = crate::mach_hub::hub_sock_path() {
+                return hub_lookup_process_name(&sock, pid).is_some();
+            }
+            false
+        })
+}
+
+fn poll_proc_watch_with_remote(
+    target_pid: u32,
+    identity: Option<&ProcWatchIdentity>,
+    wanted_fflags: u32,
+    seen_execs: &mut u32,
+    seen_forks: &mut u32,
+    delivered_exit: &mut bool,
+    remote_name_exists: impl FnOnce(u32) -> bool,
 ) -> Option<(u32, i64)> {
     if *delivered_exit {
         return None;
@@ -935,47 +1001,56 @@ pub fn poll_proc_watch(
         .proc_table
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let Some(entry) = t.procs.get(&target_pid) else {
+
+    // Local knotes retain a terminal snapshot even after a parent has reaped
+    // the record. Never consult a replacement entry or the remote-name cache
+    // for a known incarnation's terminal status.
+    let snapshot = identity.and_then(|id| id.0.get().copied());
+    let entry = t.procs.get(&target_pid).filter(|entry| {
+        identity.is_none_or(|id| Arc::ptr_eq(&id.0, &entry.watch_identity.0))
+    });
+    let (exec_count, fork_count, exit_status) = if let Some(exit) = snapshot {
+        (exit.exec_count, exit.fork_count, Some(exit.status))
+    } else if let Some(entry) = entry {
+        (entry.exec_count, entry.fork_count, entry.exited.then_some(entry.exit_status))
+    } else {
         drop(t);
-        #[cfg(unix)]
-        if let Some(sock) = crate::mach_hub::hub_sock_path() {
-            if hub_lookup_process_name(&sock, target_pid).is_some() {
-                return None;
-            }
+        if identity.is_none() && remote_name_exists(target_pid) {
+            return None;
         }
         *delivered_exit = true;
         return Some((NOTE_EXIT, 0));
     };
     let mut fired = 0u32;
     let mut data = 0i64;
-    if (wanted_fflags & NOTE_EXEC) != 0 && entry.exec_count != *seen_execs {
-        *seen_execs = entry.exec_count;
+    if (wanted_fflags & NOTE_EXEC) != 0 && exec_count != *seen_execs {
+        *seen_execs = exec_count;
         fired |= NOTE_EXEC;
     }
-    if (wanted_fflags & NOTE_FORK) != 0 && entry.fork_count != *seen_forks {
-        *seen_forks = entry.fork_count;
+    if (wanted_fflags & NOTE_FORK) != 0 && fork_count != *seen_forks {
+        *seen_forks = fork_count;
         fired |= NOTE_FORK;
     }
-    if entry.exited {
+    if let Some(status) = exit_status {
         *delivered_exit = true;
         fired |= NOTE_EXIT;
         if (wanted_fflags & NOTE_EXITSTATUS) != 0 {
             fired |= NOTE_EXITSTATUS;
-            data = i64::from(entry.exit_status);
+            data = i64::from(status);
         }
     }
     (fired != 0).then_some((fired, data))
 }
 
-pub fn current_proc_counters(target_pid: u32) -> (u32, u32) {
+pub fn current_proc_watch(target_pid: u32) -> (u32, u32, Option<ProcWatchIdentity>) {
     let t = kernel()
         .proc_table
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     t.procs
         .get(&target_pid)
-        .map(|e| (e.exec_count, e.fork_count))
-        .unwrap_or((0, 0))
+        .map(|e| (e.exec_count, e.fork_count, Some(e.watch_identity.clone())))
+        .unwrap_or((0, 0, None))
 }
 
 

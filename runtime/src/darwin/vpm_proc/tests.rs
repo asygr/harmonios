@@ -18,10 +18,11 @@ fn mount_table_resolves_apfs_volumes_and_distinct_fsids() {
 #[test]
 fn proc_watch_emits_note_exec_and_note_exitstatus() {
     register_process(9001, 1, 0, 0, "/usr/libexec/xpcproxy");
-    let (mut execs, mut forks) = current_proc_counters(9001);
+    let (mut execs, mut forks, identity) = current_proc_watch(9001);
     let mut exited = false;
     assert!(poll_proc_watch(
         9001,
+        identity.as_ref(),
         NOTE_EXEC | NOTE_EXIT | NOTE_EXITSTATUS,
         &mut execs,
         &mut forks,
@@ -36,6 +37,7 @@ fn proc_watch_emits_note_exec_and_note_exitstatus() {
     assert_eq!(
         poll_proc_watch(
             9001,
+            identity.as_ref(),
             NOTE_EXEC | NOTE_EXIT | NOTE_EXITSTATUS,
             &mut execs,
             &mut forks,
@@ -48,6 +50,7 @@ fn proc_watch_emits_note_exec_and_note_exitstatus() {
     assert_eq!(
         poll_proc_watch(
             9001,
+            identity.as_ref(),
             NOTE_EXEC | NOTE_EXIT | NOTE_EXITSTATUS,
             &mut execs,
             &mut forks,
@@ -59,14 +62,14 @@ fn proc_watch_emits_note_exec_and_note_exitstatus() {
     let (mut execs2, mut forks2) = (0u32, 0u32);
     let mut exited2 = false;
     assert_eq!(
-        poll_proc_watch(9001, 0, &mut execs2, &mut forks2, &mut exited2),
+        poll_proc_watch(9001, identity.as_ref(), 0, &mut execs2, &mut forks2, &mut exited2),
         Some((NOTE_EXIT, 0))
     );
     assert!(exited2);
 
     let mut exited3 = false;
     assert_eq!(
-        poll_proc_watch(9001, NOTE_EXITSTATUS, &mut execs2, &mut forks2, &mut exited3),
+        poll_proc_watch(9001, identity.as_ref(), NOTE_EXITSTATUS, &mut execs2, &mut forks2, &mut exited3),
         Some((NOTE_EXIT | NOTE_EXITSTATUS, 0x0200))
     );
     assert!(exited3);
@@ -956,4 +959,127 @@ fn va_slot_capacity_legacy_55_slot_cap_and_shared_text_100_plus_uncapping() {
 
     // Restore legacy default for other tests
     hm_vpm_set_va_slot_capacity(false, 0, LEGACY_VA_SLOT_CAP);
+}
+
+fn assert_proc_watch_after_reap(child: u32, waitid: bool) {
+    let parent = crate::darwin::Process::new(95_001, 1, 1);
+    register_process(child, parent.pid, 0, 0, "/synthetic/child");
+    let (mut execs, mut forks, identity) = current_proc_watch(child);
+    let (_, _, second_identity) = current_proc_watch(child);
+    let mut delivered = false;
+    assert!(poll_proc_watch(child, identity.as_ref(), NOTE_EXIT | NOTE_EXITSTATUS,
+        &mut execs, &mut forks, &mut delivered).is_none());
+    mark_process_exited(child, 15);
+    mark_process_exited(child, 9); // original terminal status wins
+    let mut wait = crate::darwin::TrapFrame::default();
+    if waitid {
+        wait.arguments = [1, child as u64, 0, 4 | 0x20, 0, 0, 0, 0]; // WNOWAIT
+        assert!(dispatch_waitid(&parent, &mut wait));
+        assert!(pid_exists(child));
+        wait.arguments[3] = 4;
+        assert!(dispatch_waitid(&parent, &mut wait));
+        assert_eq!(wait.result[0], 0);
+    } else {
+        wait.arguments[0] = child as u64;
+        assert!(dispatch_wait4(&parent, &mut wait));
+        assert_eq!(wait.result[0], child as u64);
+    }
+    assert!(!pid_exists(child), "parent actually reaped child");
+    // Explicit PID reuse tests incarnation identity, despite monotonic normal allocation.
+    register_process(child, parent.pid, 0, 0, "/synthetic/new-incarnation");
+    let (_, _, new_identity) = current_proc_watch(child);
+    assert!(poll_proc_watch(child, new_identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false).is_none());
+    assert_eq!(poll_proc_watch(child, identity.as_ref(), NOTE_EXIT | NOTE_EXITSTATUS,
+        &mut execs, &mut forks, &mut delivered), Some((NOTE_EXIT | NOTE_EXITSTATUS, 15)));
+    assert!(delivered);
+    assert!(poll_proc_watch(child, identity.as_ref(), NOTE_EXITSTATUS,
+        &mut execs, &mut forks, &mut delivered).is_none());
+    assert_eq!(poll_proc_watch(child, second_identity.as_ref(), NOTE_EXIT,
+        &mut 0, &mut 0, &mut false), Some((NOTE_EXIT, 0)));
+    mark_process_exited(child, 0x0200);
+    assert_eq!(poll_proc_watch(child, new_identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false), Some((NOTE_EXIT | NOTE_EXITSTATUS, 0x0200)));
+    // No global tombstone: an unregistered post-reap observer cannot recover
+    // a prior incarnation's status; only existing registered knotes retain it.
+    wait.arguments = [child as u64, 0, 0, 0, 0, 0, 0, 0];
+    assert!(dispatch_wait4(&parent, &mut wait));
+    assert!(current_proc_watch(child).2.is_none());
+}
+
+#[test]
+fn proc_watch_retains_requested_exit_status_after_wait4_reap() {
+    assert_proc_watch_after_reap(95_002, false);
+}
+
+#[test]
+fn proc_watch_retains_requested_exit_status_after_waitid_reap() {
+    assert_proc_watch_after_reap(95_003, true);
+}
+
+
+#[test]
+fn proc_watch_known_terminal_identity_bypasses_stale_remote_cache_and_releases_snapshot() {
+    let parent = crate::darwin::Process::new(95_006, 1, 1);
+    let child = 95_007;
+    register_process(child, parent.pid, 0, 0, "/synthetic/child");
+    let (_, _, identity) = current_proc_watch(child);
+    let weak = Arc::downgrade(&identity.as_ref().unwrap().0);
+    mark_process_exited(child, 0x0200);
+    let mut wait = crate::darwin::TrapFrame::default();
+    wait.arguments[0] = child as u64;
+    assert!(dispatch_wait4(&parent, &mut wait));
+    assert!(!pid_exists(child));
+    let mut delivered = false;
+    // Stale remote "still live" cache would suppress the missing-entry
+    // fallback; a local incarnation must never consult it for its terminal result.
+    assert_eq!(poll_proc_watch_with_remote(child, identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut delivered, |_| panic!("known incarnation consulted remote cache")),
+        Some((NOTE_EXIT | NOTE_EXITSTATUS, 0x0200)));
+    assert!(delivered);
+    assert!(weak.upgrade().is_some());
+    drop(identity);
+    assert!(weak.upgrade().is_none(), "no globally retained tombstone");
+
+    // An unrelated remote-only watch keeps the existing fallback contract:
+    // remote presence delays exit; unknown disappearance has no known status.
+    let mut remote_exit = false;
+    assert!(poll_proc_watch_with_remote(child, None, NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut remote_exit, |pid| { assert_eq!(pid, child); true }).is_none());
+    assert_eq!(poll_proc_watch_with_remote(child, None, NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut remote_exit, |_| false), Some((NOTE_EXIT, 0)));
+}
+
+
+#[test]
+fn proc_watch_stale_exit_publication_cannot_mark_pid_reused_during_cleanup() {
+    let parent = crate::darwin::Process::new(97_007, 1, 1);
+    let child = 97_008;
+    register_process(child, parent.pid, 0, 0, "/synthetic/first-child");
+    let (_, _, old_identity) = current_proc_watch(child);
+
+    // Deterministic interleaving: another caller publishes/reaps the old
+    // incarnation and registers the replacement while the first cleanup is
+    // outside proc_table. The first caller must not publish against it.
+    mark_process_exited_with_cleanup(child, 15, |pid| {
+        mark_process_exited(pid, 9);
+        let mut wait = crate::darwin::TrapFrame::default();
+        wait.arguments[0] = pid as u64;
+        assert!(dispatch_wait4(&parent, &mut wait));
+        assert_eq!(wait.result[0], pid as u64);
+        register_process(pid, parent.pid, 0, 0, "/synthetic/replacement");
+    });
+
+    let (_, _, new_identity) = current_proc_watch(child);
+    assert!(!snapshot_pid(child).unwrap().exited);
+    assert_eq!(poll_proc_watch(child, old_identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false), Some((NOTE_EXIT | NOTE_EXITSTATUS, 9)));
+    assert!(poll_proc_watch(child, new_identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false).is_none());
+    mark_process_exited(child, 0x0200);
+    assert_eq!(poll_proc_watch(child, new_identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false), Some((NOTE_EXIT | NOTE_EXITSTATUS, 0x0200)));
+    let mut wait = crate::darwin::TrapFrame::default();
+    wait.arguments[0] = child as u64;
+    assert!(dispatch_wait4(&parent, &mut wait));
 }

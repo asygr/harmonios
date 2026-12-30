@@ -247,6 +247,7 @@ struct ProcNote {
     flags: u16,
     fflags: u32,
     udata: u64,
+    identity: Option<crate::darwin::vpm_proc::ProcWatchIdentity>,
     seen_execs: u32,
     seen_forks: u32,
     delivered_exit: bool,
@@ -588,8 +589,8 @@ impl State {
                         existing.enabled = true;
                     }
                 } else if flags & EV_ADD != 0 {
-                    let (seen_execs, seen_forks) =
-                        super::vpm_proc::current_proc_counters(target_pid);
+                    let (seen_execs, seen_forks, identity) =
+                        super::vpm_proc::current_proc_watch(target_pid);
                     procs.push(ProcNote {
                         used: true,
                         enabled: (flags & EV_DISABLE) == 0,
@@ -597,6 +598,7 @@ impl State {
                         flags,
                         fflags,
                         udata,
+                        identity,
                         seen_execs,
                         seen_forks,
                         delivered_exit: false,
@@ -938,12 +940,19 @@ impl State {
                     if !p.used || !p.enabled {
                         continue;
                     }
+                    // Keep the registered state pending until this event has
+                    // actually been copied out. EFAULT must not consume a
+                    // one-shot terminal status or strand its identity.
+                    let mut seen_execs = p.seen_execs;
+                    let mut seen_forks = p.seen_forks;
+                    let mut delivered_exit = p.delivered_exit;
                     let Some((fired, data)) = super::vpm_proc::poll_proc_watch(
                         p.ident,
+                        p.identity.as_ref(),
                         p.fflags,
-                        &mut p.seen_execs,
-                        &mut p.seen_forks,
-                        &mut p.delivered_exit,
+                        &mut seen_execs,
+                        &mut seen_forks,
+                        &mut delivered_exit,
                     ) else {
                         continue;
                     };
@@ -959,11 +968,15 @@ impl State {
                     event[16..24].copy_from_slice(&data.to_le_bytes());
                     event[24..32].copy_from_slice(&p.udata.to_le_bytes());
                     copy_out_event_sized(process, write, output_address, &event, is_64)?;
+                    p.seen_execs = seen_execs;
+                    p.seen_forks = seen_forks;
+                    p.delivered_exit = delivered_exit;
                     output_address += stride;
                     count += 1;
                     if (out_flags & EV_ONESHOT != 0) || p.delivered_exit {
                         p.used = false;
                         p.enabled = false;
+                        p.identity = None;
                     }
                 }
             }
@@ -1429,6 +1442,62 @@ mod tests {
                 .try_into()
                 .unwrap(),
         )
+    }
+
+    #[test]
+    fn proc_watch_kevent_retains_exit_status_after_wait4_reap() {
+        use crate::darwin::vpm_proc::{self, NOTE_EXIT, NOTE_EXITSTATUS};
+        let state = State::default();
+        let mut host = Host::default();
+        let process = process(&mut host);
+        let parent = Process::new(95_004, 1, 1);
+        let child = 95_005u32;
+        vpm_proc::register_process(child, parent.pid, 0, 0, "/synthetic/child");
+        let fd = state.create();
+        let mut note = socket_change(child as u64, EVFILT_PROC, EV_ADD | EV_ENABLE, 0x1234);
+        note[12..16].copy_from_slice(&(NOTE_EXIT | NOTE_EXITSTATUS).to_le_bytes());
+        put_timer(&mut host, 64, &note);
+        assert_eq!(state.kevent(&process, &frame(fd, 64, 1, 4096, 1, 0)), Some(Ok(0)));
+        vpm_proc::mark_process_exited(child, 15);
+        let mut wait = TrapFrame::default();
+        wait.arguments[0] = child as u64;
+        assert!(vpm_proc::dispatch_wait4(&parent, &mut wait));
+        assert_eq!(wait.result[0], child as u64);
+        assert!(!vpm_proc::pid_exists(child));
+        assert_eq!(state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)), Some(Ok(1)));
+        let flags = u32::from_le_bytes(host.memory[4108..4112].try_into().unwrap());
+        assert_eq!(flags, NOTE_EXIT | NOTE_EXITSTATUS);
+        assert_eq!(output_u64(&host, 4096, 16), 15);
+        assert_eq!(output_u64(&host, 4096, 24), 0x1234);
+        assert_eq!(state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)), Some(Ok(0)));
+    }
+
+    #[test]
+    fn proc_watch_kevent_copyout_fault_does_not_consume_terminal_event() {
+        use crate::darwin::vpm_proc::{self, NOTE_EXIT, NOTE_EXITSTATUS};
+        let state = State::default();
+        let mut host = Host::default();
+        let process = process(&mut host);
+        let parent = Process::new(97_003, 1, 1);
+        let child = 97_004u32;
+        vpm_proc::register_process(child, parent.pid, 0, 0, "/synthetic/child");
+        let fd = state.create();
+        let mut note = socket_change(child as u64, EVFILT_PROC, EV_ADD | EV_ENABLE, 0x1234);
+        note[12..16].copy_from_slice(&(NOTE_EXIT | NOTE_EXITSTATUS).to_le_bytes());
+        put_timer(&mut host, 64, &note);
+        assert_eq!(state.kevent(&process, &frame(fd, 64, 1, 4096, 1, 0)), Some(Ok(0)));
+        vpm_proc::mark_process_exited(child, 15);
+        let mut wait = TrapFrame::default();
+        wait.arguments[0] = child as u64;
+        assert!(vpm_proc::dispatch_wait4(&parent, &mut wait));
+        assert!(!vpm_proc::pid_exists(child));
+        let invalid = host.memory.len() as u64 + 64;
+        assert_eq!(state.kevent(&process, &frame(fd, 0, 0, invalid, 1, 0)), Some(Err(EFAULT)));
+        assert_eq!(state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)), Some(Ok(1)));
+        assert_eq!(u32::from_le_bytes(host.memory[4108..4112].try_into().unwrap()), NOTE_EXIT | NOTE_EXITSTATUS);
+        assert_eq!(output_u64(&host, 4096, 16), 15);
+        assert_eq!(output_u64(&host, 4096, 24), 0x1234);
+        assert_eq!(state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)), Some(Ok(0)));
     }
 
     #[test]

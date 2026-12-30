@@ -40,6 +40,18 @@ fn compile_and_run(
         .arg(root.join("native/graphics"))
         .arg(root.join("tests").join(test_source));
     if let Some(implementation) = implementation {
+        // This isolated test needs session identity, not guest wait hooks or
+        // the time-shared cache arena. Discard unused functions from the
+        // session translation unit rather than supplying fake slot operations.
+        // An actual reference to a wait hook will still require its real link.
+        #[cfg(target_os = "linux")]
+        compiler.args([
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-Wl,--gc-sections",
+        ]);
+        #[cfg(target_os = "macos")]
+        compiler.arg("-Wl,-dead_strip");
         compiler
             .arg(root.join("native/graphics").join(implementation))
             .arg(root.join("native/platform/execution_probe/session_state.cpp"))

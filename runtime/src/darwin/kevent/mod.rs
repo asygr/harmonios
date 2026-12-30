@@ -188,6 +188,7 @@ struct ProcWatchReg {
     workloop: u64,
     ident: u32,
     fflags: u32,
+    identity: Option<crate::darwin::vpm_proc::ProcWatchIdentity>,
     seen_execs: u32,
     seen_forks: u32,
     delivered_exit: bool,

@@ -240,7 +240,7 @@ impl State {
                 let mut ex = r.seen_execs;
                 let mut fk = r.seen_forks;
                 let mut dx = r.delivered_exit;
-                crate::darwin::vpm_proc::poll_proc_watch(r.ident, r.fflags, &mut ex, &mut fk, &mut dx)
+                crate::darwin::vpm_proc::poll_proc_watch(r.ident, r.identity.as_ref(), r.fflags, &mut ex, &mut fk, &mut dx)
                     .is_some()
             }) {
                 return true;
@@ -381,6 +381,7 @@ impl State {
                 }
                 let Some((fired, data)) = crate::darwin::vpm_proc::poll_proc_watch(
                     reg.ident,
+                    reg.identity.as_ref(),
                     reg.fflags,
                     &mut reg.seen_execs,
                     &mut reg.seen_forks,
@@ -400,6 +401,9 @@ impl State {
                 write_u64(&mut bytes, 32, data as u64);
                 if (flags & (0x0080 | EV_ONESHOT) != 0) || reg.delivered_exit {
                     reg.enabled = false;
+                    if reg.delivered_exit {
+                        reg.identity = None;
+                    }
                 }
                 unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
                 return true;
