@@ -240,11 +240,13 @@ impl EmulatorSession {
         bytes_per_row: u32,
         bgra: &[u8],
     ) -> bool {
-        let Ok(mut fb) = self.mirror.frame().lock() else {
-            return false;
-        };
-        if !fb.blit_iosurface_bgra(width, height, bytes_per_row, bgra) {
-            return false;
+        {
+            let Ok(mut fb) = self.mirror.frame().lock() else {
+                return false;
+            };
+            if !fb.blit_iosurface_bgra(width, height, bytes_per_row, bgra) {
+                return false;
+            }
         }
         if let Ok(mut inner) = self.inner.lock() {
             inner.status = "live".into();
@@ -347,8 +349,33 @@ impl EmulatorSession {
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
-        let inner = self.inner.lock().expect("session lock");
-        let (w, h) = inner.profile.logical_dimensions_with_posture(inner.duo_unfolded);
+        let snap = {
+            let inner = self.inner.lock().expect("session lock");
+            let (w, h) = inner.profile.logical_dimensions_with_posture(inner.duo_unfolded);
+            SessionSnapshot {
+                profile: inner.profile,
+                duo_unfolded: inner.duo_unfolded,
+                booting: inner.booting,
+                execution_mode: inner.execution_mode,
+                device_name: inner.profile.label_with_posture(inner.duo_unfolded).to_string(),
+                width: w,
+                height: h,
+                preview_width: 0,
+                preview_height: 0,
+                seq: 0,
+                bytes: 0,
+                base_url: self.mirror.base_url().to_string(),
+                status: inner.status.clone(),
+                image_path: inner.image_path.clone(),
+                traps: inner.traps,
+                tls_traps: inner.tls_traps,
+                pac_stripped: inner.pac_stripped,
+                elapsed_ms: inner.elapsed_ms,
+                returned: inner.returned,
+                console_lines: inner.console.iter().cloned().collect(),
+                last_event: inner.last_event.clone(),
+            }
+        };
         let (pw, ph, seq, bytes) = self
             .mirror
             .frame()
@@ -356,27 +383,11 @@ impl EmulatorSession {
             .map(|fb| (fb.width, fb.height, fb.seq(), fb.bmp_bytes().len()))
             .unwrap_or((0, 0, 0, 0));
         SessionSnapshot {
-            profile: inner.profile,
-            duo_unfolded: inner.duo_unfolded,
-            booting: inner.booting,
-            execution_mode: inner.execution_mode,
-            device_name: inner.profile.label_with_posture(inner.duo_unfolded).to_string(),
-            width: w,
-            height: h,
             preview_width: pw,
             preview_height: ph,
             seq,
             bytes,
-            base_url: self.mirror.base_url().to_string(),
-            status: inner.status.clone(),
-            image_path: inner.image_path.clone(),
-            traps: inner.traps,
-            tls_traps: inner.tls_traps,
-            pac_stripped: inner.pac_stripped,
-            elapsed_ms: inner.elapsed_ms,
-            returned: inner.returned,
-            console_lines: inner.console.iter().cloned().collect(),
-            last_event: inner.last_event.clone(),
+            ..snap
         }
     }
 
@@ -388,19 +399,21 @@ impl EmulatorSession {
     ) -> Result<(), String> {
         let bytes = std::fs::read(&desc.backing_path)
             .map_err(|e| format!("read surface {}: {e}", desc.backing_path))?;
-        let mut fb = self
-            .mirror
-            .frame()
-            .lock()
-            .map_err(|_| "framebuffer mutex poisoned".to_string())?;
-        if !fb.blit_iosurface_bgra(desc.width, desc.height, desc.bytes_per_row, &bytes) {
-            return Err(format!(
-                "invalid surface dimensions/stride ({}x{}, stride={}, bytes={})",
-                desc.width,
-                desc.height,
-                desc.bytes_per_row,
-                bytes.len()
-            ));
+        {
+            let mut fb = self
+                .mirror
+                .frame()
+                .lock()
+                .map_err(|_| "framebuffer mutex poisoned".to_string())?;
+            if !fb.blit_iosurface_bgra(desc.width, desc.height, desc.bytes_per_row, &bytes) {
+                return Err(format!(
+                    "invalid surface dimensions/stride ({}x{}, stride={}, bytes={})",
+                    desc.width,
+                    desc.height,
+                    desc.bytes_per_row,
+                    bytes.len()
+                ));
+            }
         }
         if let Ok(mut inner) = self.inner.lock() {
             inner.status = "presenting".into();
