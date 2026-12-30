@@ -1002,11 +1002,30 @@ fn sync_device_availability_with_runtimes(runtimes: &[RuntimeRecord]) {
 }
 
 fn seed_device_data_dir(data_dir: &Path) {
-    let _ = std::fs::create_dir_all(data_dir.join("private/var/tmp"));
-    let _ = std::fs::create_dir_all(data_dir.join("private/var/mobile/Library/Preferences"));
-    let _ = std::fs::create_dir_all(data_dir.join("private/var/containers/Data/Application"));
-    let _ = std::fs::create_dir_all(data_dir.join("private/etc"));
-    let _ = std::fs::create_dir_all(data_dir.join("Library"));
+    for rel in [
+        "private/var/tmp",
+        "private/var/mobile/Library/Preferences",
+        "private/var/mobile/Library/Caches",
+        "private/var/mobile/Library/Caches/MappedImageCache",
+        "private/var/mobile/Library/Caches/com.apple.springboard",
+        "private/var/mobile/Library/SpringBoard",
+        "private/var/mobile/Library/FrontBoard",
+        "private/var/mobile/Library/Application Support",
+        "private/var/mobile/Library/MobileContainerManager",
+        "private/var/mobile/Library/UserConfigurationProfiles",
+        "private/var/mobile/Library/UserNotifications",
+        "private/var/mobile/Library/UserNotificationsUI",
+        "private/var/mobile/Library/ManagedAppPrivacy",
+        "private/var/containers/Data/Application",
+        "private/var/containers/Data/System",
+        "private/var/containers/Shared/SystemGroup",
+        "private/var/root/Library/Caches",
+        "private/var/root/Library/Preferences",
+        "private/etc",
+        "Library",
+    ] {
+        let _ = std::fs::create_dir_all(data_dir.join(rel));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
