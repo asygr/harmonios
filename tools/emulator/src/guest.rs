@@ -1192,7 +1192,13 @@ fn spawn_dynamic_workers(
                     let mut start = DynamicThreadStart::default();
                     let popped = unsafe { hm_process_pop_dynamic_thread(proc_ptr, slot, &mut start) };
                     if !popped {
+                        let t0 = std::time::Instant::now();
                         unsafe { hm_process_wait_dynamic_thread(proc_ptr, 50) };
+                        // Prevent busy-spinning across all 32 worker slots when
+                        // another slot is queued or the process is stopping.
+                        if t0.elapsed() < std::time::Duration::from_millis(1) {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
                         continue;
                     }
                     let mut ignored_start = 0u64;

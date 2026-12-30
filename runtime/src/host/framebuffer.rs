@@ -189,9 +189,9 @@ impl Framebuffer {
         self.commit();
     }
 
-    /// Scale and blit a BGRA8888 `IOSurface` buffer (e.g. from `backboardd` /
-    /// `iosurface::table().with_surface_pixels`) into this framebuffer and
-    /// publish a new BMP frame sequence for `MirrorServer`.
+    /// Scale and blit a BGRA8888 or Apple BGR10_XR (`'w30r'`) `IOSurface`
+    /// buffer (e.g. from `backboardd` / `SpringBoard`) into this framebuffer
+    /// and publish a new BMP frame sequence for `MirrorServer`.
     pub fn blit_iosurface_bgra(
         &mut self,
         src_width: u32,
@@ -207,20 +207,70 @@ impl Framebuffer {
         if stride < min_row || bgra.len() < stride.saturating_mul(src_height as usize) {
             return false;
         }
+
+        // Detect Apple MTLPixelFormatBGR10_XR ('w30r'): bits [30..32) are
+        // always 0 (top byte <= 0x3F), whereas opaque BGRA8888 pixels have
+        // alpha == 0xFF (top byte >= 0xC0).
+        let is_bgr10_xr = {
+            let mut top_zero = 0u32;
+            let mut non_zero_top_byte = 0u32;
+            let mut samples = 0u32;
+            for gy in 0..8usize {
+                let sy = (gy * src_height as usize) / 8;
+                let row = &bgra[sy * stride..sy * stride + min_row];
+                for gx in 0..8usize {
+                    let sx = (gx * src_width as usize) / 8;
+                    let top = row[sx * 4 + 3];
+                    samples += 1;
+                    if (top & 0xC0) == 0 {
+                        top_zero += 1;
+                        if top != 0 {
+                            non_zero_top_byte += 1;
+                        }
+                    }
+                }
+            }
+            samples > 0 && top_zero * 10 >= samples * 9 && non_zero_top_byte > 0
+        };
+
+        #[inline]
+        fn xr10_to_u8(v: u32) -> u8 {
+            let c = v.saturating_sub(384).min(510);
+            ((c + 1) >> 1).min(255) as u8
+        }
+
         let dw = self.width as usize;
         let dh = self.height as usize;
         for dy in 0..dh {
             let sy = (dy as u64 * src_height as u64 / dh as u64) as usize;
             let src_row = &bgra[sy * stride..sy * stride + min_row];
             let dst_row = &mut self.pixels[dy * dw * 4..(dy + 1) * dw * 4];
-            for dx in 0..dw {
-                let sx = (dx as u64 * src_width as u64 / dw as u64) as usize;
-                let sp = sx * 4;
-                let dp = dx * 4;
-                dst_row[dp] = src_row[sp + 2];     // R
-                dst_row[dp + 1] = src_row[sp + 1]; // G
-                dst_row[dp + 2] = src_row[sp];     // B
-                dst_row[dp + 3] = 255;             // A
+            if is_bgr10_xr {
+                for dx in 0..dw {
+                    let sx = (dx as u64 * src_width as u64 / dw as u64) as usize;
+                    let sp = sx * 4;
+                    let dp = dx * 4;
+                    let word = u32::from_le_bytes([
+                        src_row[sp],
+                        src_row[sp + 1],
+                        src_row[sp + 2],
+                        src_row[sp + 3],
+                    ]);
+                    dst_row[dp] = xr10_to_u8((word >> 20) & 0x3FF);     // R
+                    dst_row[dp + 1] = xr10_to_u8((word >> 10) & 0x3FF); // G
+                    dst_row[dp + 2] = xr10_to_u8(word & 0x3FF);         // B
+                    dst_row[dp + 3] = 255;                              // A
+                }
+            } else {
+                for dx in 0..dw {
+                    let sx = (dx as u64 * src_width as u64 / dw as u64) as usize;
+                    let sp = sx * 4;
+                    let dp = dx * 4;
+                    dst_row[dp] = src_row[sp + 2];     // R
+                    dst_row[dp + 1] = src_row[sp + 1]; // G
+                    dst_row[dp + 2] = src_row[sp];     // B
+                    dst_row[dp + 3] = 255;             // A
+                }
             }
         }
         self.commit();
