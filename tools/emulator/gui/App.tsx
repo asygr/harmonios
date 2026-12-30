@@ -121,6 +121,42 @@ interface InstalledApp {
   system: boolean;
 }
 
+interface OfficialIpswItem {
+  id: string;
+  deviceId: string;
+  deviceName: string;
+  category: string;
+  osName: string;
+  version: string;
+  buildId: string;
+  url: string;
+  filename: string;
+  fileSize: number;
+  verified: boolean;
+  installed: boolean;
+  downloadedBytes: number;
+}
+
+function parseOfficialIpsws(
+  raw: string,
+  fallback: OfficialIpswItem[]
+): OfficialIpswItem[] {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function formatSizeBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "Unknown size";
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  const mb = bytes / (1024 * 1024);
+  return `${mb.toFixed(1)} MB`;
+}
+
 const DEFAULT_INSTALL_STATE: InstallState = {
   active: false,
   phase: "",
@@ -461,6 +497,13 @@ export function App() {
   const installedApps = signal<InstalledApp[]>(
     parseInstalledApps(EmulatorNative.listInstalledApps(), [])
   );
+  const officialIpsws = signal<OfficialIpswItem[]>(
+    parseOfficialIpsws(EmulatorNative.listOfficialIpsws("all", false), [])
+  );
+  const runtimeSourceTab = signal<"official" | "local">("official");
+  const officialDeviceFilter = signal<"all" | "iphone" | "duo" | "watch">("all");
+  const refreshingOfficial = signal(false);
+  const showClearAllDialog = signal(false);
   const appSearchQuery = signal("");
   const showRuntimeDialog = signal(false);
   const ipswPathInput = signal("");
@@ -592,10 +635,76 @@ export function App() {
     );
   });
 
+  function refreshOfficialIpsws(refreshNetwork = false) {
+    if (refreshNetwork) refreshingOfficial.set(true);
+    try {
+      const raw = EmulatorNative.listOfficialIpsws(
+        officialDeviceFilter(),
+        refreshNetwork
+      );
+      officialIpsws.set(parseOfficialIpsws(raw, officialIpsws()));
+      if (refreshNetwork) {
+        pushToast({ title: "Updated official IPSW catalog from ipsw.me" });
+      }
+    } finally {
+      if (refreshNetwork) refreshingOfficial.set(false);
+    }
+  }
+
   function openRuntimeInstaller() {
     refreshRuntimes();
     refreshInstallState();
+    refreshOfficialIpsws(false);
     showRuntimeDialog.set(true);
+  }
+
+  function handleDownloadOfficialIpsw(item: OfficialIpswItem) {
+    const next = parseInstallState(
+      EmulatorNative.downloadAndInstallIpsw(
+        item.url,
+        item.filename,
+        item.fileSize
+      ),
+      installState()
+    );
+    installState.set(next);
+    if (next.active) {
+      wasInstalling.set(true);
+      pushToast({
+        title: `Downloading ${item.osName} ${item.version} (${item.buildId})`,
+        description: "Official Apple CDN · resumable download",
+      });
+    } else if (next.error) {
+      pushToast({
+        title: "Cannot start download",
+        description: next.error,
+        tone: "error",
+      });
+    }
+  }
+
+  function handleCancelInstall() {
+    const next = parseInstallState(
+      EmulatorNative.cancelInstall(),
+      installState()
+    );
+    installState.set(next);
+    wasInstalling.set(false);
+    refreshOfficialIpsws(false);
+    pushToast({ title: "Download paused" });
+  }
+
+  function handleClearAllDataConfirm() {
+    const raw = EmulatorNative.clearAllData();
+    store.set(parseStore(raw, { selectedId: "", devices: [] }));
+    refreshState();
+    refreshRuntimes();
+    refreshInstalledApps();
+    showClearAllDialog.set(false);
+    pushToast({
+      title: "Cleared all simulator data",
+      description: "Start fresh by creating a new simulator.",
+    });
   }
 
   function handlePickIpsw() {
@@ -1053,9 +1162,15 @@ export function App() {
                   />
                   <GMenuSeparator />
                   <GMenuItem
-                    label="Install IPSW Runtime..."
+                    label="Download / Install IPSW..."
                     icon="download"
                     onSelect={openRuntimeInstaller}
+                  />
+                  <GMenuItem
+                    label="Clear All Simulators..."
+                    icon="trash"
+                    destructive
+                    onSelect={() => showClearAllDialog.set(true)}
                   />
                   <GMenuItem
                     label="Pair Nearby Device..."
@@ -1373,6 +1488,83 @@ export function App() {
         {/* Device Bezel Stage */}
         {() => {
           const st = state();
+          const dev = selectedDevice();
+          if (!dev) {
+            const readyRt = runtimes().find((r) => r.ready);
+            return (
+              <View
+                style={{
+                  flex: 1,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  padding: 32,
+                  gap: 14,
+                }}
+              >
+                <View
+                  style={{
+                    width: 60,
+                    height: 60,
+                    borderRadius: 16,
+                    borderCurve: "continuous",
+                    backgroundColor: alpha(colors.accent, 0.12),
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Icon name="mobile" size={28} tint={colors.accent} />
+                </View>
+                <View style={{ alignItems: "center", gap: 6, maxWidth: 380 }}>
+                  <Text
+                    style={{
+                      fontSize: 16,
+                      fontWeight: "600",
+                      color: colors.text,
+                    }}
+                  >
+                    No Simulators Yet
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 12.5,
+                      color: colors.muted,
+                      textAlign: "center",
+                    }}
+                  >
+                    {readyRt
+                      ? `${readyRt.osName} ${readyRt.osVersion} (${readyRt.buildVersion}) runtime is ready. Create an iPhone simulator to boot it.`
+                      : "Download an official Apple IPSW firmware or install a local .ipsw, then create your first iPhone simulator."}
+                  </Text>
+                </View>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 10,
+                    marginTop: 4,
+                  }}
+                >
+                  <GButton
+                    label="Create iPhone Simulator"
+                    icon="plus"
+                    variant="primary"
+                    onPress={() =>
+                      openCreateWithModel(
+                        "iPhone 18 Pro",
+                        readyRt?.osVersion ?? "27.3"
+                      )
+                    }
+                  />
+                  <GButton
+                    label="Download Official IPSW..."
+                    icon="download"
+                    onPress={openRuntimeInstaller}
+                  />
+                </View>
+              </View>
+            );
+          }
+
           const metrics = bezelMetrics();
           const hasLiveFrame =
             st.booting && st.seq > 0 && st.bytes > 0 && st.baseUrl.length > 0 && st.status.toLowerCase().includes("live");
@@ -2536,6 +2728,54 @@ export function App() {
         </View>
       </Dialog>
 
+      {/* CLEAR ALL SIMULATORS DIALOG */}
+      <Dialog
+        open={showClearAllDialog()}
+        animation="fade"
+        onCancel={() => showClearAllDialog.set(false)}
+        onOpenChange={(e) => {
+          if (!e.open) showClearAllDialog.set(false);
+        }}
+        backdropStyle={{ backgroundColor: colors.scrim }}
+        style={{ margin: "auto", width: 380, maxWidth: "90%" }}
+        role="alertdialog"
+        accessibilityLabel="Clear All Simulator Data"
+      >
+        <View
+          style={{
+            backgroundColor: colors.surface,
+            borderRadius: 16,
+            borderCurve: "continuous",
+            padding: 18,
+            borderWidth: 1,
+            borderColor: colors.border,
+            boxShadow: finish.menu.boxShadow,
+            gap: 14,
+          }}
+        >
+          <Text style={{ fontSize: 14, fontWeight: "600", color: colors.text }}>
+            Clear All Simulator Data?
+          </Text>
+          <Text style={{ fontSize: 12.5, color: colors.muted }}>
+            This stops any running simulator and removes all saved simulators
+            and their user data directories. Installed IPSW runtimes are kept.
+          </Text>
+          <View
+            style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}
+          >
+            <GButton
+              label="Cancel"
+              onPress={() => showClearAllDialog.set(false)}
+            />
+            <GButton
+              label="Clear All"
+              variant="destructive"
+              onPress={handleClearAllDataConfirm}
+            />
+          </View>
+        </View>
+      </Dialog>
+
       {/* IPSW RUNTIME INSTALLER DIALOG */}
       <Dialog
         open={showRuntimeDialog()}
@@ -2545,12 +2785,14 @@ export function App() {
           if (!e.open) showRuntimeDialog.set(false);
         }}
         backdropStyle={{ backgroundColor: colors.scrim }}
-        style={{ margin: "auto", width: 540, maxWidth: "92%" }}
+        style={{ margin: "auto", width: 600, maxWidth: "94%" }}
         accessibilityLabel="IPSW Runtime Installer"
       >
         {() => {
           const ist = installState();
           const rtList = runtimes();
+          const tab = runtimeSourceTab();
+          const officialList = officialIpsws();
           return (
             <View
               style={{
@@ -2561,7 +2803,7 @@ export function App() {
                 borderWidth: 1,
                 borderColor: colors.border,
                 boxShadow: finish.menu.boxShadow,
-                gap: 14,
+                gap: 12,
               }}
             >
               <View
@@ -2591,74 +2833,207 @@ export function App() {
                 />
               </View>
 
-              {/* Install from .ipsw file */}
-              <GroupedCard>
-                <View style={{ padding: 12, gap: 10 }}>
-                  <Text
-                    style={{
-                      fontSize: 12,
-                      fontWeight: "600",
-                      color: colors.text,
-                    }}
-                  >
-                    Install from .ipsw Firmware
-                  </Text>
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 8,
-                    }}
-                  >
-                    <View style={{ flex: 1 }}>
-                      <GInput
-                        value={ipswPathInput()}
-                        placeholder="/path/to/iPhone_27.3_24C69_Restore.ipsw"
-                        onChange={(v) => ipswPathInput.set(v)}
-                      />
-                    </View>
-                    <GButton
-                      label="Browse..."
-                      icon="folder"
-                      size="sm"
-                      disabled={ist.active}
-                      onPress={handlePickIpsw}
-                    />
-                    <GButton
-                      label={ist.active ? "Installing..." : "Install"}
-                      icon="download"
-                      variant="primary"
-                      size="sm"
-                      disabled={ist.active || !ipswPathInput().trim()}
-                      onPress={handleStartInstallIpsw}
-                    />
-                  </View>
+              <GSegmented
+                value={tab}
+                items={[
+                  { value: "official", label: "Official Apple IPSW" },
+                  { value: "local", label: "Local .ipsw File" },
+                ]}
+                onChange={(v) =>
+                  runtimeSourceTab.set(v as "official" | "local")
+                }
+              />
 
-                  {(ist.active || ist.phase.length > 0) && (
+              {tab === "official" ? (
+                <GroupedCard>
+                  <View style={{ padding: 12, gap: 10 }}>
                     <View
                       style={{
-                        gap: 6,
-                        paddingTop: 6,
-                        borderTopWidth: 1,
-                        borderTopColor: colors.line,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
                       }}
                     >
+                      <GSegmented
+                        value={officialDeviceFilter()}
+                        items={[
+                          { value: "all", label: "All" },
+                          { value: "iphone", label: "iPhone" },
+                          { value: "duo", label: "Duo" },
+                          { value: "watch", label: "Watch" },
+                        ]}
+                        onChange={(v) => {
+                          officialDeviceFilter.set(
+                            v as "all" | "iphone" | "duo" | "watch"
+                          );
+                          refreshOfficialIpsws(false);
+                        }}
+                      />
+                      <GButton
+                        label={refreshingOfficial() ? "Fetching..." : "Fetch ipsw.me"}
+                        icon="refresh"
+                        size="xs"
+                        disabled={refreshingOfficial()}
+                        onPress={() => refreshOfficialIpsws(true)}
+                      />
+                    </View>
+
+                    <Scroll style={{ maxHeight: 220 }}>
+                      {officialList.length === 0 ? (
+                        <View style={{ padding: 18, alignItems: "center" }}>
+                          <Text style={{ fontSize: 12, color: colors.faint }}>
+                            No matching official IPSW firmware found.
+                          </Text>
+                        </View>
+                      ) : (
+                        officialList.map((item, idx) => {
+                          const hasPartial =
+                            item.downloadedBytes > 0 &&
+                            (item.fileSize === 0 ||
+                              item.downloadedBytes < item.fileSize);
+                          const dlLabel = item.installed
+                            ? "Reinstall"
+                            : hasPartial
+                              ? "Resume"
+                              : "Download & Install";
+                          return (
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                paddingVertical: 9,
+                                paddingHorizontal: 4,
+                                borderBottomWidth:
+                                  idx === officialList.length - 1 ? 0 : 1,
+                                borderBottomColor: colors.line,
+                                gap: 10,
+                              }}
+                            >
+                              <View style={{ flex: 1, gap: 2 }}>
+                                <View
+                                  style={{
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    gap: 6,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 12.5,
+                                      fontWeight: "600",
+                                      color: colors.text,
+                                    }}
+                                  >
+                                    {`${item.deviceName} · ${item.osName} ${item.version}`}
+                                  </Text>
+                                  <GBadge label={item.buildId} tone="neutral" />
+                                  {item.verified && (
+                                    <GBadge label="Verified" tone="up" />
+                                  )}
+                                  {item.installed && (
+                                    <GBadge label="Installed" tone="info" dot />
+                                  )}
+                                </View>
+                                <Text
+                                  style={{
+                                    fontSize: 11,
+                                    color: colors.muted,
+                                  }}
+                                >
+                                  {hasPartial
+                                    ? `${item.deviceId} · ${formatSizeBytes(item.downloadedBytes)} / ${formatSizeBytes(item.fileSize)} downloaded`
+                                    : `${item.deviceId} · ${formatSizeBytes(item.fileSize)} · Apple CDN`}
+                                </Text>
+                              </View>
+                              <GButton
+                                label={dlLabel}
+                                icon="download"
+                                variant={item.installed ? "secondary" : "primary"}
+                                size="xs"
+                                disabled={ist.active}
+                                onPress={() => handleDownloadOfficialIpsw(item)}
+                              />
+                            </View>
+                          );
+                        })
+                      )}
+                    </Scroll>
+                  </View>
+                </GroupedCard>
+              ) : (
+                <GroupedCard>
+                  <View style={{ padding: 12, gap: 10 }}>
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: "600",
+                        color: colors.text,
+                      }}
+                    >
+                      Install from Local .ipsw Firmware
+                    </Text>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <GInput
+                          value={ipswPathInput()}
+                          placeholder="/path/to/iPhone14,8_27.3_24C69_Restore.ipsw"
+                          onChange={(v) => ipswPathInput.set(v)}
+                        />
+                      </View>
+                      <GButton
+                        label="Browse..."
+                        icon="folder"
+                        size="sm"
+                        disabled={ist.active}
+                        onPress={handlePickIpsw}
+                      />
+                      <GButton
+                        label={ist.active ? "Installing..." : "Install"}
+                        icon="download"
+                        variant="primary"
+                        size="sm"
+                        disabled={ist.active || !ipswPathInput().trim()}
+                        onPress={handleStartInstallIpsw}
+                      />
+                    </View>
+                  </View>
+                </GroupedCard>
+              )}
+
+              {(ist.active || ist.phase.length > 0) && (
+                <GroupedCard>
+                  <View style={{ padding: 12, gap: 6 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: "600",
+                          color: ist.error ? colors.danger : colors.text,
+                        }}
+                      >
+                        {ist.phase || "Working"}
+                      </Text>
                       <View
                         style={{
                           flexDirection: "row",
                           alignItems: "center",
-                          justifyContent: "space-between",
+                          gap: 8,
                         }}
                       >
-                        <Text
-                          style={{
-                            fontSize: 12,
-                            fontWeight: "600",
-                            color: ist.error ? colors.danger : colors.text,
-                          }}
-                        >
-                          {ist.phase || "Installing"}
-                        </Text>
                         <Text
                           style={{
                             fontSize: 11,
@@ -2668,31 +3043,39 @@ export function App() {
                         >
                           {Math.round(ist.progress * 100)}%
                         </Text>
+                        {ist.active && (
+                          <GButton
+                            label="Pause"
+                            size="xs"
+                            variant="secondary"
+                            onPress={handleCancelInstall}
+                          />
+                        )}
                       </View>
-                      <GProgress
-                        value={ist.progress}
-                        tone={
-                          ist.error
-                            ? "down"
-                            : ist.progress >= 1
-                              ? "up"
-                              : "primary"
-                        }
-                      />
-                      {ist.detail ? (
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            color: ist.error ? colors.danger : colors.muted,
-                          }}
-                        >
-                          {ist.detail}
-                        </Text>
-                      ) : null}
                     </View>
-                  )}
-                </View>
-              </GroupedCard>
+                    <GProgress
+                      value={ist.progress}
+                      tone={
+                        ist.error
+                          ? "down"
+                          : ist.progress >= 1
+                            ? "up"
+                            : "primary"
+                      }
+                    />
+                    {ist.detail ? (
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          color: ist.error ? colors.danger : colors.muted,
+                        }}
+                      >
+                        {ist.detail}
+                      </Text>
+                    ) : null}
+                  </View>
+                </GroupedCard>
+              )}
 
               {/* Installed Runtimes List */}
               <View style={{ gap: 6 }}>
@@ -2708,13 +3091,13 @@ export function App() {
                 </Text>
                 <GroupedCard>
                   {rtList.length === 0 ? (
-                    <View style={{ padding: 20, alignItems: "center" }}>
+                    <View style={{ padding: 16, alignItems: "center" }}>
                       <Text style={{ fontSize: 12, color: colors.faint }}>
                         No iOS runtimes installed yet.
                       </Text>
                     </View>
                   ) : (
-                    <Scroll style={{ maxHeight: 210 }}>
+                    <Scroll style={{ maxHeight: 150 }}>
                       {rtList.map((rt, idx) => (
                         <View
                           style={{
@@ -2722,7 +3105,7 @@ export function App() {
                             alignItems: "center",
                             justifyContent: "space-between",
                             paddingHorizontal: 12,
-                            paddingVertical: 10,
+                            paddingVertical: 9,
                             borderBottomWidth:
                               idx === rtList.length - 1 ? 0 : 1,
                             borderBottomColor: colors.line,
@@ -2789,7 +3172,10 @@ export function App() {
                   label="Refresh"
                   icon="refresh"
                   size="sm"
-                  onPress={refreshRuntimes}
+                  onPress={() => {
+                    refreshRuntimes();
+                    refreshOfficialIpsws(false);
+                  }}
                 />
                 <GButton
                   label="Done"

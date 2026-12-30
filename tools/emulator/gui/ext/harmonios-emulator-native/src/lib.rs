@@ -97,6 +97,24 @@ struct InstalledApp {
     system: bool,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OfficialIpswItem {
+    id: String,
+    device_id: String,
+    device_name: String,
+    category: String,
+    os_name: String,
+    version: String,
+    build_id: String,
+    url: String,
+    filename: String,
+    file_size: u64,
+    verified: bool,
+    installed: bool,
+    downloaded_bytes: u64,
+}
+
 fn emulator_data_root() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -115,6 +133,468 @@ fn runtimes_json_path() -> PathBuf {
 
 fn runtimes_base_dir() -> PathBuf {
     emulator_data_root().join("runtimes")
+}
+
+fn downloads_base_dir() -> PathBuf {
+    emulator_data_root().join("downloads")
+}
+
+fn install_cancel_flag() -> &'static AtomicBool {
+    static CANCEL: OnceLock<AtomicBool> = OnceLock::new();
+    CANCEL.get_or_init(|| AtomicBool::new(false))
+}
+
+fn active_download_child() -> &'static Mutex<Option<Child>> {
+    static CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+    CHILD.get_or_init(|| Mutex::new(None))
+}
+
+fn official_ipsw_cache() -> &'static Mutex<Vec<OfficialIpswItem>> {
+    static CACHE: OnceLock<Mutex<Vec<OfficialIpswItem>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn curated_official_ipsws() -> Vec<OfficialIpswItem> {
+    let raw = [
+        (
+            "iPhone14,8",
+            "iPhone 14 Plus",
+            "iphone",
+            "iOS",
+            "27.3",
+            "24C69",
+            "https://updates.cdn-apple.com/2026FallFCS/b7ee7ad4-0319-44db-97b7-fdb37260f630/iPhone14,8_27.3_24C69_Restore.ipsw",
+            "iPhone14,8_27.3_24C69_Restore.ipsw",
+            11_637_652_488u64,
+            true,
+        ),
+        (
+            "iPhone19,4",
+            "iPhone Duo",
+            "duo",
+            "iOS",
+            "27.3",
+            "24C69",
+            "https://updates.cdn-apple.com/2026FallFCS/93115af1-9373-4350-9831-bb3913739d1a/iPhone19,4_27.3_24C69_Restore.ipsw",
+            "iPhone19,4_27.3_24C69_Restore.ipsw",
+            14_397_793_469u64,
+            false,
+        ),
+        (
+            "iPhone19,4",
+            "iPhone Duo",
+            "duo",
+            "iOS",
+            "27.3.1",
+            "24C101",
+            "https://updates.cdn-apple.com/2026FallFCS/846e696e-ebd5-4bd7-8099-b33c9361b3a7/iPhone19,4_27.3.1_24C101_Restore.ipsw",
+            "iPhone19,4_27.3.1_24C101_Restore.ipsw",
+            14_257_948_877u64,
+            false,
+        ),
+        (
+            "iPhone14,8",
+            "iPhone 14 Plus",
+            "iphone",
+            "iOS",
+            "27.2.1",
+            "24B156",
+            "https://updates.cdn-apple.com/2026FallFCS/0ec03e65-d2f4-4a62-9710-32e28e126e60/iPhone14,8_27.2.1_24B156_Restore.ipsw",
+            "iPhone14,8_27.2.1_24B156_Restore.ipsw",
+            11_434_857_900u64,
+            false,
+        ),
+        (
+            "Watch7,1",
+            "Apple Watch Series 9",
+            "watch",
+            "watchOS",
+            "27.2",
+            "24S118",
+            "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/Watch7,1_27.2_24S118_Restore.ipsw",
+            "Watch7,1_27.2_24S118_Restore.ipsw",
+            4_200_000_000u64,
+            true,
+        ),
+    ];
+
+    raw.into_iter()
+        .map(
+            |(device_id, device_name, category, os_name, version, build_id, url, filename, file_size, verified)| {
+                OfficialIpswItem {
+                    id: format!("{device_id}-{build_id}"),
+                    device_id: device_id.into(),
+                    device_name: device_name.into(),
+                    category: category.into(),
+                    os_name: os_name.into(),
+                    version: version.into(),
+                    build_id: build_id.into(),
+                    url: url.into(),
+                    filename: filename.into(),
+                    file_size,
+                    verified,
+                    installed: false,
+                    downloaded_bytes: 0,
+                }
+            },
+        )
+        .collect()
+}
+
+fn fetch_ipsw_me_device(
+    device_id: &str,
+    device_name: &str,
+    category: &str,
+    os_name: &str,
+) -> Vec<OfficialIpswItem> {
+    let url = format!("https://api.ipsw.me/v4/device/{device_id}?type=ipsw");
+    let out = match Command::new("curl")
+        .args(["-fsSL", "--connect-timeout", "5", "--max-time", "10", &url])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    let Some(firmwares) = json.get("firmwares").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for fw in firmwares {
+        let version = fw.get("version").and_then(|v| v.as_str()).unwrap_or("");
+        let major: u32 = version
+            .split('.')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if major < 27 {
+            continue;
+        }
+        let build_id = fw.get("buildid").and_then(|v| v.as_str()).unwrap_or("");
+        let dl_url = fw.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if build_id.is_empty() || dl_url.is_empty() {
+            continue;
+        }
+        let file_size = fw.get("filesize").and_then(|v| v.as_u64()).unwrap_or(0);
+        let filename = dl_url
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{device_id}_{version}_{build_id}_Restore.ipsw"));
+        items.push(OfficialIpswItem {
+            id: format!("{device_id}-{build_id}"),
+            device_id: device_id.into(),
+            device_name: device_name.into(),
+            category: category.into(),
+            os_name: os_name.into(),
+            version: version.into(),
+            build_id: build_id.into(),
+            url: dl_url.into(),
+            filename,
+            file_size,
+            verified: false,
+            installed: false,
+            downloaded_bytes: 0,
+        });
+    }
+    items
+}
+
+fn build_official_ipsw_catalog(device_filter: &str, refresh_network: bool) -> Vec<OfficialIpswItem> {
+    let mut items = curated_official_ipsws();
+
+    let mut fetched = if refresh_network {
+        let targets = [
+            ("iPhone14,8", "iPhone 14 Plus", "iphone", "iOS"),
+            ("iPhone19,4", "iPhone Duo", "duo", "iOS"),
+            ("Watch7,1", "Apple Watch Series 9", "watch", "watchOS"),
+            ("AppleTV14,1", "Apple TV 4K (3rd Gen)", "tv", "tvOS"),
+        ];
+        let mut net = Vec::new();
+        for (dev_id, dev_name, cat, os_name) in targets {
+            net.extend(fetch_ipsw_me_device(dev_id, dev_name, cat, os_name));
+        }
+        if let Ok(mut cache) = official_ipsw_cache().lock() {
+            *cache = net.clone();
+        }
+        net
+    } else {
+        official_ipsw_cache()
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    };
+
+    for item in fetched.drain(..) {
+        if !items
+            .iter()
+            .any(|existing| existing.url == item.url || existing.id == item.id)
+        {
+            items.push(item);
+        }
+    }
+
+    let installed_runtimes = runtime_store()
+        .lock()
+        .map(|r| r.clone())
+        .unwrap_or_default();
+    let dl_dir = downloads_base_dir();
+
+    for item in &mut items {
+        item.installed = installed_runtimes.iter().any(|r| {
+            r.ready
+                && (r.build_version.eq_ignore_ascii_case(&item.build_id)
+                    || (r.os_name.eq_ignore_ascii_case(&item.os_name)
+                        && r.os_version == item.version))
+        });
+        let local_file = dl_dir.join(&item.filename);
+        item.downloaded_bytes = std::fs::metadata(&local_file).map(|m| m.len()).unwrap_or(0);
+    }
+
+    let filter = device_filter.trim().to_ascii_lowercase();
+    if !filter.is_empty() && filter != "all" {
+        items.retain(|it| it.category == filter || it.os_name.to_ascii_lowercase() == filter);
+    }
+    items
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{} KB", bytes / 1024)
+    }
+}
+
+fn probe_remote_content_length(url: &str) -> u64 {
+    let Ok(out) = Command::new("curl")
+        .args(["-sSIL", "--connect-timeout", "8", "--max-time", "12", url])
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut len = 0u64;
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(parsed) = v.trim().parse::<u64>() {
+                    if parsed > 0 {
+                        len = parsed;
+                    }
+                }
+            }
+        }
+    }
+    len
+}
+
+fn run_download_and_install_worker(url: String, filename: String, expected_bytes: u64) {
+    let fail = |msg: String| {
+        session().append_log(format!("IPSW download failed: {msg}"));
+        set_install_state(false, "Failed", 0.0, msg.clone(), msg, "");
+    };
+
+    install_cancel_flag().store(false, Ordering::Release);
+
+    let dl_dir = downloads_base_dir();
+    if let Err(err) = std::fs::create_dir_all(&dl_dir) {
+        fail(format!("create downloads dir {}: {err}", dl_dir.display()));
+        return;
+    }
+    let safe_name = sanitize_path_component(
+        Path::new(&filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Restore.ipsw"),
+    );
+    let dest_path = dl_dir.join(if safe_name.ends_with(".ipsw") {
+        safe_name
+    } else {
+        format!("{safe_name}.ipsw")
+    });
+
+    set_install_state(
+        true,
+        "Connecting to Apple CDN",
+        0.02,
+        format!("Preparing download for {}...", dest_path.file_name().and_then(|s| s.to_str()).unwrap_or("Restore.ipsw")),
+        "",
+        "",
+    );
+
+    let total_bytes = if expected_bytes > 0 {
+        expected_bytes
+    } else {
+        probe_remote_content_length(&url)
+    };
+
+    let existing_bytes = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+    if total_bytes > 0 && existing_bytes == total_bytes {
+        session().append_log(format!(
+            "Using already-downloaded IPSW: {}",
+            dest_path.display()
+        ));
+        run_install_ipsw_worker(dest_path);
+        return;
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-L",
+        "-f",
+        "-sS",
+        "--retry",
+        "3",
+        "--retry-delay",
+        "2",
+        "-C",
+        "-",
+        "-o",
+    ])
+    .arg(&dest_path)
+    .arg(&url)
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            fail(format!("spawn curl: {err}"));
+            return;
+        }
+    };
+    if let Ok(mut slot) = active_download_child().lock() {
+        *slot = Some(child);
+    }
+
+    let mut last_bytes = existing_bytes;
+    let mut last_tick = std::time::Instant::now();
+    let mut speed_bps: f64 = 0.0;
+
+    let exit_status = loop {
+        if install_cancel_flag().load(Ordering::Acquire) {
+            if let Ok(mut slot) = active_download_child().lock() {
+                if let Some(mut c) = slot.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            let cur = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+            set_install_state(
+                false,
+                "Paused",
+                if total_bytes > 0 {
+                    (cur as f32 / total_bytes as f32).clamp(0.0, 0.99)
+                } else {
+                    0.0
+                },
+                format!(
+                    "Download paused at {} — click Download & Install to resume",
+                    format_bytes(cur)
+                ),
+                "",
+                "",
+            );
+            return;
+        }
+
+        let maybe_done = {
+            let mut slot = active_download_child().lock().ok();
+            match slot.as_mut().and_then(|s| s.as_mut()) {
+                Some(c) => match c.try_wait() {
+                    Ok(Some(status)) => {
+                        let finished = slot.and_then(|mut s| s.take());
+                        let stderr_msg = finished
+                            .and_then(|mut ch| ch.stderr.take())
+                            .map(|mut err| {
+                                let mut buf = String::new();
+                                let _ = std::io::Read::read_to_string(&mut err, &mut buf);
+                                buf
+                            })
+                            .unwrap_or_default();
+                        Some((status, stderr_msg))
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        if let Some(mut s) = slot {
+                            s.take();
+                        }
+                        fail(format!("curl wait error: {e}"));
+                        return;
+                    }
+                },
+                None => {
+                    fail("download process lost".into());
+                    return;
+                }
+            }
+        };
+
+        if let Some(done) = maybe_done {
+            break done;
+        }
+
+        let cur = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+        let dt = last_tick.elapsed().as_secs_f64();
+        if dt >= 0.35 {
+            let delta = cur.saturating_sub(last_bytes) as f64;
+            let inst = delta / dt;
+            speed_bps = if speed_bps <= 1.0 {
+                inst
+            } else {
+                speed_bps * 0.6 + inst * 0.4
+            };
+            last_bytes = cur;
+            last_tick = std::time::Instant::now();
+        }
+        let progress = if total_bytes > 0 {
+            (cur as f32 / total_bytes as f32).clamp(0.01, 0.99)
+        } else {
+            0.15
+        };
+        let speed_mb = speed_bps / (1024.0 * 1024.0);
+        let detail = if total_bytes > 0 {
+            format!(
+                "{} / {} · {:.1} MB/s",
+                format_bytes(cur),
+                format_bytes(total_bytes),
+                speed_mb
+            )
+        } else {
+            format!("{} downloaded · {:.1} MB/s", format_bytes(cur), speed_mb)
+        };
+        set_install_state(true, "Downloading Official IPSW", progress, detail, "", "");
+        thread::sleep(Duration::from_millis(250));
+    };
+
+    let (status, stderr_msg) = exit_status;
+    if !status.success() {
+        let msg = if stderr_msg.trim().is_empty() {
+            format!("curl exited with status {status}")
+        } else {
+            stderr_msg.trim().to_string()
+        };
+        fail(msg);
+        return;
+    }
+
+    session().append_log(format!(
+        "Downloaded official Apple IPSW -> {}",
+        dest_path.display()
+    ));
+    run_install_ipsw_worker(dest_path);
 }
 
 fn now_unix_secs() -> u64 {
@@ -1140,52 +1620,9 @@ print(json.dumps(apps))
 }
 
 fn default_device_store() -> DeviceStoreData {
-    let root = emulator_data_root().join("devices");
-    let now = now_unix_secs();
-    let has_273 = has_ready_runtime_for("iOS", "27.3");
     DeviceStoreData {
-        selected_id: "sim-iphone-duo-273".into(),
-        devices: vec![
-            DeviceRecord {
-                id: "sim-iphone-duo-273".into(),
-                udid: make_udid("sim-iphone-duo-273", 1),
-                name: "iPhone Duo".into(),
-                model: "Simulator".into(),
-                profile: "duo".into(),
-                os_version: "27.3".into(),
-                os_name: "iOS".into(),
-                duo_unfolded: true,
-                available: has_273,
-                data_dir: root.join("sim-iphone-duo-273").to_string_lossy().into_owned(),
-                created_at: now,
-            },
-            DeviceRecord {
-                id: "sim-iphone-16-pro-273".into(),
-                udid: make_udid("sim-iphone-16-pro-273", 2),
-                name: "iPhone 18 Pro".into(),
-                model: "iPhone 18 Pro".into(),
-                profile: "iphone".into(),
-                os_version: "27.3".into(),
-                os_name: "iOS".into(),
-                duo_unfolded: false,
-                available: has_273,
-                data_dir: root.join("sim-iphone-16-pro-273").to_string_lossy().into_owned(),
-                created_at: now,
-            },
-            DeviceRecord {
-                id: "sim-apple-watch-273".into(),
-                udid: make_udid("sim-apple-watch-273", 3),
-                name: "Apple Watch".into(),
-                model: "Apple Watch Series 10".into(),
-                profile: "watch".into(),
-                os_version: "27.3".into(),
-                os_name: "watchOS".into(),
-                duo_unfolded: false,
-                available: has_273,
-                data_dir: root.join("sim-apple-watch-273").to_string_lossy().into_owned(),
-                created_at: now,
-            },
-        ],
+        selected_id: String::new(),
+        devices: Vec::new(),
     }
 }
 
@@ -1211,7 +1648,6 @@ fn load_device_store() -> DeviceStoreData {
     let mut store = std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<DeviceStoreData>(&raw).ok())
-        .filter(|s| !s.devices.is_empty())
         .unwrap_or_else(|| {
             let seeded = default_device_store();
             save_device_store(&seeded);
@@ -2121,6 +2557,112 @@ end try"#;
     pub fn clear_logs() -> String {
         session().clear_logs();
         serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// List official Apple IPSW firmware images (curated Apple CDN URLs +
+    /// optional live `api.ipsw.me` refresh), matching `ohos-installer`.
+    pub fn list_official_ipsws(device_filter: String, refresh_network: bool) -> String {
+        let items = build_official_ipsw_catalog(&device_filter, refresh_network);
+        serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Download an official Apple IPSW with resumable `curl -C -` into
+    /// `~/.harmonios/emulator/downloads/` and automatically install/mount it.
+    pub fn download_and_install_ipsw(
+        url: String,
+        filename: String,
+        expected_bytes: i64,
+    ) -> String {
+        let trimmed_url = url.trim().to_string();
+        if trimmed_url.is_empty() || !trimmed_url.starts_with("http") {
+            let st = set_install_state(
+                false,
+                "Failed",
+                0.0,
+                "Invalid IPSW URL",
+                "Invalid IPSW URL",
+                "",
+            );
+            return serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+        }
+        if let Ok(guard) = install_state_lock().lock() {
+            if guard.active {
+                return serde_json::to_string(&*guard).unwrap_or_else(|_| "{}".into());
+            }
+        }
+        let fname = if filename.trim().is_empty() {
+            trimmed_url
+                .rsplit('/')
+                .next()
+                .unwrap_or("Restore.ipsw")
+                .to_string()
+        } else {
+            filename.trim().to_string()
+        };
+        let expected = if expected_bytes > 0 {
+            expected_bytes as u64
+        } else {
+            0
+        };
+        let st = set_install_state(
+            true,
+            "Starting download",
+            0.01,
+            format!("Queued {fname}..."),
+            "",
+            "",
+        );
+        thread::spawn(move || {
+            run_download_and_install_worker(trimmed_url, fname, expected);
+        });
+        serde_json::to_string(&st).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Pause/cancel an in-flight official IPSW download (partial file is kept
+    /// so subsequent downloads resume cleanly via `curl -C -`).
+    pub fn cancel_install() -> String {
+        install_cancel_flag().store(true, Ordering::Release);
+        if let Ok(mut slot) = active_download_child().lock() {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        let st = install_state_lock()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        serde_json::to_string(&st).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Clear all persistent simulator devices and data directories so the user
+    /// can walk through a clean-slate simulator creation flow.
+    pub fn clear_all_data() -> String {
+        stop_live_vm_inner(false);
+        install_cancel_flag().store(true, Ordering::Release);
+        if let Ok(mut slot) = active_download_child().lock() {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        let _ = std::fs::remove_dir_all(emulator_data_root().join("devices"));
+        let _ = std::fs::remove_file(devices_json_path());
+        if let Ok(mut store) = device_store().lock() {
+            *store = default_device_store();
+            save_device_store(&store);
+        }
+        if let Ok(mut cache) = app_scan_cache().lock() {
+            cache.clear();
+        }
+        session().set_boot_state(false, "ready", "Cleared all simulator data");
+        session().append_log("Cleared all simulator devices and data");
+        session().render_frame();
+        device_store()
+            .lock()
+            .ok()
+            .and_then(|s| serde_json::to_string(&*s).ok())
+            .unwrap_or_else(|| "{\"selectedId\":\"\",\"devices\":[]}".into())
     }
 
     /// Execute an arm64/arm64e iOS Mach-O image in an isolated `hm-emulator`
