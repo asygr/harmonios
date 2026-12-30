@@ -93,6 +93,7 @@ impl State {
             note.filter,
             EVFILT_READ
                 | EVFILT_WRITE
+                | EVFILT_SOCK
                 | EVFILT_VNODE
                 | EVFILT_PROC
                 | EVFILT_SIGNAL
@@ -114,6 +115,7 @@ impl State {
                 note.filter,
                 EVFILT_READ
                     | EVFILT_WRITE
+                    | EVFILT_SOCK
                     | EVFILT_VNODE
                     | EVFILT_PROC
                     | EVFILT_SIGNAL
@@ -126,12 +128,13 @@ impl State {
             if note.flags & !CONTROL_FLAGS != 0 || note.flags & required == 0 {
                 return Err(EINVAL);
             }
-            if note.filter == EVFILT_READ {
+            if matches!(note.filter, EVFILT_READ | EVFILT_WRITE | EVFILT_SOCK) {
                 let mut regs = self.pty_reads.lock().unwrap_or_else(|e| e.into_inner());
                 if note.flags & EV_DELETE != 0 {
                     if let Some(idx) = regs.iter().position(|r| {
                         r.workloop == workloop
                             && r.ident == note.ident
+                            && reg_filter(&r.raw_event) == note.filter
                             && udata_matches(&r.raw_event, note)
                     }) {
                         let saved_flags =
@@ -148,9 +151,13 @@ impl State {
                 } else if let Some(existing) = regs.iter_mut().find(|r| {
                     r.workloop == workloop
                         && r.ident == note.ident
+                        && reg_filter(&r.raw_event) == note.filter
                         && udata_matches(&r.raw_event, note)
                 }) {
                     existing.raw_event = *event;
+                    if note.flags & EV_ADD != 0 {
+                        existing.fired_fflags = 0;
+                    }
                     if note.flags & EV_DISABLE != 0 {
                         existing.enabled = false;
                     } else if note.flags & (EV_ADD | EV_ENABLE) != 0 && !existing.defer_delete {
@@ -163,6 +170,7 @@ impl State {
                         raw_event: *event,
                         enabled: (note.flags & EV_DISABLE) == 0,
                         defer_delete: false,
+                        fired_fflags: 0,
                     });
                 }
             } else if note.filter == EVFILT_PROC {

@@ -342,6 +342,25 @@ fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     };
     let _gate = HostGate::new(process);
     let error = unsafe { callback(process.host_context, host.host(), &address) };
+    if address.port == 443 {
+        static CONN443_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if CONN443_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 25 {
+            if let Some(console) = process.console {
+                let msg = format!(
+                    "[net443] pid={} connect fd={} fam={} ip={}.{}.{}.{}:443 err={}\n",
+                    process.pid,
+                    frame.arguments[0],
+                    address.family,
+                    address.address[0],
+                    address.address[1],
+                    address.address[2],
+                    address.address[3],
+                    error
+                );
+                unsafe { console(process.host_context, 2, msg.as_ptr(), msg.len()) };
+            }
+        }
+    }
     process
         .net_connects
         .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -404,6 +423,19 @@ fn send(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u64, 
             &mut count,
         )
     };
+    if process.pid > 50 && size > 0 {
+        static SEND_LOG: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        if SEND_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+            if let Some(console) = process.console {
+                let msg = format!(
+                    "[net443] pid={} send fd={} size={} count={} err={}\n",
+                    process.pid, frame.arguments[0], size, count, error
+                );
+                unsafe { console(process.host_context, 2, msg.as_ptr(), msg.len()) };
+            }
+        }
+    }
     if error != 0 {
         return Err(error);
     }

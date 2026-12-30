@@ -791,3 +791,145 @@ fn evfilt_proc_udata_specific_coexists_on_same_workloop_and_pid() {
         .collect();
     assert_eq!(matching, vec![(0x1111, NOTE_EXIT), (0x2222, NOTE_EXEC)]);
 }
+
+#[test]
+fn evfilt_write_coexists_with_evfilt_read_and_fires_on_writable_pipe() {
+    extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+
+    let mut memory = Memory(vec![0u8; 0x600]);
+    let process = process(&mut memory);
+    let guest_fd = process
+        .files
+        .insert_socket(write_fd)
+        .expect("insert write fd");
+    let workloop = 0x6000_0000_0000_5678u64;
+
+    // Register EVFILT_READ and EVFILT_WRITE on the same (workloop, guest_fd, udata).
+    let mut n_read = manager_note(EV_ADD | EV_ENABLE | EV_ONESHOT, 0);
+    n_read.filter = EVFILT_READ;
+    n_read.ident = u64::from(guest_fd);
+    n_read.udata = 0xabc;
+    write_event(&mut memory, 0, n_read);
+    let mut t1 = frame(BASE, 1, 0, 0, 0x403);
+    t1.number = 375;
+    t1.arguments[0] = workloop;
+    assert!(process.dispatch(&mut t1));
+
+    let mut n_write = manager_note(EV_ADD | EV_ENABLE | EV_ONESHOT, 0);
+    n_write.filter = EVFILT_WRITE;
+    n_write.ident = u64::from(guest_fd);
+    n_write.udata = 0xabc;
+    write_event(&mut memory, 0, n_write);
+    let mut t2 = frame(BASE, 1, 0, 0, 0x403);
+    t2.number = 375;
+    t2.arguments[0] = workloop;
+    assert!(process.dispatch(&mut t2));
+
+    // Both registrations must coexist in pty_reads.
+    {
+        let regs = process.workqueue.pty_reads.lock().unwrap();
+        let filters: Vec<i16> = regs
+            .iter()
+            .filter(|r| r.workloop == workloop && r.ident == u64::from(guest_fd))
+            .map(|r| reg_filter(&r.raw_event))
+            .collect();
+        assert_eq!(filters, vec![EVFILT_READ, EVFILT_WRITE]);
+    }
+
+    // Pop the ready EVFILT_WRITE event from the workloop.
+    assert_eq!(
+        process.workqueue.next_machport_workloop(&process),
+        workloop
+    );
+    let mut out = [0u8; KEVENT_QOS_SIZE];
+    assert!(process
+        .workqueue
+        .pop_machport(&process, workloop, out.as_mut_ptr(), 0, 0, None));
+    assert_eq!(i16::from_le_bytes(out[8..10].try_into().unwrap()), EVFILT_WRITE);
+    assert!(read_u64(&out, 32) > 0);
+
+    // Deleting EVFILT_WRITE must leave EVFILT_READ intact.
+    let mut del_write = manager_note(EV_DELETE, 0);
+    del_write.filter = EVFILT_WRITE;
+    del_write.ident = u64::from(guest_fd);
+    del_write.udata = 0xabc;
+    write_event(&mut memory, 0, del_write);
+    let mut t3 = frame(BASE, 1, 0, 0, 0x403);
+    t3.number = 375;
+    t3.arguments[0] = workloop;
+    assert!(process.dispatch(&mut t3));
+    {
+        let regs = process.workqueue.pty_reads.lock().unwrap();
+        let filters: Vec<i16> = regs
+            .iter()
+            .filter(|r| r.workloop == workloop && r.ident == u64::from(guest_fd))
+            .map(|r| reg_filter(&r.raw_event))
+            .collect();
+        assert_eq!(filters, vec![EVFILT_READ]);
+    }
+
+    unsafe {
+        close(write_fd);
+        close(read_fd);
+    }
+}
+
+#[test]
+fn evfilt_sock_fires_note_connected_once_on_connected_socket() {
+    extern "C" {
+        fn socketpair(domain: i32, ty: i32, proto: i32, sv: *mut i32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    const AF_UNIX: i32 = 1;
+    #[cfg(not(target_os = "macos"))]
+    const AF_UNIX: i32 = 1;
+    const SOCK_STREAM: i32 = 1;
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { socketpair(AF_UNIX, SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+    let (a, b) = (fds[0], fds[1]);
+
+    let mut memory = Memory(vec![0u8; 0x600]);
+    let process = process(&mut memory);
+    let guest_fd = process.files.insert_socket(a).expect("insert socket fd");
+    let workloop = 0x6000_0000_0000_9abcu64;
+
+    let mut note = manager_note(EV_ADD | EV_ENABLE | EV_UDATA_SPECIFIC, NOTE_CONNECTED);
+    note.filter = EVFILT_SOCK;
+    note.ident = u64::from(guest_fd);
+    note.udata = 0x999;
+    write_event(&mut memory, 0, note);
+    let mut t1 = frame(BASE, 1, 0, 0, 0x403);
+    t1.number = 375;
+    t1.arguments[0] = workloop;
+    assert!(process.dispatch(&mut t1));
+    assert_eq!(t1.nzcv & crate::darwin::CARRY, 0);
+
+    assert_eq!(process.workqueue.next_machport_workloop(&process), workloop);
+    let mut out = [0u8; KEVENT_QOS_SIZE];
+    assert!(process
+        .workqueue
+        .pop_machport(&process, workloop, out.as_mut_ptr(), 0, 0, None));
+    assert_eq!(
+        i16::from_le_bytes(out[8..10].try_into().unwrap()),
+        EVFILT_SOCK
+    );
+    assert_eq!(
+        u32::from_le_bytes(out[24..28].try_into().unwrap()),
+        NOTE_CONNECTED
+    );
+
+    // Second poll must not re-fire NOTE_CONNECTED.
+    assert_eq!(process.workqueue.next_machport_workloop(&process), 0);
+
+    unsafe {
+        close(a);
+        close(b);
+    }
+}

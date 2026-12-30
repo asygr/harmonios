@@ -92,9 +92,14 @@ const EVFILT_TIMER: i16 = -7;
 const EVFILT_MACHPORT: i16 = -8;
 const EVFILT_FS: i16 = -9;
 const EVFILT_USER: i16 = -10;
+const EVFILT_SOCK: i16 = -13;
 const EVFILT_EXCEPT: i16 = -13;
 const EVFILT_MEMORYSTATUS: i16 = -14;
 const EVFILT_WORKLOOP: i16 = -17;
+const NOTE_CONNRESET: u32 = 0x0000_0001;
+const NOTE_READCLOSED: u32 = 0x0000_0002;
+const NOTE_CONNECTED: u32 = 0x0000_0800;
+const NOTE_DISCONNECTED: u32 = 0x0000_1000;
 const NOTE_TRIGGER: u32 = 0x0100_0000;
 const NOTE_FFAND: u32 = 0x4000_0000;
 const NOTE_FFOR: u32 = 0x8000_0000;
@@ -176,6 +181,7 @@ struct PtyReadReg {
     raw_event: [u8; KEVENT_QOS_SIZE],
     enabled: bool,
     defer_delete: bool,
+    fired_fflags: u32,
 }
 
 struct ProcWatchReg {
@@ -415,6 +421,153 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 
 fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn console_log(process: &Process, msg: &str) {
+    if let Some(console) = process.console {
+        unsafe {
+            console(process.host_context, 2, msg.as_ptr(), msg.len());
+        }
+    }
+}
+
+fn reg_filter(raw_event: &[u8; KEVENT_QOS_SIZE]) -> i16 {
+    i16::from_le_bytes(raw_event[8..10].try_into().unwrap())
+}
+
+fn poll_sock_fd(
+    process: &Process,
+    fd: u32,
+    req_fflags: u32,
+    already_fired: u32,
+) -> Option<(u32, bool)> {
+    let want = req_fflags & (NOTE_CONNRESET | NOTE_READCLOSED | NOTE_CONNECTED | NOTE_DISCONNECTED);
+    let pending_want = want & !already_fired;
+    if pending_want == 0 {
+        return None;
+    }
+    if process.necp.contains(fd) || super::pty::is_pty_fd(process, fd) {
+        return None;
+    }
+    let lease = process.files.lease(fd, process.host_context, process.close)?;
+    if lease.kind() != crate::vfs::DescriptorKind::Socket {
+        return None;
+    }
+    let host_fd = lease.host();
+    if host_fd < 0 {
+        return None;
+    }
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut std::ffi::c_void,
+            optlen: *mut u32,
+        ) -> i32;
+    }
+    let mut pfd = PollFd {
+        fd: host_fd,
+        events: 0x001d, // POLLIN | POLLOUT | POLLERR | POLLHUP
+        revents: 0,
+    };
+    let rc = unsafe { poll(&mut pfd, 1, 0) };
+    if rc <= 0 || pfd.revents == 0 {
+        return None;
+    }
+    let mut matched = 0u32;
+    if (pending_want & NOTE_CONNECTED) != 0
+        && (pfd.revents & 0x0004) != 0
+        && (pfd.revents & 0x0008) == 0
+    {
+        #[cfg(target_os = "macos")]
+        const SOL_SOCKET: i32 = 0xffff;
+        #[cfg(target_os = "macos")]
+        const SO_ERROR: i32 = 0x1007;
+        #[cfg(not(target_os = "macos"))]
+        const SOL_SOCKET: i32 = 1;
+        #[cfg(not(target_os = "macos"))]
+        const SO_ERROR: i32 = 4;
+        let mut so_err: i32 = 0;
+        let mut optlen: u32 = std::mem::size_of::<i32>() as u32;
+        if unsafe {
+            getsockopt(
+                host_fd,
+                SOL_SOCKET,
+                SO_ERROR,
+                (&mut so_err as *mut i32).cast::<std::ffi::c_void>(),
+                &mut optlen,
+            )
+        } == 0
+            && so_err == 0
+        {
+            matched |= NOTE_CONNECTED;
+        }
+    }
+    if (pending_want & NOTE_CONNRESET) != 0 && (pfd.revents & 0x0008) != 0 {
+        matched |= NOTE_CONNRESET;
+    }
+    if (pending_want & NOTE_READCLOSED) != 0 && (pfd.revents & 0x0010) != 0 {
+        matched |= NOTE_READCLOSED;
+    }
+    if (pending_want & NOTE_DISCONNECTED) != 0 && (pfd.revents & 0x0018) != 0 {
+        matched |= NOTE_DISCONNECTED;
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some((matched, (pfd.revents & 0x0018) != 0))
+}
+
+fn poll_fd_rw(process: &Process, fd: u32, filter: i16) -> Option<(u64, bool)> {
+    if filter == EVFILT_WRITE {
+        poll_writable_fd(process, fd)
+    } else {
+        poll_readable_fd(process, fd)
+    }
+}
+
+fn poll_writable_fd(process: &Process, fd: u32) -> Option<(u64, bool)> {
+    if process.necp.contains(fd) || super::pty::is_pty_fd(process, fd) {
+        return None;
+    }
+    let lease = process.files.lease(fd, process.host_context, process.close)?;
+    let host_fd = lease.host();
+    if host_fd < 0 {
+        return None;
+    }
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    }
+    let mut pfd = PollFd {
+        fd: host_fd,
+        events: 0x0004, // POLLOUT
+        revents: 0,
+    };
+    let rc = unsafe { poll(&mut pfd, 1, 0) };
+    if rc <= 0 || (pfd.revents & 0x000c) == 0 {
+        return None;
+    }
+    let is_eof = (pfd.revents & 0x0018) != 0; // POLLERR | POLLHUP
+    let avail = if (pfd.revents & 0x0004) != 0 {
+        65536
+    } else {
+        0
+    };
+    Some((avail, is_eof))
 }
 
 fn poll_readable_fd(process: &Process, fd: u32) -> Option<(u64, bool)> {
