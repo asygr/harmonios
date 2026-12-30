@@ -4,6 +4,7 @@
 //! FFI call. Session metadata uses owned, bounded history and a HashMap lookup.
 
 use std::collections::{HashMap, VecDeque};
+use std::mem::MaybeUninit;
 
 const MAX_RECENT: usize = 64;
 const MAX_VALID: usize = 4096;
@@ -323,6 +324,25 @@ pub extern "C" fn hm_rust_frame_valid_count() -> usize {
     lock().valid.len()
 }
 
+/// Copy the newest matching entries without an intermediate collection
+/// while the diagnostics lock is held, preserving chronological order.
+fn copy_latest_matching<'a, T: Copy + 'a>(
+    entries: impl DoubleEndedIterator<Item = &'a T>,
+    output: &mut [MaybeUninit<T>],
+    mut matches: impl FnMut(&T) -> bool,
+) -> usize {
+    let mut count = 0;
+    for (destination, entry) in output
+        .iter_mut()
+        .zip(entries.rev().filter(|entry| matches(entry)))
+    {
+        destination.write(*entry);
+        count += 1;
+    }
+    output[..count].reverse();
+    count
+}
+
 /// # Safety
 /// `out` must have space for `capacity` records.
 #[unsafe(no_mangle)]
@@ -336,17 +356,10 @@ pub unsafe extern "C" fn hm_rust_frame_snapshot(
         return 0;
     }
     let diagnostics = lock();
-    let output = unsafe { std::slice::from_raw_parts_mut(out, capacity) };
-    let selected: Vec<_> = diagnostics
-        .recent
-        .iter()
-        .filter(|frame| !filter_session || frame.session_id == session_id)
-        .collect();
-    let start = selected.len().saturating_sub(capacity);
-    for (index, frame) in selected[start..].iter().enumerate() {
-        output[index] = **frame;
-    }
-    selected.len() - start
+    let output = unsafe { std::slice::from_raw_parts_mut(out.cast::<MaybeUninit<_>>(), capacity) };
+    copy_latest_matching(diagnostics.recent.iter(), output, |frame| {
+        !filter_session || frame.session_id == session_id
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -381,23 +394,135 @@ pub unsafe extern "C" fn hm_rust_frame_timeline(
         return 0;
     }
     let diagnostics = lock();
-    let output = unsafe { std::slice::from_raw_parts_mut(out, capacity) };
-    let selected: Vec<_> = diagnostics
-        .timeline
-        .iter()
-        .filter(|entry| entry.presented && !entry.replayed)
-        .filter(|entry| !filter_session || entry.session_id == session_id)
-        .collect();
-    let start = selected.len().saturating_sub(capacity);
-    for (index, entry) in selected[start..].iter().enumerate() {
-        output[index] = **entry;
-    }
-    selected.len() - start
+    let output = unsafe { std::slice::from_raw_parts_mut(out.cast::<MaybeUninit<_>>(), capacity) };
+    copy_latest_matching(diagnostics.timeline.iter(), output, |entry| {
+        entry.presented && !entry.replayed && (!filter_session || entry.session_id == session_id)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static GLOBAL_FFI_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn export_matches_previous_suffix_and_leaves_tail_untouched() {
+        for len in 0..=16 {
+            let mut queue = VecDeque::with_capacity(16);
+            queue.extend(100..116);
+            queue.drain(..10);
+            queue.extend(0..len);
+            for capacity in 0..=24 {
+                for modulus in 1..=5 {
+                    let expected: Vec<_> =
+                        queue.iter().copied().filter(|n| n % modulus == 0).collect();
+                    let expected = &expected[expected.len().saturating_sub(capacity)..];
+                    let mut output = vec![MaybeUninit::new(u32::MAX); capacity];
+                    let count =
+                        copy_latest_matching(queue.iter(), &mut output, |n| n % modulus == 0);
+                    assert_eq!(count, expected.len());
+                    let output: Vec<_> = output
+                        .into_iter()
+                        .map(|n| unsafe { n.assume_init() })
+                        .collect();
+                    assert_eq!(&output[..count], expected);
+                    assert!(output[count..].iter().all(|&n| n == u32::MAX));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_stops_scanning_when_full() {
+        let queue: VecDeque<_> = (0..MAX_TIMELINE).collect();
+        let mut output = [MaybeUninit::uninit(); 3];
+        let mut tested = 0;
+        let count = copy_latest_matching(queue.iter(), &mut output, |n| {
+            tested += 1;
+            n % 2 == 0
+        });
+        assert_eq!(count, 3);
+        assert_eq!(
+            output.map(|n| unsafe { n.assume_init() }),
+            [4090, 4092, 4094]
+        );
+        assert_eq!(tested, 6);
+        assert_eq!(
+            copy_latest_matching(queue.iter(), &mut [], |_| panic!("zero capacity")),
+            0
+        );
+    }
+
+    #[test]
+    fn ffi_exports_latest_session_frames_and_filters_timeline() {
+        let _guard = GLOBAL_FFI_TEST.lock().unwrap();
+        hm_rust_frame_reset();
+        for (sid, presented, replayed) in [
+            (1, true, false),
+            (2, true, false),
+            (1, false, false),
+            (1, true, true),
+            (1, true, false),
+            (2, true, false),
+        ] {
+            lock().record(FrameRecord {
+                session_id: sid,
+                presented,
+                replayed,
+                ..FrameRecord::default()
+            });
+        }
+        let mut frames = [FrameRecord {
+            sequence: u64::MAX,
+            ..FrameRecord::default()
+        }; 5];
+        assert_eq!(
+            unsafe { hm_rust_frame_snapshot(1, true, 2, frames.as_mut_ptr()) },
+            2
+        );
+        assert_eq!([frames[0].sequence, frames[1].sequence], [4, 5]);
+        assert_eq!(frames[2].sequence, u64::MAX);
+        assert_eq!(
+            unsafe { hm_rust_frame_snapshot(0, false, 2, frames.as_mut_ptr()) },
+            2
+        );
+        assert_eq!([frames[0].sequence, frames[1].sequence], [5, 6]);
+        let mut uninitialized = [MaybeUninit::<FrameRecord>::uninit(); 5];
+        assert_eq!(
+            unsafe { hm_rust_frame_snapshot(1, true, 2, uninitialized.as_mut_ptr().cast()) },
+            2
+        );
+        assert_eq!(unsafe { uninitialized[0].assume_init() }.sequence, 4);
+        assert_eq!(unsafe { uninitialized[1].assume_init() }.sequence, 5);
+        let mut timeline = [TimelineEntry {
+            sequence: u64::MAX,
+            ..TimelineEntry::default()
+        }; 5];
+        assert_eq!(
+            unsafe { hm_rust_frame_timeline(1, true, 5, timeline.as_mut_ptr()) },
+            2
+        );
+        assert_eq!([timeline[0].sequence, timeline[1].sequence], [1, 5]);
+        assert_eq!(timeline[2].sequence, u64::MAX);
+        assert_eq!(
+            unsafe { hm_rust_frame_timeline(0, false, 2, timeline.as_mut_ptr()) },
+            2
+        );
+        assert_eq!([timeline[0].sequence, timeline[1].sequence], [5, 6]);
+        assert_eq!(
+            unsafe { hm_rust_frame_timeline(9, true, 5, timeline.as_mut_ptr()) },
+            0
+        );
+        assert_eq!(
+            unsafe { hm_rust_frame_snapshot(1, true, 0, std::ptr::null_mut()) },
+            0
+        );
+        assert_eq!(
+            unsafe { hm_rust_frame_timeline(1, true, 0, std::ptr::null_mut()) },
+            0
+        );
+    }
 
     #[test]
     fn fnv_matches_the_existing_abi() {
@@ -456,6 +581,7 @@ mod tests {
 
     #[test]
     fn gpu_present_records_valid_visible_frame_without_cpu_pixels() {
+        let _guard = GLOBAL_FFI_TEST.lock().unwrap();
         hm_rust_frame_reset();
         let record = FrameRecord {
             source: 3,
@@ -483,6 +609,7 @@ mod tests {
 
     #[test]
     fn frame_hash_reflects_top_row_changes() {
+        let _guard = GLOBAL_FFI_TEST.lock().unwrap();
         hm_rust_frame_reset();
         let make = |top_b: u8, sid: u64| {
             let mut buf = [0u8; 2 * 4 * 2];
