@@ -159,6 +159,7 @@ struct AudioGuestState {
     void *stubAudioSession = nullptr;
     void *stubAudioSessionDelegate = nullptr;
     void *stubAudioRoute = nullptr;
+    void *stubAudioSpeakerOutputs = nullptr;
     void *cachedAudioFormat = nullptr;
     OrigFindNextFn origAudioCompFindNext = nullptr;
     OrigInstanceNewFn origAudioCompNew = nullptr;

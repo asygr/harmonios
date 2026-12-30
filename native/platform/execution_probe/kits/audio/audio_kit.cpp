@@ -204,6 +204,74 @@ void *HookAudioStubInit(void *self, void *)
     return self;
 }
 
+void *HookAudioPortSpeakerString(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return Utf8ToGuestString(calls, "Speaker");
+}
+
+bool HookAudioPortFalse(void *, void *)
+{
+    return false;
+}
+
+void *HookAudioPortNil(void *, void *)
+{
+    return nullptr;
+}
+
+void *EnsureStubSpeakerOutputs(GuestSceneCalls &calls)
+{
+    auto &ag = gAudioGuest.current();
+    if (ag.stubAudioSpeakerOutputs) return ag.stubAudioSpeakerOutputs;
+    void *cls = calls.getClass("HMStubAudioSessionPort");
+    if (!cls) {
+        using AllocClsFn = void *(*)(void *, const char *, size_t);
+        using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+        using RegClsFn = void (*)(void *);
+        const auto allocCls = reinterpret_cast<AllocClsFn>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+        const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
+        const auto regCls = reinterpret_cast<RegClsFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+        if (!allocCls || !addMethod || !regCls) return CreateGuestEmptyArray(calls);
+        void *portSuper = calls.getClass("AVAudioSessionPortDescription");
+        if (!portSuper) portSuper = calls.getClass("NSObject");
+        cls = allocCls(portSuper, "HMStubAudioSessionPort", 0);
+        if (!cls) return CreateGuestEmptyArray(calls);
+        addMethod(cls, calls.selector("init"), reinterpret_cast<void *>(&HookAudioStubInit), "@@:");
+        addMethod(cls, calls.selector("portType"), reinterpret_cast<void *>(&HookAudioPortSpeakerString), "@@:");
+        addMethod(cls, calls.selector("portName"), reinterpret_cast<void *>(&HookAudioPortSpeakerString), "@@:");
+        addMethod(cls, calls.selector("UID"), reinterpret_cast<void *>(&HookAudioPortSpeakerString), "@@:");
+        addMethod(cls, calls.selector("hasHardwareVoiceCallProcessing"), reinterpret_cast<void *>(&HookAudioPortFalse), "B@:");
+        addMethod(cls, calls.selector("channels"), reinterpret_cast<void *>(&HookAudioRouteEmptyArray), "@@:");
+        addMethod(cls, calls.selector("dataSources"), reinterpret_cast<void *>(&HookAudioRouteEmptyArray), "@@:");
+        addMethod(cls, calls.selector("selectedDataSource"), reinterpret_cast<void *>(&HookAudioPortNil), "@@:");
+        addMethod(cls, calls.selector("preferredDataSource"), reinterpret_cast<void *>(&HookAudioPortNil), "@@:");
+        regCls(cls);
+    }
+    void *port = calls.callObject(calls.callObject(cls, "alloc"), "init");
+    void *arrCls = calls.getClass("NSArray");
+    void *arr = nullptr;
+    if (port && arrCls) {
+        if (void *imp = calls.lookup(arrCls, "arrayWithObject:")) {
+            using ArrFn = void *(*)(void *, void *, void *);
+            SyncCurrentGuestX18();
+            arr = reinterpret_cast<ArrFn>(imp)(arrCls, calls.selector("arrayWithObject:"), port);
+        }
+    }
+    if (!arr) return CreateGuestEmptyArray(calls);
+    calls.callObject(arr, "retain");
+    ag.stubAudioSpeakerOutputs = arr;
+    return arr;
+}
+
+void *HookAudioRouteOutputs(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return EnsureStubSpeakerOutputs(calls);
+}
+
 void *EnsureStubAudioRoute(GuestSceneCalls &calls)
 {
     auto &ag = gAudioGuest.current();
@@ -223,7 +291,7 @@ void *EnsureStubAudioRoute(GuestSceneCalls &calls)
         if (!cls) return nullptr;
         addMethod(cls, calls.selector("init"), reinterpret_cast<void *>(&HookAudioStubInit), "@@:");
         addMethod(cls, calls.selector("inputs"), reinterpret_cast<void *>(&HookAudioRouteEmptyArray), "@@:");
-        addMethod(cls, calls.selector("outputs"), reinterpret_cast<void *>(&HookAudioRouteEmptyArray), "@@:");
+        addMethod(cls, calls.selector("outputs"), reinterpret_cast<void *>(&HookAudioRouteOutputs), "@@:");
         regCls(cls);
     }
     void *obj = calls.callObject(calls.callObject(cls, "alloc"), "init");
