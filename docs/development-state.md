@@ -1,3 +1,11 @@
+### 2026-12-30 新增持久化 `device-identity`、安装器 `iossystm` 升级横幅与首连提速真机验证（`v1001732`）
+
+- **提交**：`db97f294`（`feat(installer): prompt for iossystm upgrades`）、`6e642a8c`（`feat(iokit): persist per-install device identity`）。
+- **真机验证（`MRT-AL10` / `v1001732` / `hmruntime payloadSha256: 1a4370fdc05573a0`）**：
+  - **安装器首连提速**：`Installer-1001732-signed.hap` 启动后 **< 20s** 即显示 `• MRT-AL10` 与 `1001731 → 1001732` 升级横幅（较优化前 `2m20s` 提速 **7×+**），`update-runtime` 顺利升级至 `v1001732`。
+  - **持久化设备标识**：冷启 `BOOT_READY = 15.097s`（`frames=92`）；自动生成并持久化 `files/ios-root/private/var/db/harmonios/device-identity`（`serial=NFR2ZARJGV74`、`mlb=MTXYJG7F46HJAHA6J`、`uuid=EB4C428A-DC16-4DE2-B6AC-33D6AF52A7C0`、`ecid=252b1e5f8374ec1b` 及 3 组本地单播 MAC）。
+  - **Weather 现状**：`weather-analytics-events` 持续返回 `401`（偶发单次 `v1/configs` `-1001`），`WDSJWTAuthenticatorServiceListener` / `AMSMescal` / `weather-data.apple.com` 仍未触发，界面显示 `--` / `深圳市 / 我的位置` / `当前天气不可用`。
+
 ### 2026-12-30 解锁 `adid` / `fairplaydeviceidentityd` AOT 编译 + 重建 3,199 目标 `iossystm.hsp` + 安装器连接提速与 UI 重设计（`v1001731`）
 
 - **提交**：`6991274d`（`fix(converter): preserve weatherd LaunchEvents`）、`7271d46e`（`fix(macho): allow chained rebases outside segments`）。
