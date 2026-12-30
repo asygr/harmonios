@@ -551,9 +551,15 @@ export function App() {
   const audioOutput = signal("system");
   const audioInput = signal("system");
 
+  let lastStateRaw = "";
   function refreshState() {
-    state.set(parseState(EmulatorNative.getState(), state()));
+    const raw = EmulatorNative.getState();
+    if (raw === lastStateRaw) return;
+    lastStateRaw = raw;
+    state.set(parseState(raw, state()));
   }
+
+  const isBooting = computed(() => state().booting);
 
   function refreshRuntimes() {
     runtimes.set(parseRuntimes(EmulatorNative.listRuntimes(), runtimes()));
@@ -1276,7 +1282,7 @@ export function App() {
           >
         {/* Top Unified Titlebar (SafeArea aware when sidebar is collapsed or compactMode!) */}
         {() => {
-          const st = state();
+          const booting = isBooting();
           const dev = selectedDevice();
           const needTrafficPad = compactMode() || !sidebarOpen();
           return (
@@ -1305,7 +1311,22 @@ export function App() {
                     />
                   </GlassPill>
                 )}
-                <View>
+                {dev ? (
+                  <View>
+                    <Text
+                      style={{
+                        fontSize: 13.5,
+                        fontWeight: "700",
+                        color: colors.text,
+                      }}
+                    >
+                      {dev.name}
+                    </Text>
+                    <Text style={{ fontSize: 11, color: colors.muted }}>
+                      {`${dev.osName} ${dev.osVersion}${booting ? " · Running" : ""}`}
+                    </Text>
+                  </View>
+                ) : (
                   <Text
                     style={{
                       fontSize: 13.5,
@@ -1313,174 +1334,172 @@ export function App() {
                       color: colors.text,
                     }}
                   >
-                    {dev?.name ?? "No Simulator"}
+                    Harmonios Emulator
                   </Text>
-                  <Text style={{ fontSize: 11, color: colors.muted }}>
-                    {dev ? `${dev.osName} ${dev.osVersion}` : "iOS 27.3"}
-                    {st.booting ? " · Running" : ""}
-                  </Text>
-                </View>
+                )}
               </View>
 
-              {/* Right: Apple Simulator / DeviceHub Glass Toolbar Pills */}
-              <View
-                style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
-              >
-                {!compactMode() && (
-                  <>
-                    <GlassPill>
-                      <PillIconButton
-                        icon="keyboard"
-                        label="Hardware Keyboard"
-                        onPress={() =>
-                          pushToast({ title: "Hardware keyboard connected" })
-                        }
-                      />
-                      <PillIconButton
-                        icon="app-switcher"
-                        label="App Switcher"
-                        onPress={() => {
-                          EmulatorNative.sendKey("APP_SWITCH");
-                          pushToast({ title: "App Switcher" });
-                        }}
-                      />
-                    </GlassPill>
+              {/* Right: Apple Simulator / DeviceHub Glass Toolbar Pills (only when a simulator exists) */}
+              {dev && (
+                <View
+                  style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+                >
+                  {!compactMode() && (
+                    <>
+                      <GlassPill>
+                        <PillIconButton
+                          icon="keyboard"
+                          label="Hardware Keyboard"
+                          onPress={() =>
+                            pushToast({ title: "Hardware keyboard connected" })
+                          }
+                        />
+                        <PillIconButton
+                          icon="app-switcher"
+                          label="App Switcher"
+                          onPress={() => {
+                            EmulatorNative.sendKey("APP_SWITCH");
+                            pushToast({ title: "App Switcher" });
+                          }}
+                        />
+                      </GlassPill>
 
-                    <GlassPill>
-                      <PillIconButton
-                        icon="zoom-out"
-                        label="Zoom Out"
-                        onPress={() =>
-                          zoomScale.set(
-                            Math.max(0.55, +(zoomScale() - 0.1).toFixed(2))
-                          )
-                        }
-                      />
-                      <PillIconButton
-                        icon="zoom-in"
-                        label="Zoom In"
-                        onPress={() =>
-                          zoomScale.set(
-                            Math.min(1.45, +(zoomScale() + 0.1).toFixed(2))
-                          )
-                        }
-                      />
-                    </GlassPill>
+                      <GlassPill>
+                        <PillIconButton
+                          icon="zoom-out"
+                          label="Zoom Out"
+                          onPress={() =>
+                            zoomScale.set(
+                              Math.max(0.55, +(zoomScale() - 0.1).toFixed(2))
+                            )
+                          }
+                        />
+                        <PillIconButton
+                          icon="zoom-in"
+                          label="Zoom In"
+                          onPress={() =>
+                            zoomScale.set(
+                              Math.min(1.45, +(zoomScale() + 0.1).toFixed(2))
+                            )
+                          }
+                        />
+                      </GlassPill>
 
-                    <GlassPill>
-                      <PillIconButton
-                        icon={st.booting ? "stop" : "play"}
-                        label={st.booting ? "Shut Down" : "Boot Simulator"}
-                        tone={st.booting ? "danger" : "success"}
-                        onPress={handleBootOrStop}
-                      />
-                    </GlassPill>
-                  </>
-                )}
+                      <GlassPill>
+                        <PillIconButton
+                          icon={booting ? "stop" : "play"}
+                          label={booting ? "Shut Down" : "Boot Simulator"}
+                          tone={booting ? "danger" : "success"}
+                          onPress={handleBootOrStop}
+                        />
+                      </GlassPill>
+                    </>
+                  )}
 
-                <GlassPill>
-                  <PillIconButton
-                    icon={compactMode() ? "maximize" : "minimize"}
-                    label={compactMode() ? "Expand Hub" : "Compact Mode"}
-                    active={compactMode()}
-                    onPress={toggleCompactMode}
-                  />
-                  <GMenu
-                    trigger={
-                      <PillIconButton icon="more" label="More Actions" />
-                    }
-                  >
-                    <GMenuItem
-                      label={st.booting ? "Shut Down" : "Boot"}
-                      icon="power"
-                      onSelect={handleBootOrStop}
-                    />
-                    <GMenuSeparator />
-                    <GMenuItem
-                      label="Restart"
-                      icon="rotate-ccw"
-                      onSelect={handleRestart}
-                    />
-                    <GMenuSeparator />
-                    <GMenuItem
-                      label="Show in Finder"
-                      icon="folder"
-                      onSelect={handleShowInFinder}
-                    />
-                    <GMenuItem
-                      label="Rename..."
-                      icon="pencil"
-                      onSelect={() => {
-                        renameText.set(dev?.name ?? "");
-                        showRenameDialog.set(true);
-                      }}
-                    />
-                    <GMenuSeparator />
-                    <GMenuItem
-                      label="CarPlay Simulator (Unavailable)"
-                      icon="car"
-                      onSelect={() =>
-                        pushToast({ title: "CarPlay Simulator is not available yet" })
-                      }
-                    />
-                    <GMenuSeparator />
-                    <GMenuItem
-                      label="Reset Content and Settings..."
-                      icon="refresh"
-                      onSelect={() => showResetDialog.set(true)}
-                    />
-                    <GMenuItem
-                      label="Pair Apple Watch..."
-                      icon="watch"
-                      onSelect={() =>
-                        openCreateWithModel("Apple Watch Series 10", "27.3")
-                      }
-                    />
-                    <GMenuSeparator />
-                    <GMenuItem
-                      label="Remove..."
-                      icon="trash"
-                      destructive
-                      onSelect={() => showRemoveDialog.set(true)}
-                    />
-                  </GMenu>
-                </GlassPill>
-
-                {!compactMode() && (
                   <GlassPill>
                     <PillIconButton
-                      icon="sliders"
-                      label="Settings"
-                      active={inspectorTab() === "settings"}
-                      onPress={() =>
-                        inspectorTab.set(
-                          inspectorTab() === "settings" ? "none" : "settings"
-                        )
-                      }
+                      icon={compactMode() ? "maximize" : "minimize"}
+                      label={compactMode() ? "Expand Hub" : "Compact Mode"}
+                      active={compactMode()}
+                      onPress={toggleCompactMode}
                     />
-                    <PillIconButton
-                      icon="file-text"
-                      label="Console Logs"
-                      active={inspectorTab() === "logs"}
-                      onPress={() =>
-                        inspectorTab.set(
-                          inspectorTab() === "logs" ? "none" : "logs"
-                        )
+                    <GMenu
+                      trigger={
+                        <PillIconButton icon="more" label="More Actions" />
                       }
-                    />
-                    <PillIconButton
-                      icon="info"
-                      label="Device Info"
-                      active={inspectorTab() === "info"}
-                      onPress={() =>
-                        inspectorTab.set(
-                          inspectorTab() === "info" ? "none" : "info"
-                        )
-                      }
-                    />
+                    >
+                      <GMenuItem
+                        label={booting ? "Shut Down" : "Boot"}
+                        icon="power"
+                        onSelect={handleBootOrStop}
+                      />
+                      <GMenuSeparator />
+                      <GMenuItem
+                        label="Restart"
+                        icon="rotate-ccw"
+                        onSelect={handleRestart}
+                      />
+                      <GMenuSeparator />
+                      <GMenuItem
+                        label="Show in Finder"
+                        icon="folder"
+                        onSelect={handleShowInFinder}
+                      />
+                      <GMenuItem
+                        label="Rename..."
+                        icon="pencil"
+                        onSelect={() => {
+                          renameText.set(dev.name);
+                          showRenameDialog.set(true);
+                        }}
+                      />
+                      <GMenuSeparator />
+                      <GMenuItem
+                        label="CarPlay Simulator (Unavailable)"
+                        icon="car"
+                        onSelect={() =>
+                          pushToast({ title: "CarPlay Simulator is not available yet" })
+                        }
+                      />
+                      <GMenuSeparator />
+                      <GMenuItem
+                        label="Reset Content and Settings..."
+                        icon="refresh"
+                        onSelect={() => showResetDialog.set(true)}
+                      />
+                      <GMenuItem
+                        label="Pair Apple Watch..."
+                        icon="watch"
+                        onSelect={() =>
+                          openCreateWithModel("Apple Watch Series 10", "27.3")
+                        }
+                      />
+                      <GMenuSeparator />
+                      <GMenuItem
+                        label="Remove..."
+                        icon="trash"
+                        destructive
+                        onSelect={() => showRemoveDialog.set(true)}
+                      />
+                    </GMenu>
                   </GlassPill>
-                )}
-              </View>
+
+                  {!compactMode() && (
+                    <GlassPill>
+                      <PillIconButton
+                        icon="sliders"
+                        label="Settings"
+                        active={inspectorTab() === "settings"}
+                        onPress={() =>
+                          inspectorTab.set(
+                            inspectorTab() === "settings" ? "none" : "settings"
+                          )
+                        }
+                      />
+                      <PillIconButton
+                        icon="file-text"
+                        label="Console Logs"
+                        active={inspectorTab() === "logs"}
+                        onPress={() =>
+                          inspectorTab.set(
+                            inspectorTab() === "logs" ? "none" : "logs"
+                          )
+                        }
+                      />
+                      <PillIconButton
+                        icon="info"
+                        label="Device Info"
+                        active={inspectorTab() === "info"}
+                        onPress={() =>
+                          inspectorTab.set(
+                            inspectorTab() === "info" ? "none" : "info"
+                          )
+                        }
+                      />
+                    </GlassPill>
+                  )}
+                </View>
+              )}
             </View>
           );
         }}
@@ -1929,6 +1948,7 @@ export function App() {
         {/* Bottom Floating Control Pills */}
         {() => {
           const dev = selectedDevice();
+          if (!dev) return null;
           return (
             <View
               style={{
@@ -2021,7 +2041,7 @@ export function App() {
           minSize={248}
           maxSize={380}
           fixed={true}
-          visible={!compactMode() && inspectorTab() !== "none"}
+          visible={!compactMode() && Boolean(selectedDevice()) && inspectorTab() !== "none"}
           onResize={(ev) => inspectorWidth.set(ev.size)}
         >
           {() => {
@@ -2834,8 +2854,8 @@ export function App() {
               </View>
 
               <GSegmented
-                value={tab}
-                items={[
+                value={runtimeSourceTab}
+                options={[
                   { value: "official", label: "Official Apple IPSW" },
                   { value: "local", label: "Local .ipsw File" },
                 ]}
@@ -2856,8 +2876,9 @@ export function App() {
                       }}
                     >
                       <GSegmented
-                        value={officialDeviceFilter()}
-                        items={[
+                        size="small"
+                        value={officialDeviceFilter}
+                        options={[
                           { value: "all", label: "All" },
                           { value: "iphone", label: "iPhone" },
                           { value: "duo", label: "Duo" },
